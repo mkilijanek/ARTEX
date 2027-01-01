@@ -96,25 +96,45 @@ func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) 
 	e.ReqHead, e.RespHead = sanitizeStoredHead(e.ReqHead), sanitizeResponseHead(e.RespHead)
 	e.Request = bytes.NewReader(req)
 	e.Response = bytes.NewReader(resp)
+	// The index keeps the sizes seen on the wire; a redacted body is complete at its own.
+	e.ReqLen = storedLen(e.ReqLen, req, reqBlob.Valid && reqBlob.String != "")
+	e.RespLen = storedLen(e.RespLen, resp, respBlob.Valid && respBlob.String != "")
 	if reqBlob.Valid && reqBlob.String != "" {
-		f, _, err := t.Blob(reqBlob.String)
+		f, size, err := t.Blob(reqBlob.String)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
 		e.Request = f
 		e.ReqHash = reqBlob.String
+		e.ReqLen = size // complete when its hash matches, which evidence verifies
 	}
 	if respBlob.Valid && respBlob.String != "" {
-		f, _, err := t.Blob(respBlob.String)
+		f, size, err := t.Blob(respBlob.String)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
 		e.Response = f
 		e.RespHash = respBlob.String
+		e.RespLen = size
 	}
 	return consume(e)
+}
+
+// storedLen is the length an inline body must have to be complete evidence: the recorded
+// one, or its own when redaction rewrote it. A preview of a body that failed to spill
+// keeps the recorded length, so it is still refused.
+func storedLen(recorded int64, inline []byte, spilled bool) int64 {
+	preview := recorded > maxInlineBody && len(inline) <= blobPreview
+	if !spilled && (string(inline) == bodyNotStored || rewritten(inline) && !preview) {
+		return int64(len(inline))
+	}
+	return recorded
+}
+
+func rewritten(b []byte) bool {
+	return redacted(b) || bytes.HasSuffix(b, []byte("[truncated by ingest]"))
 }
 
 func splitLegacyEvidence(r io.Reader) (string, io.Reader, error) {

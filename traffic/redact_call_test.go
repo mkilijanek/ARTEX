@@ -2,6 +2,9 @@ package traffic
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -14,6 +17,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 // #914 (GHSA-g4mw-cg56-22h8): the secrets of a custom-tool call are removed from everything
@@ -462,4 +468,60 @@ func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) 
 func decodeB64(s string) (string, error) {
 	b, err := base64.StdEncoding.DecodeString(s)
 	return string(b), err
+}
+
+func TestLeaksSeesEscapedForms(t *testing.T) {
+	const pw, short = `Se"cr<t value 1`, "Zq9!x"
+	p := newProtection(RedactedValue, []string{pw, short})
+	for _, s := range []string{
+		pw, `Se%22cr%3Ct%20value%201`, `Se%22cr%3ct+value+1`, `Se\"cr\u003ct value 1`, `\u0053e\u0022cr\x3ct value 1`,
+		"Se&quot;cr&lt;t value 1", `Se%2522cr%253Ct%2520value%25201`, "S\x00e\x00\"\x00c\x00r\x00<\x00t\x00 \x00v\x00a\x00l\x00u\x00e\x00 \x001\x00",
+		"Zq9%21x", `Zq9\u0021x`, "a=Zq9!x",
+	} {
+		if !p.leaks(s) {
+			t.Errorf("leaks(%q) = false", s)
+		}
+	}
+	for _, s := range []string{"", "ordinary text 100% \\ done", "Zq9 x", RedactedValue, bodyNotStored} {
+		if p.leaks(s) {
+			t.Errorf("leaks(%q) = true", s)
+		}
+	}
+	if newProtection(RedactedValue, []string{"secret"}).leaks(RedactedValue + bodyNotStored) {
+		t.Error("a redaction marker counts as a leak")
+	}
+}
+
+func TestDecodeBody(t *testing.T) {
+	var gz, zl, fl, br, zs bytes.Buffer
+	for _, w := range []io.WriteCloser{gzip.NewWriter(&gz), zlib.NewWriter(&zl), brotli.NewWriter(&br)} {
+		_, _ = io.WriteString(w, "plain text")
+		_ = w.Close()
+	}
+	f, _ := flate.NewWriter(&fl, flate.DefaultCompression)
+	_, _ = io.WriteString(f, "plain text")
+	_ = f.Close()
+	z, _ := zstd.NewWriter(&zs)
+	_, _ = io.WriteString(z, "plain text")
+	_ = z.Close()
+	for enc, b := range map[string][]byte{"gzip": gz.Bytes(), "deflate": zl.Bytes(), "br": br.Bytes(), "zstd": zs.Bytes(), "identity": []byte("plain text")} {
+		if got, ok := decodeBody(b, enc); !ok || string(got) != "plain text" {
+			t.Errorf("%s: %q %v", enc, got, ok)
+		}
+	}
+	if got, ok := decodeBody(fl.Bytes(), "deflate"); !ok || string(got) != "plain text" {
+		t.Errorf("raw deflate: %q %v", got, ok)
+	}
+	var bomb bytes.Buffer
+	w := gzip.NewWriter(&bomb)
+	_, _ = w.Write(make([]byte, maxDecodedBody+1))
+	_ = w.Close()
+	for name, c := range map[string]struct {
+		b   []byte
+		enc string
+	}{"unknown": {[]byte("x"), "compress"}, "damaged": {[]byte("x"), "gzip"}, "truncated": {gz.Bytes()[:gz.Len()-4], "gzip"}, "bomb": {bomb.Bytes(), "gzip"}} {
+		if _, ok := decodeBody(c.b, c.enc); ok {
+			t.Errorf("%s: accepted", name)
+		}
+	}
 }
