@@ -178,7 +178,7 @@ func TestRetestBashRunsInFindingTaskSandbox(t *testing.T) {
 			if !slices.Equal(keys, []string{key}) || !bytes.Contains(transcript, []byte("sandbox-marker")) {
 				t.Fatalf("execs=%v want [%s], transcript=%s", keys, key, transcript)
 			}
-			if got := stub.execs[0]; !slices.Equal(got.ScopeDomains, []string{dom}) || got.Workdir != "/workspace" {
+			if got := stub.execs[0]; !slices.Equal(got.ScopeDomains, []string{sandbox.ExactDomainEntry(dom)}) || got.Workdir != "/workspace" {
 				t.Fatalf("scope=%v workdir=%q, want [%s] /workspace", got.ScopeDomains, got.Workdir, dom)
 			}
 			if !inScope || outOfScope {

@@ -66,6 +66,12 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 			info.ScopeDomains = append(info.ScopeDomains, d)
 		}
 	}
+	addExact := func(h string) {
+		if e := sandbox.ExactDomainEntry(h); e != "" && !seenDom[e] {
+			seenDom[e] = true
+			info.ScopeDomains = append(info.ScopeDomains, e)
+		}
+	}
 	addCIDR := func(c string) {
 		c = strings.TrimSpace(c)
 		if c != "" && !seenCIDR[c] {
@@ -101,10 +107,16 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 		// freezes a company's hosts (task_scope_egress upstream) is not part of this
 		// port, and live company assets would let the planner widen egress by itself.
 		case "root_domain", "subdomain":
-			if dom != "" {
-				addDom(dom)
+			if dom == "" {
+				dom = val
+			}
+			// A root domain covers its subdomains; a subdomain entry is "a single
+			// precise subdomain" (add_task_scope) and admits that host only, unless
+			// it is written as a wildcard ("*.x" or ".x"), which names the subdomains.
+			if d := strings.TrimSpace(dom); kind == "subdomain" && !strings.HasPrefix(d, "*.") && !strings.HasPrefix(d, ".") {
+				addExact(dom)
 			} else {
-				addDom(val)
+				addDom(dom)
 			}
 		case "cidr", "ip":
 			if netStr != "" {
@@ -119,27 +131,64 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 		return fail("task_scope rows", err)
 	}
 	_ = rows.Close()
-	rows, err = pg.Query(`SELECT kind, pattern FROM task_intercept_rules WHERE task_id=$1 AND enabled=true AND action='allow'`, tid)
+	// Block rules (the task's and the enabled global ones) travel in the CIDR list and
+	// win over the allow scope in every enforcement point (GHSA-2356-2275-mcx4).
+	addDeny := func(kind, pat string) {
+		for _, e := range sandbox.DenyRuleEntries(kind, pat) {
+			addCIDR(e)
+		}
+	}
+	rows, err = pg.Query(`SELECT action, kind, pattern FROM task_intercept_rules WHERE task_id=$1 AND enabled=true`, tid)
 	if err != nil {
 		return fail("task_intercept_rules query", err)
 	}
 	for rows.Next() {
-		var kind, pat string
-		if err := rows.Scan(&kind, &pat); err != nil {
+		var action, kind, pat string
+		if err := rows.Scan(&action, &kind, &pat); err != nil {
 			_ = rows.Close()
 			return fail("task_intercept_rules scan", err)
 		}
+		if action != "allow" {
+			addDeny(kind, pat)
+			continue
+		}
 		switch kind {
-		case "exact_domain", "domain_suffix":
+		case "exact_domain": // the host only, not its subdomains (GHSA-rh6h-27q3-r5hw)
+			addExact(pat)
+		case "domain_suffix":
 			addDom(pat)
 		// The single-address kind is exact_ip; NewEgressPolicy reads a bare address as a host prefix.
 		case "cidr", "ip", "exact_ip":
+			// The breadth guardrail of operator scope lines (db.ParseScopeLine: IPv4 >= /16,
+			// IPv6 >= /32) applies to allow rules too: a rule like 0.0.0.0/0 or ::/0 grants
+			// no egress (it is logged and skipped; the rest of the scope stands).
+			if _, err := db.ParseScopeLine(strings.TrimSpace(pat)); err != nil {
+				log.Printf("[sandbox] task %s: allow rule %q grants no egress: %v", taskID, pat, err)
+				continue
+			}
 			addCIDR(pat)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
 		return fail("task_intercept_rules rows", err)
+	}
+	_ = rows.Close()
+	rows, err = pg.Query(`SELECT kind, pattern FROM asset_intercept_rules WHERE enabled=true`)
+	if err != nil {
+		return fail("asset_intercept_rules query", err)
+	}
+	for rows.Next() {
+		var kind, pat string
+		if err := rows.Scan(&kind, &pat); err != nil {
+			_ = rows.Close()
+			return fail("asset_intercept_rules scan", err)
+		}
+		addDeny(kind, pat)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fail("asset_intercept_rules rows", err)
 	}
 	_ = rows.Close()
 	return info
