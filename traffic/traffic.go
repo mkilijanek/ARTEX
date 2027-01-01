@@ -11,6 +11,7 @@ package traffic
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"database/sql"
@@ -252,6 +253,10 @@ func Open(dir, addr string) (*Traffic, error) {
 	// must hold back is full-text search: ftsReady stays false until the index
 	// is clean, body search reports itself unavailable, and a pass that fails
 	// or is cut short by Close resumes at the next start.
+	if err := t.sweepOrphanIndexRows(t.db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("traffic index: removing full-text rows of no exchange: %w", err)
+	}
 	if err := t.reconcileForeignWrites(context.Background(), t.freshStore); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("traffic index: checking for writes by another build: %w", err)
@@ -578,9 +583,7 @@ func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header) {
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
-	n := t.seq.Add(1)
-	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	now := exchangeClock()
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -601,9 +604,15 @@ func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header) {
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 
+	id, err := t.newExchangeID(tx, now)
+	if err != nil {
+		log.Printf("[traffic] failed to record %s (choosing an id): %v", url, err)
+		return
+	}
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
-	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+	// row whose bodies still live in the old on-disk tree (see Get). A plain
+	// INSERT: an existing exchange is never replaced (GHSA-j734, newExchangeID).
+	res, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
 		len(f.Request.Body), len(f.Response.Body))
@@ -647,6 +656,53 @@ VALUES(?,?,?,?,?,?,?)`,
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] failed to record %s (committing): %v", url, err)
 	}
+}
+
+// exchangeClock is the time an exchange is recorded at (its ts and the second
+// of its id). Tests pin it to issue ids inside one second deterministically.
+var exchangeClock = time.Now
+
+// exchangeIDAttempts bounds how many counter values newExchangeID tries in the
+// "<unix second>-<4 digits>" form before it falls back to a random suffix.
+const exchangeIDAttempts = 64
+
+// newExchangeID returns an exchange id that no stored exchange has. Ids are the
+// unix second plus a per-process counter modulo 10000, so a value can repeat (a
+// restart inside one second, a clock stepping back, more than 10000 exchanges
+// in one second). A repeat used to replace the stored exchange and strand its
+// full-text row at a rowid no deletion reaches (GHSA-j734-qc49-62qv); now a
+// taken id is skipped. Callers hold wmu, which every writer of exchanges holds,
+// so the id stays free until their transaction commits.
+func (t *Traffic) newExchangeID(tx *sql.Tx, now time.Time) (string, error) {
+	taken := func(id string) (bool, error) {
+		var one int
+		err := tx.QueryRow(`SELECT 1 FROM exchanges WHERE id=?`, id).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	for i := 0; i < exchangeIDAttempts; i++ {
+		id := fmt.Sprintf("%d-%04d", now.Unix(), t.seq.Add(1)%10000)
+		busy, err := taken(id)
+		if err != nil {
+			return "", err
+		}
+		if !busy {
+			return id, nil
+		}
+	}
+	// Every tried value of this second is taken: a random suffix keeps the
+	// second (ordering) and cannot realistically repeat.
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	id := fmt.Sprintf("%d-%04d-%s", now.Unix(), t.seq.Add(1)%10000, hex.EncodeToString(b[:]))
+	if busy, err := taken(id); err != nil || busy {
+		return "", errors.Join(err, errors.New("no free exchange id"))
+	}
+	return id, nil
 }
 
 // indexContent is the text one exchange contributes to the full-text index.
@@ -1334,6 +1390,9 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if deleted, err = t.deleteWhere(tx, `1=1`); err != nil {
 		return 0, 0, err
 	}
+	if err := t.sweepOrphanIndexRows(tx); err != nil {
+		return 0, 0, err
+	}
 	// Staged before the commit so a filesystem failure can still abort the whole
 	// deletion, exactly as in DeleteHost.
 	stageDir, moves, err := t.stageTrees(trees)
@@ -1426,6 +1485,28 @@ func (t *Traffic) compactIndex() error {
 	}
 	if busy != 0 {
 		return errors.New("truncate WAL: a reader kept the checkpoint from completing")
+	}
+	return nil
+}
+
+// sweepOrphanIndexRows deletes full-text rows whose rowid no exchange has. Before
+// GHSA-j734-qc49-62qv a repeated exchange id replaced the stored exchange at a
+// new rowid and left the old full-text row behind, where deleteWhere (which
+// selects rowids from exchanges) can never reach it. Open runs this once, so a
+// store written by an earlier build is cleaned, and DeleteAll runs it so
+// "delete all" leaves no captured text in the index.
+func (t *Traffic) sweepOrphanIndexRows(q interface {
+	Exec(string, ...any) (sql.Result, error)
+}) error {
+	if !t.fts {
+		return nil
+	}
+	res, err := q.Exec(`DELETE FROM ex_fts WHERE rowid NOT IN (SELECT rowid FROM exchanges)`)
+	if err != nil {
+		return fmt.Errorf("delete orphan full-text rows: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		log.Printf("[traffic] removed %d full-text index row(s) that belonged to no exchange", n)
 	}
 	return nil
 }
