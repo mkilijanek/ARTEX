@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"html"
 	"io"
 	"mime"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -501,30 +503,73 @@ func (p *callProtection) redactURL(u *url.URL) (out *url.URL, safe bool) {
 	return &c, safe
 }
 
-// maxDecodedBody bounds what a compressed body may expand to while it is inspected.
-const maxDecodedBody = 32 << 20
+// The limits of decoding one body to inspect it. A target controls the response, so they
+// hold for the whole body, not per layer: without them a small response of many nested
+// codings costs gigabytes and seconds.
+const (
+	// maxDecodedBody bounds the output of all layers together. A response on the wire is
+	// at most 5 MiB (go-mitmproxy buffers no more), and the tool reads 1 MiB of it.
+	maxDecodedBody = 16 << 20
+	// maxContentCodings bounds the layers. A server applies one; a proxy or CDN that
+	// compresses an already compressed response makes two; more has no ordinary use.
+	maxContentCodings = 2
+	// maxDecodeTime bounds the time, for input that is expensive without producing output
+	// (a long run of empty gzip members).
+	maxDecodeTime = 2 * time.Second
+)
+
+var errDecodeTime = errors.New("decoding took too long")
+
+// deadlineReader fails once deadline has passed, so a decoder that reads much and returns
+// nothing still stops.
+type deadlineReader struct {
+	r        io.Reader
+	deadline time.Time
+}
+
+func (d deadlineReader) Read(b []byte) (int, error) {
+	if time.Now().After(d.deadline) {
+		return 0, errDecodeTime
+	}
+	return d.r.Read(b)
+}
+
+// codings are the codings of a Content-Encoding header, without identity.
+func codings(encoding string) []string {
+	var out []string
+	for _, c := range strings.Split(encoding, ",") {
+		if c = strings.ToLower(strings.TrimSpace(c)); c != "" && c != "identity" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
 
 // decodeBody undoes a Content-Encoding. ok is false for a coding this does not know, a
-// damaged body or one that expands beyond maxDecodedBody.
+// damaged body, more than maxContentCodings layers, or one that exceeds maxDecodedBody or
+// maxDecodeTime over all layers together.
 func decodeBody(body []byte, encoding string) (out []byte, ok bool) {
-	codings := strings.Split(encoding, ",")
-	for i := len(codings) - 1; i >= 0; i-- {
+	layers := codings(encoding)
+	if len(layers) > maxContentCodings {
+		return nil, false
+	}
+	budget, deadline := maxDecodedBody, time.Now().Add(maxDecodeTime)
+	for i := len(layers) - 1; i >= 0; i-- {
 		var r io.Reader
 		var err error
-		switch strings.ToLower(strings.TrimSpace(codings[i])) {
-		case "", "identity":
-			continue
+		src := deadlineReader{bytes.NewReader(body), deadline}
+		switch layers[i] {
 		case "gzip", "x-gzip":
-			r, err = gzip.NewReader(bytes.NewReader(body))
+			r, err = gzip.NewReader(src)
 		case "deflate": // zlib-wrapped by the standard, raw from some servers
-			if r, err = zlib.NewReader(bytes.NewReader(body)); err != nil {
-				r, err = flate.NewReader(bytes.NewReader(body)), nil
+			if r, err = zlib.NewReader(src); err != nil {
+				r, err = flate.NewReader(deadlineReader{bytes.NewReader(body), deadline}), nil
 			}
 		case "br":
-			r = brotli.NewReader(bytes.NewReader(body))
+			r = brotli.NewReader(src)
 		case "zstd":
 			var d *zstd.Decoder
-			if d, err = zstd.NewReader(bytes.NewReader(body), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecodedBody)); err == nil {
+			if d, err = zstd.NewReader(src, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecodedBody)); err == nil {
 				defer d.Close()
 				r = d
 			}
@@ -534,9 +579,11 @@ func decodeBody(body []byte, encoding string) (out []byte, ok bool) {
 		if err != nil {
 			return nil, false
 		}
-		if body, err = io.ReadAll(io.LimitReader(r, maxDecodedBody+1)); err != nil || len(body) > maxDecodedBody {
+		body, err = io.ReadAll(io.LimitReader(deadlineReader{r, deadline}, int64(budget)+1))
+		if err != nil || len(body) > budget {
 			return nil, false
 		}
+		budget -= len(body)
 	}
 	return body, true
 }
@@ -592,6 +639,10 @@ func (p *callProtection) redactRequestBody(body []byte, contentType, encoding st
 // redactResponseBody is redactRequestBody for a response, which is redacted for registered
 // secrets only: it is decoded to look for them, and stored as received when it holds none.
 func (p *callProtection) redactResponseBody(body []byte, contentType, encoding string) (out []byte, decoded, safe bool) {
+	// Too many layers are not kept even when there is no secret to look for.
+	if len(body) > 0 && len(codings(encoding)) > maxContentCodings {
+		return []byte(bodyNotStored), true, false
+	}
 	if len(body) == 0 || len(p.secrets) == 0 {
 		return body, false, true
 	}

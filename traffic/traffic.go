@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -622,14 +623,8 @@ func (t *Traffic) recordMarked(f *mproxy.Flow, observed http.Header, m mark) {
 	if t.dropForMaintenance() {
 		return
 	}
-	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
-	// can run under the same lock without racing a concurrent record.
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
-	host := f.Request.URL.Hostname()
-	method := f.Request.Method
-	now := exchangeClock()
-
+	// Redaction runs before the write lock: a custom-tool response is decoded and scanned,
+	// and the target decides how much work that is. It uses only this flow and the call.
 	ct := f.Response.Header.Get("Content-Type")
 	if observed == nil {
 		observed = observedHeaders(f.Request)
@@ -641,10 +636,22 @@ func (t *Traffic) recordMarked(f *mproxy.Flow, observed http.Header, m mark) {
 	ru, reqBody, respBody := f.Request.URL, f.Request.Body, f.Response.Body
 	respHeader := f.Response.Header
 	if m.call != "" {
+		redactionStarted()
 		x := t.callProtection(m.call).redactExchange(ru, observed, respHeader,
 			f.Request.Header.Get("Content-Type"), strings.Join(f.Request.Header.Values("Content-Encoding"), ","), reqBody, respBody)
 		ru, observed, respHeader, reqBody, respBody, ct = x.url, x.reqHead, x.respHead, x.reqBody, x.respBody, x.contentType
 	}
+	// Maintenance may have begun meanwhile.
+	if t.dropForMaintenance() {
+		return
+	}
+	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
+	// can run under the same lock without racing a concurrent record.
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	host := f.Request.URL.Hostname()
+	method := f.Request.Method
+	now := exchangeClock()
 	respHeaderText := headerLines(respHeader)
 	url := ru.String()
 	tmpl := db.TemplatePath(ru.EscapedPath())
@@ -715,6 +722,10 @@ VALUES(?,?,?,?,?,?,?)`,
 		log.Printf("[traffic] failed to record %s (committing): %v", url, err)
 	}
 }
+
+// redactionStarted runs before a marked exchange is redacted. Tests use it to hold a
+// redaction open and check that it does not hold the write lock.
+var redactionStarted = func() {}
 
 // exchangeClock is the time an exchange is recorded at (its ts and the second
 // of its id). Tests pin it to issue ids inside one second deterministically.
@@ -805,13 +816,13 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
 	if err := os.MkdirAll(blobDir, 0o755); err != nil {
 		log.Printf("[traffic] failed to create blob directory: %v", err)
-		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+		return storedBody{inline: incompletePreview(body), index: indexText()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
 		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
 			log.Printf("[traffic] failed to write blob %s: %v", h, err)
-			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+			return storedBody{inline: incompletePreview(body), index: indexText()}
 		}
 	}
 	sb := storedBody{hash: h, index: indexText()}
@@ -821,6 +832,15 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		sb.inline = []byte(binaryTag(contentType, body))
 	}
 	return sb
+}
+
+// bodyIncomplete ends the preview of a body the blob store could not take. Evidence
+// refuses such a body (ReadEvidence): its lengths alone cannot tell, since redaction and
+// decoding change them.
+const bodyIncomplete = "\n[body incomplete: ARTEX could not store it; this is only its beginning]"
+
+func incompletePreview(body []byte) []byte {
+	return append(slices.Clone(clipBytes(body, blobPreview)), bodyIncomplete...)
 }
 
 // binaryTypes are content-type prefixes whose bodies are never worth indexing or
