@@ -154,7 +154,7 @@ func TestEnsureTaskProxyGetsTheHostGateways(t *testing.T) {
 	b := newEngineBackend(t, e)
 	tc := &taskContainers{taskID: "t1"}
 	b.tasks["t1"] = tc
-	if _, err := b.ensureTask(context.Background(), tc, 0, []string{"x.example"}, []string{"172.17.0.0/16"}, 0); err != nil {
+	if _, err := b.ensureTask(context.Background(), tc, 0, []string{"x.example"}, []string{"172.17.0.0/16"}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	got := proxyEnv(t, e, "t1")
@@ -176,7 +176,7 @@ func TestEnsureTaskFailsClosedWhenHostAddressesUnknown(t *testing.T) {
 			b := newEngineBackend(t, e)
 			tc := &taskContainers{taskID: "t2"}
 			b.tasks["t2"] = tc
-			if _, err := b.ensureTask(context.Background(), tc, 0, nil, []string{"192.0.2.0/24"}, 0); err == nil {
+			if _, err := b.ensureTask(context.Background(), tc, 0, nil, []string{"192.0.2.0/24"}, "", 0); err == nil {
 				t.Fatal("ensureTask succeeded without the host's addresses")
 			}
 			e.mu.Lock()
@@ -194,13 +194,13 @@ func TestEnsureTaskFailsWhenTheOldProxyCannotBeReplaced(t *testing.T) {
 	b := newEngineBackend(t, e)
 	tc := &taskContainers{taskID: "t3"}
 	b.tasks["t3"] = tc
-	if _, err := b.ensureTask(context.Background(), tc, 0, nil, []string{"192.0.2.0/24"}, 0); err != nil {
+	if _, err := b.ensureTask(context.Background(), tc, 0, nil, []string{"192.0.2.0/24"}, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	e.mu.Lock()
 	e.rmCode = http.StatusInternalServerError
 	e.mu.Unlock()
-	if _, err := b.ensureTask(context.Background(), tc, 0, nil, []string{"192.0.2.0/24", "!exact_domain=bad.example"}, 0); err == nil {
+	if _, err := b.ensureTask(context.Background(), tc, 0, nil, []string{"192.0.2.0/24", "!exact_domain=bad.example"}, "", 0); err == nil {
 		t.Fatal("a new scope was accepted while the old proxy could not be removed")
 	}
 }
@@ -215,10 +215,10 @@ func TestEnsureTaskNeverDowngradesToAnOlderScopeRead(t *testing.T) {
 	oldScope := []string{"192.0.2.0/24"}
 	newScope := []string{"192.0.2.0/24", "!exact_domain=bad.example"}
 	ctx := context.Background()
-	if _, err := b.ensureTask(ctx, tc, 0, nil, newScope, 200); err != nil { // the newer read arrives first
+	if _, err := b.ensureTask(ctx, tc, 0, nil, newScope, "e1", 200); err != nil { // the newer read arrives first
 		t.Fatal(err)
 	}
-	if _, err := b.ensureTask(ctx, tc, 0, nil, oldScope, 100); err != nil { // the older one arrives late
+	if _, err := b.ensureTask(ctx, tc, 0, nil, oldScope, "e1", 100); err != nil { // the older one arrives late
 		t.Fatal(err)
 	}
 	if tc.scopeHash != scopeFingerprint(nil, newScope) {
@@ -237,10 +237,50 @@ func TestEnsureTaskNeverDowngradesToAnOlderScopeRead(t *testing.T) {
 		t.Fatalf("proxy removals: %d", n)
 	}
 	// A later read (or an unstamped one from an older panel) does apply.
-	if _, err := b.ensureTask(ctx, tc, 0, nil, oldScope, 300); err != nil {
+	if _, err := b.ensureTask(ctx, tc, 0, nil, oldScope, "e1", 300); err != nil {
 		t.Fatal(err)
 	}
 	if tc.scopeHash != scopeFingerprint(nil, oldScope) {
 		t.Fatalf("a newer read was not applied: %q", tc.scopeHash)
+	}
+}
+
+// The newest read is remembered even when its proxy could not be created: an older read of the same
+// epoch that arrives afterwards runs under the newest rules (or fails with them), never its own.
+func TestEnsureTaskOlderReadNeverRevivesOldRulesAfterAFailedRecreate(t *testing.T) {
+	e := &engineWithNetworks{list: bridgeList}
+	b := newEngineBackend(t, e)
+	tc := &taskContainers{taskID: "t5"}
+	b.tasks["t5"] = tc
+	ctx := context.Background()
+	oldScope := []string{"192.0.2.0/24"}
+	newScope := []string{"192.0.2.0/24", "!exact_domain=bad.example"}
+	if _, err := b.ensureTask(ctx, tc, 0, nil, oldScope, "e1", 100); err != nil {
+		t.Fatal(err)
+	}
+	// The newer read removes the proxy, then its recreation fails (the network list is unreadable).
+	e.mu.Lock()
+	e.listCode = http.StatusInternalServerError
+	e.mu.Unlock()
+	if _, err := b.ensureTask(ctx, tc, 0, nil, newScope, "e1", 200); err == nil {
+		t.Fatal("the recreate was expected to fail")
+	}
+	e.mu.Lock()
+	e.listCode = 0
+	delete(e.creates, "artex-egress-t5")
+	e.mu.Unlock()
+	// A late request with the old read and the old hash arrives: it must get the NEWEST rules.
+	if _, err := b.ensureTask(ctx, tc, 0, nil, oldScope, "e1", 100); err != nil {
+		t.Fatal(err)
+	}
+	if got := proxyEnv(t, e, "t5"); !strings.Contains(got, "!exact_domain=bad.example") {
+		t.Fatalf("the proxy was recreated from the older read: %q", got)
+	}
+	// Another epoch (a restarted panel) is newer by arrival and applies whatever its counter says.
+	if _, err := b.ensureTask(ctx, tc, 0, nil, oldScope, "e2", 1); err != nil {
+		t.Fatal(err)
+	}
+	if tc.scopeHash != scopeFingerprint(nil, oldScope) {
+		t.Fatalf("a read of a new epoch was ignored: %q", tc.scopeHash)
 	}
 }

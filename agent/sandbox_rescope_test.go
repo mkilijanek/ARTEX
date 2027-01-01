@@ -85,7 +85,7 @@ func TestRescopeReachesTheRunnerOnTheNextExec(t *testing.T) {
 	if len(got[0].ScopeCIDRs) != 1 || len(got[1].ScopeCIDRs) != 2 || got[1].ScopeCIDRs[1] != "!exact_domain=bad.example" {
 		t.Fatalf("the rule added mid-intent did not reach the next exec: %v then %v", got[0].ScopeCIDRs, got[1].ScopeCIDRs)
 	}
-	if got[0].ScopeStamp <= 0 || got[1].ScopeStamp <= got[0].ScopeStamp {
+	if got[0].ScopeEpoch == "" || got[0].ScopeEpoch != got[1].ScopeEpoch || got[0].ScopeStamp <= 0 || got[1].ScopeStamp <= got[0].ScopeStamp {
 		t.Fatalf("scope stamps must increase with every read: %d then %d", got[0].ScopeStamp, got[1].ScopeStamp)
 	}
 }
@@ -211,5 +211,19 @@ func TestRescopeStampsFollowReadOrderUnderConcurrency(t *testing.T) {
 	}
 	if len(reqs) != 400 {
 		t.Fatalf("got %d requests", len(reqs))
+	}
+}
+
+// The per-task read locks do not outlive their reads.
+func TestScopeReadLocksDoNotAccumulate(t *testing.T) {
+	for i := range 200 {
+		ctx := WithSandboxRunInfo(context.Background(), SandboxRunInfo{TaskID: strconv.Itoa(i), Rescope: func(context.Context) ([]string, []string, error) { return nil, nil, nil }})
+		info, _ := SandboxRunInfoFromContext(ctx)
+		info.current(ctx)
+	}
+	scopeReads.mu.Lock()
+	defer scopeReads.mu.Unlock()
+	if n := len(scopeReads.m); n != 0 {
+		t.Fatalf("%d read locks left behind", n)
 	}
 }

@@ -43,8 +43,10 @@ type taskContainers struct {
 	proxyID   string
 	netName   string
 	scopeHash string
-	// scopeStamp, scopeDomains and scopeCIDRs are the read the running proxy was created from
-	// (guarded by cleanupMu): a request that carries an older read cannot replace it.
+	// scopeEpoch, scopeStamp, scopeDomains and scopeCIDRs are the NEWEST read seen (guarded by cleanupMu),
+	// whether or not its proxy could be created: a request that carries an older read of the same epoch is
+	// run under this one, never under its own rules. scopeHash is what the running proxy carries.
+	scopeEpoch   string
 	scopeStamp   int64
 	scopeDomains []string
 	scopeCIDRs   []string
@@ -600,7 +602,7 @@ func (b *DockerBackend) mayStart(ctx context.Context, tc *taskContainers, stops 
 	return ctx.Err()
 }
 
-func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stops int, scopeDomains, scopeCIDRs []string, scopeStamp int64) (*taskContainers, error) {
+func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stops int, scopeDomains, scopeCIDRs []string, scopeEpoch string, scopeStamp int64) (*taskContainers, error) {
 	taskID := tc.taskID
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
@@ -612,14 +614,18 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 	tc.netName = netName
 	proxyName := "artex-egress-" + taskID
 	workerName := "artex-worker-" + taskID
-	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
-	// A request that read the scope before the read the running proxy was created from must not bring
-	// the older rules back (a rule added meanwhile would stop binding): it runs behind the newer proxy.
-	if scopeStamp > 0 && tc.proxyID != "" && tc.scopeStamp > scopeStamp && tc.scopeHash != sh {
-		log.Printf("[runner] task %s: a scope read older than the proxy's (%d < %d) is not applied", taskID, scopeStamp, tc.scopeStamp)
-		scopeDomains, scopeCIDRs, scopeStamp = tc.scopeDomains, tc.scopeCIDRs, tc.scopeStamp
-		sh = tc.scopeHash
+	if scopeStamp > 0 && scopeEpoch != "" {
+		if scopeEpoch == tc.scopeEpoch && scopeStamp < tc.scopeStamp {
+			// An older read than the newest one seen (whose proxy may not exist, if creating it failed):
+			// it runs under the newest read and never brings its own, older, rules back.
+			log.Printf("[runner] task %s: a scope read older than the newest (%d < %d) is not applied", taskID, scopeStamp, tc.scopeStamp)
+			scopeDomains, scopeCIDRs = tc.scopeDomains, tc.scopeCIDRs
+		} else {
+			tc.scopeEpoch, tc.scopeStamp = scopeEpoch, scopeStamp
+			tc.scopeDomains, tc.scopeCIDRs = append([]string(nil), scopeDomains...), append([]string(nil), scopeCIDRs...)
+		}
 	}
+	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
 
 	if tc.scopeHash == sh {
 		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
@@ -714,7 +720,6 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 		}
 		tc.proxyID = pid
 		tc.scopeHash = sh
-		tc.scopeStamp, tc.scopeDomains, tc.scopeCIDRs = scopeStamp, append([]string(nil), scopeDomains...), append([]string(nil), scopeCIDRs...)
 	}
 
 	// A worker adopted by Recover may be stopped (runner or host restart): start it, and
@@ -823,7 +828,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 
 func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops int, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
-	tc, err := b.ensureTask(ctx, tc, stops, req.ScopeDomains, req.ScopeCIDRs, req.ScopeStamp)
+	tc, err := b.ensureTask(ctx, tc, stops, req.ScopeDomains, req.ScopeCIDRs, req.ScopeEpoch, req.ScopeStamp)
 	if err != nil {
 		return ExecResponse{}, err
 	}

@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/sandbox"
@@ -81,26 +82,55 @@ type SandboxRunInfo struct {
 	// An error refuses the call (fail closed): a stale snapshot is never the fallback.
 	Rescope func(ctx context.Context) (domains, cidrs []string, err error)
 	// ScopeStamp orders the scope reads of one task (set by current, sent to the runner).
+	ScopeEpoch string
 	ScopeStamp int64
 }
 
-// scopeReadLocks serialise the scope read and the stamp of one task, so stamps follow read order.
-var scopeReadLocks sync.Map // task id -> *sync.Mutex
+// scopeReads serialises the scope read and the stamp of one task, so stamps follow read order. An entry
+// lives only while a read of its task is in flight (no growth with the number of tasks ever run).
+var scopeReads = struct {
+	mu sync.Mutex
+	m  map[string]*scopeReadLock
+}{m: map[string]*scopeReadLock{}}
 
-var lastScopeStamp atomic.Int64
+type scopeReadLock struct {
+	mu sync.Mutex
+	n  int
+}
 
-// nextScopeStamp returns a strictly increasing stamp, restart-safe by starting at the wall clock.
-func nextScopeStamp() int64 {
-	for {
-		prev := lastScopeStamp.Load()
-		n := time.Now().UnixNano()
-		if n <= prev {
-			n = prev + 1
-		}
-		if lastScopeStamp.CompareAndSwap(prev, n) {
-			return n
-		}
+func lockScopeRead(task string) (unlock func()) {
+	scopeReads.mu.Lock()
+	l := scopeReads.m[task]
+	if l == nil {
+		l = &scopeReadLock{}
+		scopeReads.m[task] = l
 	}
+	l.n++
+	scopeReads.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		scopeReads.mu.Lock()
+		if l.n--; l.n == 0 {
+			delete(scopeReads.m, task)
+		}
+		scopeReads.mu.Unlock()
+	}
+}
+
+// scopeEpoch names this panel process; scopeCounter numbers its scope reads. No wall clock is used, so a
+// clock step cannot reorder reads.
+var (
+	scopeEpoch   = newScopeEpoch()
+	scopeCounter atomic.Int64
+)
+
+func newScopeEpoch() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "" // no epoch: the runner applies every read as it arrives
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // current returns info with its scope read now (Rescope), or unchanged when it has no Rescope. A
@@ -109,12 +139,9 @@ func (info SandboxRunInfo) current(ctx context.Context) SandboxRunInfo {
 	if info.Rescope == nil {
 		return info
 	}
-	mu, _ := scopeReadLocks.LoadOrStore(info.TaskID, &sync.Mutex{})
-	l := mu.(*sync.Mutex)
-	l.Lock()
-	defer l.Unlock()
+	defer lockScopeRead(info.TaskID)()
 	d, c, err := info.Rescope(ctx)
-	info.ScopeStamp = nextScopeStamp()
+	info.ScopeEpoch, info.ScopeStamp = scopeEpoch, scopeCounter.Add(1)
 	if err != nil {
 		info.ScopeDomains, info.ScopeCIDRs = nil, nil
 		info.ScopeErr = fmt.Errorf("re-read the egress scope: %w", err)
@@ -189,6 +216,7 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		Env:          sandbox.FilterPanelEnv(env),
 		ScopeDomains: info.ScopeDomains,
 		ScopeCIDRs:   info.ScopeCIDRs,
+		ScopeEpoch:   info.ScopeEpoch,
 		ScopeStamp:   info.ScopeStamp,
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
