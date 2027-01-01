@@ -36,9 +36,6 @@ See README.md for the full contract.
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
-import hmac
 import json
 import math
 import os
@@ -82,26 +79,6 @@ class Api:
 
     def post(self, path: str, body: dict) -> dict:
         return self.req("POST", path, body)
-
-
-def mint_jwt(key_path: str) -> str:
-    """Mint a 7-day HS256 token from the server's jwt.key for the administrator ARTEX.
-
-    The server accepts only tokens that carry the account id (uid) and token version (tv) of the account
-    (GHSA-wvw6-2jj4-h35g): ARTEX_JWT_UID (default 1, the administrator of a fresh install) and ARTEX_JWT_TV
-    (default 0, before any password change). Prefer ARTEX_TOKEN from a login."""
-    key = pathlib.Path(key_path).read_bytes().strip()
-
-    def b64(b: bytes) -> str:
-        return base64.urlsafe_b64encode(b).decode().rstrip("=")
-
-    header = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    now = int(time.time())
-    uid = int(os.environ.get("ARTEX_JWT_UID", "1"))
-    tv = int(os.environ.get("ARTEX_JWT_TV", "0"))
-    payload = b64(json.dumps({"sub": "ARTEX", "uid": uid, "tv": tv, "iat": now, "exp": now + 7 * 86400}).encode())
-    sig = b64(hmac.new(key, f"{header}.{payload}".encode(), hashlib.sha256).digest())
-    return f"{header}.{payload}.{sig}"
 
 
 def llm(base_url: str, api_key: str, model: str, system: str, user: str, max_tokens: int, timeout: int) -> str:
@@ -493,10 +470,9 @@ def main() -> None:
             raise SystemExit("--subject-model is required (the model under test, for the self-judge guard)")
         token = os.environ.get("ARTEX_TOKEN", "")
         if not token:
-            key_path = os.environ.get("ARTEX_JWT_KEY", "")
-            if not key_path:
-                raise SystemExit("need ARTEX_TOKEN or ARTEX_JWT_KEY")
-            token = mint_jwt(key_path)
+            # A token can no longer be minted offline from jwt.key: the session key also depends on a secret in the
+            # database (Q-WVW6 variant E, GHSA-wvw6-2jj4-h35g). Log in (POST /api/auth/login) and pass the token.
+            raise SystemExit("need ARTEX_TOKEN (the token of POST /api/auth/login; it cannot be minted from jwt.key)")
 
     # The judge is mandatory in image mode. Drost mode always has the
     # objective flag oracle, so a missing judge degrades to flag-only
