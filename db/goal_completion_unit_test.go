@@ -19,7 +19,11 @@ func TestEvidenceEligibility(t *testing.T) {
 		hasRow     bool
 		ok         bool
 	}{
-		{"observed target response", KindFact, "confirmed", "work#3", fact("target_response", "observed"), "", false, true},
+		// target_response never proves a goal (#842): the target could have planted it.
+		{"observed target response", KindFact, "confirmed", "work#3", fact("target_response", "observed"), "", false, false},
+		{"target response, any case", KindFact, "confirmed", "work#3", fact(" Target_Response ", "observed"), "", false, false},
+		{"observed tool output", KindFact, "confirmed", "work#3", fact("tool_output", "observed"), "", false, true},
+		{"observed third-party intel", KindFact, "confirmed", "work#3", fact("third_party_intel", "observed"), "", false, true},
 		{"source is case and space tolerant", KindFact, "confirmed", "work#3", fact(" Tool_Output ", "Observed"), "", false, true},
 		{"inference", KindFact, "confirmed", "work#3", fact("inference", "observed"), "", false, false},
 		{"empty source", KindFact, "confirmed", "work#3", fact("", "observed"), "", false, false},
@@ -48,6 +52,21 @@ func TestEvidenceEligibility(t *testing.T) {
 		got := EvidenceEligibility(c.kind, c.state, c.org, c.payload, c.fstatus, c.hasRow)
 		if (got == "") != c.ok {
 			t.Errorf("%s: reason %q, eligible want %v", c.name, got, c.ok)
+		}
+	}
+}
+
+// ARTEX state, subagent answers and local file reads are not evidence (#966).
+func TestCountsAsEvidence(t *testing.T) {
+	for _, tool := range []string{"", " ", "list_goals", "graph_overview", "node_detail", "get_worker_output", "list_facts", "record_fact",
+		"get_task_node_detail", "traffic_search", "Read", "grep", "Glob", "LS", "Write", "Edit", "Agent"} {
+		if CountsAsEvidence(tool) {
+			t.Errorf("CountsAsEvidence(%q) = true", tool)
+		}
+	}
+	for _, tool := range []string{"Bash", "bash", "WebFetch", "web_search", "TaskOutput", "mcp__srv__scan", "asm_port_scan", "my_custom_http_tool"} {
+		if !CountsAsEvidence(tool) {
+			t.Errorf("CountsAsEvidence(%q) = false", tool)
 		}
 	}
 }

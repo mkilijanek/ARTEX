@@ -53,9 +53,10 @@ at least one goal and none open.
 
 ## 4. Decisions still open and not done
 
-- Q6 (retest-verified proof or operator confirmation) stays open. Q7 and Q8 are done as the combined check above.
+- Changed by #966 (2027-01): every proof, finding or fact, needs a person's approval; see `docs/upgrade-v0.9.0m.md`.
+- Q6 (retest-verified proof or operator confirmation) is answered by that approval. Q7 and Q8 are done as the combined check above.
 - No operator completion endpoint with an actor, reason and audit row; it needs its own design.
-- Editing a goal's text keeps its state, so an earlier proof still counts for the new text.
+- Changed by #966 (2027-01): editing the text of a met goal reopens it and keeps the old proof as history.
 - The one-time catalog refresh of tool descriptions (`server/orchestration.go`) does not cover `prove_goal`; existing
   databases keep the old description. Enforcement is server-side regardless.
 - Facts are rarely eligible: `record_fact` defaults an omitted source to `inference` and historical facts have no source.
