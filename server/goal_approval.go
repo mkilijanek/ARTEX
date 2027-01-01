@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/intercept"
 )
 
@@ -12,10 +13,10 @@ import (
 var goalApprovalTimeoutSeconds = 1800
 
 // goalApprovalMessage is the reason shown on the approval record.
-const goalApprovalMessage = "A goal would be marked met on evidence that is only content a target returned (one observation): the target can have planted it. A human must approve exactly the evidence shown."
+const goalApprovalMessage = "A goal would be marked met. Observed tool output is not proof on its own (a target can plant it, and the agent wrote the summary), so a person must approve exactly the evidence shown."
 
-// requireGoalApproval blocks until the operator decides on a goal proof backed by one
-// target observation (#966, GHSA-592j-hmmj-89jw). Like requirePlatformApproval it calls
+// requireGoalApproval blocks until the operator decides on a goal proof (#966,
+// GHSA-592j-hmmj-89jw). Like requirePlatformApproval it calls
 // HandleAsk directly with a code-built "ask" decision: it does not depend on the
 // interceptor's rules, enabled-tool list or judge, and a timeout, a rejection, a failure
 // to record or a missing interceptor all deny. record is stored whole as the approval's
@@ -35,5 +36,5 @@ func (s *Server) requireGoalApproval(ctx context.Context, record map[string]any)
 		TimeoutSeconds: goalApprovalTimeoutSeconds,
 		TimeoutAction:  "deny",
 	}
-	return s.m.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, "prove_goal", rendered)
+	return s.m.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, db.ApprovalToolName, rendered)
 }

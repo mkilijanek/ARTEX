@@ -33,13 +33,15 @@ func TestTargetOnlyObservationDoesNotCompleteAGoal(t *testing.T) {
 	}
 }
 
-func TestIndependentObservationsCompleteAGoal(t *testing.T) {
+// Two observations by different tools used to complete a goal; they are still one
+// target (or the agent) answering twice, so a person decides.
+func TestIndependentObservationsStillNeedApproval(t *testing.T) {
 	f := newGoalFixture(t)
-	tsx := NewToolSet(f.ts, "planner")
 	goal := f.goal(t, "flag found")
 	ev := boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{}) // bash + WebFetch
-	if res := callProve(t, tsx, goal, ev, ""); res.IsError || goalState(t, f.ts, goal) != "met" {
-		t.Fatalf("two observations by different tools must prove the goal: %q", res.Flatten())
+	mustStayOpen(t, f, goal, ev, NewToolSet(f.ts, "planner"))
+	if res := callProve(t, approving(t, f.d, f.ts), goal, ev, ""); res.IsError || goalState(t, f.ts, goal) != "met" {
+		t.Fatalf("an approved proof must complete the goal: %q", res.Flatten())
 	}
 }
 

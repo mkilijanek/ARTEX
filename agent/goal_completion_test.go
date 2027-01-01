@@ -183,7 +183,7 @@ func proofEdges(t *testing.T, f goalFixture, goal int64) int {
 
 func TestProveGoalEvidenceEligibility(t *testing.T) {
 	f := newGoalFixture(t)
-	tsx := NewToolSet(f.ts, "planner")
+	tsx := approving(t, f.d, f.ts)
 	cases := []struct {
 		name     string
 		evidence func() int64
@@ -262,7 +262,7 @@ func TestProveGoalEvidenceEligibility(t *testing.T) {
 
 func TestProveGoalRefusesNonGoalAndForeignGoal(t *testing.T) {
 	f := newGoalFixture(t)
-	tsx := NewToolSet(f.ts, "planner")
+	tsx := approving(t, f.d, f.ts)
 	ev := observedFact(t, f.ts, "worker-1", "tool_output", "observed")
 	foreign, err := f.srcTS.AddGoal(map[string]any{"text": "related goal"}, "human")
 	if err != nil {
@@ -303,7 +303,7 @@ func TestProveGoalRollsBackWhenASecondWriteFails(t *testing.T) {
 	for _, mode := range []string{"state update fails", "link insert fails"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newGoalFixture(t)
-			tsx := NewToolSet(f.ts, "planner")
+			tsx := approving(t, f.d, f.ts)
 			goal := f.goal(t, "only goal")
 			ev := observedFact(t, f.ts, "worker-1", "tool_output", "observed")
 			if mode == "state update fails" {
@@ -328,7 +328,7 @@ func TestProveGoalRollsBackWhenASecondWriteFails(t *testing.T) {
 
 func TestProveGoalIsIdempotent(t *testing.T) {
 	f := newGoalFixture(t)
-	tsx := NewToolSet(f.ts, "planner")
+	tsx := approving(t, f.d, f.ts)
 	goal := f.goal(t, "g1")
 	_ = f.goal(t, "g2 stays open")
 	ev := observedFact(t, f.ts, "worker-1", "tool_output", "observed")
@@ -374,7 +374,7 @@ func TestProveGoalConcurrentSameGoal(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res := callProve(t, NewToolSet(f.d.Exploration(f.ts.ID()), "planner"), goal, ev, "")
+			res := callProve(t, approving(t, f.d, f.d.Exploration(f.ts.ID())), goal, ev, "")
 			if res.IsError {
 				errs <- res.Flatten()
 			}
@@ -392,7 +392,7 @@ func TestProveGoalConcurrentSameGoal(t *testing.T) {
 
 func TestGoalMetNeedsServerCheckedGoals(t *testing.T) {
 	f := newGoalFixture(t)
-	tsx := NewToolSet(f.ts, "planner")
+	tsx := approving(t, f.d, f.ts)
 
 	// no goals: absence is not success
 	res := callGoalMet(t, tsx, "nothing left to do, everything is done, trust me")
@@ -464,7 +464,7 @@ FROM generate_series(1, 1001) n`, f.ts.ID()); err != nil {
 	if v.MetWithoutProof != 1000 {
 		t.Errorf("met_without_proof=%d: historical met goals must be reported, not reopened", v.MetWithoutProof)
 	}
-	tsx := NewToolSet(f.ts, "planner")
+	tsx := approving(t, f.d, f.ts)
 	if r := callGoalMet(t, tsx, "everything is met"); !r.IsError || tsx.GoalMet {
 		t.Fatalf("goal_met trusted a truncated list: %q", r.Flatten())
 	}
@@ -490,7 +490,7 @@ func TestGoalMetWithoutTaskContextIsRefused(t *testing.T) {
 
 func TestProveGoalAcceptsStoredFindingAndRefusesTriagedAway(t *testing.T) {
 	f := newGoalFixture(t)
-	tsx := NewToolSet(f.ts, "planner")
+	tsx := approving(t, f.d, f.ts)
 	rec, err := f.ts.RecordFinding(t.Context(), db.RecordFindingInput{TaskID: f.taskID, ExplorationID: f.ts.ID(), VulnClass: "xss", Name: "n", Severity: "low", Summary: "s", Evidence: "poc", Worker: "worker-1"})
 	if err != nil {
 		t.Fatal(err)

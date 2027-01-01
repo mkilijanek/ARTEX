@@ -242,6 +242,9 @@ func TestProveGoalUsesFactSource(t *testing.T) {
 	ts := factFixture(t)
 	worker := NewToolSet(ts, "worker-1")
 	planner := NewToolSet(ts, "planner")
+	approvals := requireTestDB(t)
+	t.Cleanup(func() { approvals.Close() })
+	planner.SetGoalApprover(approveAll(t, approvals))
 	for _, src := range wantFactSources {
 		t.Run(src, func(t *testing.T) {
 			// The runtime chain (agent/capture.go): the worker's bash call and its output are
@@ -254,8 +257,6 @@ func TestProveGoalUsesFactSource(t *testing.T) {
 			for _, a := range []db.Activity{
 				{NodeID: &intent, Worker: "worker-1", Kind: "tool_use", Tool: "bash", ToolUseID: "tu-" + src, Detail: `{"command":"curl -sI http://target.test/"}`},
 				{NodeID: &intent, Worker: "worker-1", Kind: "tool_result", Tool: "bash", ToolUseID: "tu-" + src, Detail: "HTTP/1.1 200 OK\n" + line + "\n"},
-				// A second observation by a different tool validates target-derived content (#966).
-				{NodeID: &intent, Worker: "worker-1", Kind: "tool_result", Tool: "WebFetch", ToolUseID: "tu2-" + src, Detail: "<html>" + line + "</html>"},
 			} {
 				if _, err := ts.AppendActivity(a); err != nil {
 					t.Fatal(err)

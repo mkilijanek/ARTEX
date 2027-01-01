@@ -48,7 +48,7 @@ func newFenceFixture(t *testing.T) *fenceFixture {
 		t.Fatal(err)
 	}
 	ev := boundTestFact(t, task.Store)
-	if _, err := task.Store.ProveGoal(ctx, g, ev); err != nil {
+	if _, err := approvedProve(ctx, m.pg, task.Store, g, ev); err != nil {
 		t.Fatal(err)
 	}
 	return &fenceFixture{m: m, s: newAdmissionTestServer(m, nil), task: task, id: mustTaskID(t, task.ID)}

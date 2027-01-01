@@ -306,19 +306,26 @@ proxy's handling of target certificates, are unchanged.
 
 ## Security changes (no action needed unless noted)
 
-- **Goal proofs need more than one look at target content** *(#967; #966, GHSA-592j-hmmj-89jw)*. `prove_goal` accepts a
-  fact only when its evidence quotes recorded tool output of the intent that yielded it (and not text the agent fed to a
-  tool), and content the target returned (`target_response`) never proves a goal. Content the target returned and one
-  tool result supports is **not trusted on its own** either: the proof is refused with `validation_required` unless the
-  same line was also observed by a *different tool or intent* (two tool results), or the operator approves exactly that
-  goal, fact content and set of observations on the approvals page (tool `prove_goal`, shown with the tool, intent and
-  origin of each observation; a rejection, a timeout of 30 minutes, a cancellation or a failure to record denies). No tool is
-  trusted by name (the allowlist of tools that read only ARTEX's own state is empty); every tool, including an unknown
-  one, is treated as target-derived. The provenance of the evidence is stored in the completed goal's `payload.proof` (JSON; no
-  schema change and no migration); it is written by the server only. **Effect:** a planner that used to complete a goal
-  from one command's output now waits for an operator decision or for a second observation; goals that were already met
-  stay met. Two observations are still the same target answering twice: a target can plant one string for both (open
-  owner item on #966). Rollback to v0.8.9m restores the label-only check.
+- **No goal is marked met without a person** *(#967; #966, GHSA-592j-hmmj-89jw)*. Observed tool output is not
+  trustworthy evidence on its own, so no automatic path sets a goal to `met`: every `prove_goal` call, with a fact or
+  with a finding, waits for approval on the approvals page (tool `prove_goal`; a rejection, a timeout of 30 minutes, a
+  cancellation or a failure to record leaves the goal open). **With no approver wired, goals are never auto-proven, and
+  unattended tasks wait for a person.**
+  - *Filters that refuse before anyone is asked:* `target_response` facts; facts whose evidence does not quote recorded
+    tool output of the yielding intent; quoted text that an earlier tool input already contained (decoded JSON values,
+    with quoting and string concatenation removed); results of ARTEX's own tools, subagents and local file reads. These
+    filters are heuristics, not a boundary: text assembled at run time (base64, variables, format strings) passes them,
+    and a target can plant any string. The person decides.
+  - *Provenance:* a completed goal stores in `payload.proof` who approved (channel and account reference), when, the
+    approval id, the digests of the proof and of the evidence, and a SHA-256 of each quoted tool result. Written by the
+    server only; JSON in the existing column, no schema change and no migration.
+  - *Rejections:* a person's rejection is remembered for that goal and quoted evidence (`evidence_denied`), also when
+    another fact quotes the same lines. A timeout or cancellation is not a rejection and may be asked again.
+  - *Editing a goal:* changing the text of a met goal reopens it, removes its `proves` links and keeps the old text and
+    proof in `payload.superseded_proofs`.
+  - *Existing data:* goals already met stay met, with the same behaviour (completion, triggers) as before. They carry no
+    `payload.proof` and are not migrated.
+  - *Rollback* to v0.8.9m restores the label-only check; goals reopened or approved in between keep their state.
 
 - **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:

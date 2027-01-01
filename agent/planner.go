@@ -32,7 +32,7 @@ type Planner struct {
 	maxTurns          int                                    // max agent turns per run (0 = unlimited)
 	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
-	goalApprover      GoalApprover                           // operator approval of goal proofs backed by one target observation (nil = refused)
+	goalApprover      GoalApprover                           // operator approval of goal proofs (nil = no goal is ever proven)
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
@@ -127,8 +127,8 @@ func (p *Planner) todoFor(expID int64) *actool.TodoStore {
 	return s
 }
 
-// SetGoalApprover wires the operator approval that prove_goal needs when a fact's only
-// support is content a target returned (#966). nil refuses such proofs.
+// SetGoalApprover wires the operator approval that every prove_goal needs (#966). nil
+// refuses every proof.
 func (p *Planner) SetGoalApprover(fn GoalApprover) { p.goalApprover = fn }
 
 // SetKillWork wires the engine's per-work terminate callback so the planner's

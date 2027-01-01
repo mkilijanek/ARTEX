@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"testing"
 
@@ -47,7 +50,7 @@ func TestCompletionHoldsRechecksTheServerPredicate(t *testing.T) {
 		t.Fatal("a task with an open goal completed")
 	}
 	ev := boundTestFact(t, store)
-	if _, err := store.ProveGoal(ctx, g, ev); err != nil {
+	if _, err := approvedProve(ctx, pg, store, g, ev); err != nil {
 		t.Fatal(err)
 	}
 	if !e.completionHolds(ctx, task) {
@@ -66,7 +69,7 @@ func TestCompletionHoldsRechecksTheServerPredicate(t *testing.T) {
 	s2 := pg.Exploration(store2exp)
 	g2, _ := s2.AddGoal(map[string]any{"text": "g"}, "human")
 	ev2 := boundTestFact(t, s2)
-	if _, err := s2.ProveGoal(ctx, g2, ev2); err != nil {
+	if _, err := approvedProve(ctx, pg, s2, g2, ev2); err != nil {
 		t.Fatal(err)
 	}
 	t2 := &Task{ID: "250", ExpID: store2exp, Store: s2}
@@ -87,6 +90,28 @@ func TestCompletionHoldsRechecksTheServerPredicate(t *testing.T) {
 	}
 }
 
+// approvedProve proves goal the only way it can be done: the store's review, a person's
+// decision on the approval row from the web, and the proof again.
+func approvedProve(ctx context.Context, pg *db.DB, store *db.ExplorationStore, goal, ev int64) (db.GoalProofResult, error) {
+	res, err := store.ProveGoal(ctx, goal, ev)
+	var pe *db.GoalProofError
+	if !errors.As(err, &pe) || pe.Review == nil {
+		return res, fmt.Errorf("a proof without a decision must ask for one, got %w", err)
+	}
+	input, err := json.Marshal(map[string]any{"digest": pe.Review.Digest})
+	if err != nil {
+		return res, err
+	}
+	id, err := pg.CreateInterceptPending(0, 0, "", "planner", db.ApprovalToolName, input, "test")
+	if err != nil {
+		return res, err
+	}
+	if _, err := pg.ResolveInterceptBy(id, "allowed", "allow", "test", db.InterceptActor{Via: "web"}); err != nil {
+		return res, err
+	}
+	return store.ProveGoal(ctx, goal, ev)
+}
+
 // boundTestFact writes a worker fact the way record_fact produces it at runtime: an
 // intent, the bash tool_use and tool_result recorded on it, the fact quoting a line of
 // that output, and intent -yields-> fact. ProveGoal binds such a fact to its evidence.
@@ -100,8 +125,6 @@ func boundTestFact(t *testing.T, store *db.ExplorationStore) int64 {
 	for _, a := range []db.Activity{
 		{NodeID: &intent, Worker: "worker-1", Kind: "tool_use", Tool: "bash", ToolUseID: "tu-1", Detail: `{"command":"curl -sI http://target.test/"}`},
 		{NodeID: &intent, Worker: "worker-1", Kind: "tool_result", Tool: "bash", ToolUseID: "tu-1", Detail: "HTTP/1.1 200 OK\n" + line + "\n"},
-		// A second observation by a different tool validates target-derived content (#966).
-		{NodeID: &intent, Worker: "worker-1", Kind: "tool_result", Tool: "WebFetch", ToolUseID: "tu-2", Detail: "<html>" + line + "</html>"},
 	} {
 		if _, err := store.AppendActivity(a); err != nil {
 			t.Fatal(err)

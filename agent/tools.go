@@ -165,10 +165,9 @@ type ToolSet struct {
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
-	// goalApprover, if set, asks the operator to approve a goal proof whose only evidence is
-	// content a target returned (db.GoalReasonValidationRequired) and reports the answer.
-	// It is called with no transaction open. nil = no approval is available and such a
-	// proof is refused (#966).
+	// goalApprover, if set, asks the operator to approve a goal proof (every one needs it,
+	// db.GoalReasonValidationRequired) and reports the answer. It is called with no
+	// transaction open. nil = no goal is ever proven (#966).
 	goalApprover GoalApprover
 	// steerWork, if set, queues a mid-run course-correction for the work running an
 	// intent id (engine callback, wired by the planner): the worker injects it before
@@ -1331,7 +1330,7 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "Call when you judge that a finding/fact proves a goal met: the server checks the evidence and, if it is eligible, links it to the goal node and marks the goal met in one step. Eligible evidence is a stored observation: a finding that was not triaged away, or a fact written by a worker with an observed confidence, a source of tool_output or third_party_intel (not inference, not target_response), linked to its intent, whose evidence quotes verbatim a line of that intent's recorded tool output (a line the agent itself wrote into a tool's input does not count). Content a target returned is not trusted on one observation: the fact also needs a second observation of the same line recorded by a different tool or intent, or the operator's approval (which this call waits for). Anything else is refused with a code (evidence_ineligible etc.) and changes nothing; the reason you give is only a note.",
+	return t.writeExpTool("prove_goal", "Call when you judge that a finding/fact proves a goal met. No evidence completes a goal automatically: observed tool output is not trusted on its own, so the server first filters the evidence and then a person must approve exactly it (this call waits for that decision; a rejection, timeout or cancellation leaves the goal open). Without an approver, goals are never auto-proven and unattended tasks wait for a person. Filters that refuse before anyone is asked: a finding must not be triaged away; a fact must be written by a worker with an observed confidence, a source of tool_output or third_party_intel (not inference, not target_response), linked to its intent, and quote verbatim a line of that intent's recorded tool output (results of ARTEX's own tools, subagents and local file reads do not count, and neither does text you wrote into a tool's input). Evidence a person rejected is not asked again (evidence_denied). A refusal changes nothing; the reason you give is only a note.",
 		obj(map[string]any{
 			"goal_id":     idp("goal node id"),
 			"evidence_id": idp("id of the finding/fact node that proves it"),
@@ -1353,19 +1352,18 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			proof, err := t.ts.ProveGoal(ctx, goal, ev)
 			var pe *db.GoalProofError
 			if errors.As(err, &pe) && pe.Code == db.GoalReasonValidationRequired && pe.Review != nil {
-				// Only target-derived evidence with one observation: a second, independent
-				// observation or the operator's approval of exactly this content is needed.
+				// Only a person's approval of exactly this evidence can complete the goal.
 				// The proof transaction is closed; the wait holds no lock.
 				if t.goalApprover == nil {
 					log.Printf("[goals] prove_refused code=%s approval=unavailable", pe.Code)
-					return actool.Errorf("prove_goal refused: " + err.Error() + "; no operator approval is available, so record a second observation of the same fact with a different tool or intent"), nil
+					return actool.Errorf("prove_goal refused: " + err.Error() + "; no approver is available, so the goal waits for a person"), nil
 				}
-				rec := t.goalApprovalRecord(ctx, goal, ev, pe.Review)
-				if !t.goalApprover(ctx, rec) {
+				if !t.goalApprover(ctx, t.goalApprovalRecord(goal, ev, pe.Review)) {
 					log.Printf("[goals] prove_refused code=%s approval=denied", pe.Code)
 					return actool.Errorf("prove_goal refused: the operator did not approve this evidence (rejected, timed out, cancelled or not recorded); nothing was changed"), nil
 				}
-				proof, err = t.ts.ProveGoalWith(ctx, goal, ev, db.GoalProofOptions{ApprovedDigest: pe.Review.Digest})
+				// The store reads the person's decision itself; the approver's answer is not trusted.
+				proof, err = t.ts.ProveGoal(ctx, goal, ev)
 			}
 			if err != nil {
 				if code := db.GoalProofCode(err); code != "" {
@@ -1399,16 +1397,21 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 // returns false for a rejection, a timeout, a cancellation and a failure to record.
 type GoalApprover func(ctx context.Context, record map[string]any) bool
 
-// SetGoalApprover wires the operator approval that prove_goal needs for evidence that
-// only a target's own content supports (nil = such proofs are refused).
+// SetGoalApprover wires the operator approval that every goal proof needs (nil = no goal
+// is ever proven by this tool set).
 func (t *ToolSet) SetGoalApprover(fn GoalApprover) { t.goalApprover = fn }
 
-// goalApprovalRecord is what the operator sees: the goal, the fact and where its evidence
-// was observed (tool, intent, origin). The digest of the review is what the approval binds
-// to; it is recomputed when the proof is retried.
-func (t *ToolSet) goalApprovalRecord(ctx context.Context, goalID, evidenceID int64, review *db.ProofReview) map[string]any {
-	rec := map[string]any{"goal_id": goalID, "evidence_id": evidenceID, "observations": review.Observations, "digest": review.Digest,
-		"note": "the evidence is content a target returned; it has one observation and could have been planted by the target"}
+// goalApprovalRecord is what the operator sees: the goal, the evidence and where it was
+// observed. The store looks the decision up by the digests of the review.
+func (t *ToolSet) goalApprovalRecord(goalID, evidenceID int64, review *db.ProofReview) map[string]any {
+	rec := map[string]any{"goal_id": goalID, "evidence_id": evidenceID, "evidence_kind": review.EvidenceKind,
+		"observations": review.Observations, "quoted_lines": review.QuotedLines,
+		"digest": review.Digest, "goal_digest": review.GoalDigest, "evidence_digest": review.EvidenceDigest,
+		"note": "nothing here is verified: a target can plant the quoted output, and the agent wrote the summary"}
+	if review.Finding != nil {
+		rec["finding"] = review.Finding
+		rec["note"] = "this finding was written by the agent and is not checked against recorded tool output"
+	}
 	if g, err := t.ts.GetNode(goalID); err == nil && g != nil {
 		rec["goal"] = json.RawMessage(g.Payload)
 	}

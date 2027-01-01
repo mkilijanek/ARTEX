@@ -10,7 +10,7 @@ import (
 	"github.com/mkilijanek/artex/db"
 )
 
-// #966: operator approval, provenance storage and the fail-closed classification.
+// #966: operator approval and provenance storage.
 
 func goalProof(t *testing.T, f goalFixture, goal int64) map[string]any {
 	t.Helper()
@@ -29,7 +29,8 @@ func TestApprovalCompletesATargetOnlyProofAndRecordsWhy(t *testing.T) {
 	f := newGoalFixture(t)
 	tsx := NewToolSet(f.ts, "planner")
 	var got map[string]any
-	tsx.SetGoalApprover(func(_ context.Context, rec map[string]any) bool { got = rec; return true })
+	approve := approveAll(t, f.d)
+	tsx.SetGoalApprover(func(ctx context.Context, rec map[string]any) bool { got = rec; return approve(ctx, rec) })
 	goal := f.goal(t, "flag found")
 	ev := boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{single: true})
 	res := callProve(t, tsx, goal, ev, "")
@@ -38,7 +39,7 @@ func TestApprovalCompletesATargetOnlyProofAndRecordsWhy(t *testing.T) {
 	}
 	// The operator saw the provenance: tool, intent and origin of each observation.
 	obs, _ := got["observations"].([]db.EvidenceObservation)
-	if len(obs) != 1 || obs[0].Tool != "bash" || obs[0].Origin != db.OriginTarget || obs[0].IntentID == 0 {
+	if len(obs) != 1 || obs[0].Tool != "bash" || obs[0].IntentID == 0 || len(obs[0].ResultSHA256) != 64 {
 		t.Fatalf("approval record lacks the provenance: %+v", got)
 	}
 	if got["evidence"] == nil || got["goal"] == nil || got["digest"] == "" {
@@ -72,17 +73,19 @@ func TestApprovalIsBoundToTheContentShown(t *testing.T) {
 	if !asProofErr(err, &pe) || pe.Review == nil {
 		t.Fatalf("want a review, got %v", err)
 	}
-	// Wrong digest and the digest of another fact both refuse.
+	// An approval of another digest (a made-up one, another fact's) does not apply.
 	for name, digest := range map[string]string{"garbage": "deadbeef", "other fact": otherDigest(t, f)} {
-		if _, err := f.ts.ProveGoalWith(t.Context(), goal, ev, db.GoalProofOptions{ApprovedDigest: digest}); db.GoalProofCode(err) != db.GoalReasonValidationRequired {
+		decideGoalRow(t, f.d, map[string]any{"digest": digest}, true, db.InterceptActor{Via: "web"})
+		if _, err := f.ts.ProveGoal(t.Context(), goal, ev); db.GoalProofCode(err) != db.GoalReasonValidationRequired {
 			t.Fatalf("%s: approval must not apply, got %v", name, err)
 		}
 	}
 	// The fact changes after the operator looked at it: the approved digest no longer matches.
+	decideGoalRow(t, f.d, map[string]any{"digest": pe.Review.Digest}, true, db.InterceptActor{Via: "web"})
 	if _, err := f.d.Exec(`UPDATE exploration_nodes SET content_version=content_version+1 WHERE id=$1`, ev); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.ts.ProveGoalWith(t.Context(), goal, ev, db.GoalProofOptions{ApprovedDigest: pe.Review.Digest}); db.GoalProofCode(err) != db.GoalReasonValidationRequired {
+	if _, err := f.ts.ProveGoal(t.Context(), goal, ev); db.GoalProofCode(err) != db.GoalReasonValidationRequired {
 		t.Fatalf("a fact changed since the review must need a new approval, got %v", err)
 	}
 	if goalState(t, f.ts, goal) != "open" {
@@ -122,34 +125,28 @@ func TestApprovalNeverWaivesTheOtherChecks(t *testing.T) {
 	}
 }
 
-func TestValidationNeedsADifferentToolOrIntent(t *testing.T) {
+// No number or mix of observations replaces the person.
+func TestNoObservationCountCompletesAGoal(t *testing.T) {
 	f := newGoalFixture(t)
 	tsx := NewToolSet(f.ts, "planner")
-	// Two results of the same tool on the same intent are one observation.
-	goal := f.goal(t, "same tool twice")
-	ev := boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{sameTool: true})
-	if res := callProve(t, tsx, goal, ev, ""); !res.IsError || !strings.Contains(res.Flatten(), db.GoalReasonValidationRequired) {
-		t.Fatalf("the same tool twice is not independent: %q", res.Flatten())
-	}
-	// Different tool, same intent, and the same tool on another intent both count.
-	goal2 := f.goal(t, "different tool")
-	ev2 := boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{})
-	if res := callProve(t, tsx, goal2, ev2, ""); res.IsError {
-		t.Fatalf("a different tool validates: %q", res.Flatten())
-	}
-	if p := goalProof(t, f, goal2); p["validation"] != db.ValidationIndependent {
-		t.Fatalf("stored proof: %+v", p)
+	for name, b := range map[string]factBinding{"one": {single: true}, "same tool twice": {sameTool: true}, "two tools": {}} {
+		goal := f.goal(t, name)
+		ev := boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", b)
+		if res := callProve(t, tsx, goal, ev, ""); !res.IsError || !strings.Contains(res.Flatten(), db.GoalReasonValidationRequired) || goalState(t, f.ts, goal) != "open" {
+			t.Errorf("%s: %q", name, res.Flatten())
+		}
 	}
 }
 
 func TestAModelCannotSeedAProofOnAGoal(t *testing.T) {
 	f := newGoalFixture(t)
-	id, err := f.ts.AddGoal(map[string]any{"text": "g", "proof": map[string]any{"validation": "operator_approval"}}, "planner")
+	id, err := f.ts.AddGoal(map[string]any{"text": "g", "proof": map[string]any{"validation": "operator_approval"}, "superseded_proofs": []any{"x"}}, "planner")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if goalProof(t, f, id) != nil {
-		t.Fatal("a goal created with a proof key kept it")
+	n, err := f.ts.GetNode(id)
+	if err != nil || goalProof(t, f, id) != nil || strings.Contains(string(n.Payload), "superseded_proofs") {
+		t.Fatalf("a goal created with a proof key kept it: %v", err)
 	}
 }
 
@@ -163,7 +160,7 @@ func TestConcurrentApprovedProofsOfOneGoal(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			tsx := NewToolSet(f.ts, "planner") // one tool set per planner, as at runtime
-			tsx.SetGoalApprover(func(context.Context, map[string]any) bool { return true })
+			tsx.SetGoalApprover(approveAll(t, f.d))
 			callProve(t, tsx, goal, ev, "")
 		}()
 	}
@@ -177,7 +174,7 @@ func TestConcurrentApprovedProofsOfOneGoal(t *testing.T) {
 func TestConcurrentProveGoalOnOneToolSet(t *testing.T) {
 	f := newGoalFixture(t)
 	tsx := NewToolSet(f.ts, "planner")
-	tsx.SetGoalApprover(func(context.Context, map[string]any) bool { return true })
+	tsx.SetGoalApprover(approveAll(t, f.d))
 	goal := f.goal(t, "flag found")
 	ev := boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{single: true})
 	var wg sync.WaitGroup
