@@ -240,3 +240,44 @@ func TestTestEndpointStructuredDeleteIsMatchedByTheBuiltinRule(t *testing.T) {
 	lab.Reset()
 	requireRan(t, postToolTestOn(t, s, "http", map[string]any{"method": "PUT", "url": lab.URL() + "/echo"}, nil))
 }
+
+// A method override makes an origin treat a POST as a DELETE: the built-in DELETE rule matches the effective method
+// (override headers, _method in the query or a form body, a method key in a JSON body), on the agent path and the test
+// endpoint, and nothing is sent. Other encodings stay outside (docs/SANDBOX.md).
+func TestAgentHTTPCallMethodOverrideIsIntercepted(t *testing.T) {
+	s, _ := agentGateServer(t)
+	lab := newCredLab(t, "127.0.0.2:0", false)
+	setCredPolicy(t, credStaticRules(nil, nil), "1", nil)
+	ctx := agent.WithRunInfo(t.Context(), credRI)
+	cases := []struct {
+		name string
+		exec map[string]any
+	}{
+		{"X-HTTP-Method-Override", map[string]any{"method": "POST", "url": lab.URL() + "/echo", "headers": map[string]string{"X-HTTP-Method-Override": "DELETE"}}},
+		{"x-method-override, lower case", map[string]any{"method": "POST", "url": lab.URL() + "/echo", "headers": map[string]string{"x-method-override": "delete"}}},
+		{"_method in the query", map[string]any{"method": "POST", "url": lab.URL() + "/echo?_method=DELETE"}},
+		{"_method in a form body", map[string]any{"method": "POST", "url": lab.URL() + "/echo", "body": "a=1&_method=DELETE"}},
+		{"method in a JSON body", map[string]any{"method": "POST", "url": lab.URL() + "/echo", "body": `{"method":"DELETE"}`}},
+		{"override through a parameter", map[string]any{"method": "POST", "url": lab.URL() + "/echo", "headers": map[string]string{"X-HTTP-Method-Override": "{m}"}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			lab.Reset()
+			requireIntercepted(t, customToolCall(t, s, ctx, "ctg_tool", "http", c.exec, gateSchema("m"), map[string]any{"m": "DELETE"}))
+			requireNoHits(t, "the lab", lab)
+			lab.Reset()
+			got := postToolTestOn(t, s, "http", c.exec, map[string]any{"m": "DELETE"})
+			if !got.IsError || !strings.Contains(got.Text, "intercept") {
+				t.Fatalf("test endpoint: want an intercept refusal, got %q", credTrunc(got.Text))
+			}
+			requireNoHits(t, "the lab", lab)
+		})
+	}
+	t.Run("an override to another method runs (allowed use)", func(t *testing.T) {
+		lab.Reset()
+		requireRan(t, customToolCall(t, s, ctx, "ctg_tool", "http", map[string]any{"method": "POST", "url": lab.URL() + "/echo", "headers": map[string]string{"X-HTTP-Method-Override": "PUT"}}, gateSchema("m"), nil))
+		if len(lab.Hits()) != 1 {
+			t.Fatalf("lab got %d request(s)", len(lab.Hits()))
+		}
+	})
+}

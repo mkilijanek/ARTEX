@@ -115,10 +115,33 @@ func TestAgentCustomCallGateDecisions(t *testing.T) {
 		}
 		requireNoHits(t, "the lab", lab)
 	})
-	t.Run("a server with no interceptor has no rules to apply (as for every tool)", func(t *testing.T) {
+	t.Run("no interceptor: refused, nothing sent (fail closed)", func(t *testing.T) {
 		lab.Reset()
 		stubTestToolPolicy(t, nil)
-		requireRan(t, call(dbLessServer(t)))
+		requireIntercepted(t, call(dbLessServer(t)))
+		requireNoHits(t, "the lab", lab)
+	})
+	t.Run("a reload that fails after Ready is a refusal, not no match", func(t *testing.T) {
+		lab.Reset()
+		p := &stubPolicy{matchErr: errors.New("reload failed")}
+		got := call(stubGateServer(t, p))
+		requireIntercepted(t, got)
+		if !strings.Contains(got.Text, "unavailable") {
+			t.Fatalf("text %q", got.Text)
+		}
+		requireNoHits(t, "the lab", lab)
+		// The same through the guard-dedupe match of an enabled key.
+		q := &stubPolicy{rules: map[string]string{"stored-": "deny"}, enabled: true}
+		q.matchErrAfter = 1
+		q.matchErr = errors.New("reload failed")
+		requireIntercepted(t, call(stubGateServer(t, q)))
+	})
+	t.Run("the approval shows the matched rule and a masked operation", func(t *testing.T) {
+		p := &stubPolicy{rules: map[string]string{"stored-": "ask"}, askOK: false}
+		call(stubGateServer(t, p))
+		if len(p.asked) != 1 || !strings.Contains(p.asked[0], `"matched_rule":"stub:stored-"`) {
+			t.Fatalf("approval record %q", p.asked)
+		}
 	})
 	t.Run("no rule matches: runs", func(t *testing.T) {
 		lab.Reset()
@@ -160,13 +183,39 @@ func TestAgentCustomCallGateDecisions(t *testing.T) {
 	})
 }
 
-// The agent-path audit form for a command or a script holds the call's parameters, not the rendered template.
+// The agent-path record of a command or a script shows the parameters, the matched rule and that the rendered text is
+// hidden; the rules still see the rendered command.
 func TestAgentCustomCallAuditForCommandIsTheParameters(t *testing.T) {
 	op := buildCustomOp("command", []byte(`{"command":"run --token `+boundaryMarker+` {x}"}`), map[string]any{"x": "val"})
-	if strings.Contains(string(op.agentAudit), boundaryMarker) || !strings.Contains(string(op.agentAudit), "val") {
-		t.Fatalf("agent audit %q", op.agentAudit)
+	rec := string(op.agentAuditFor("my rule"))
+	if strings.Contains(rec, boundaryMarker) || !strings.Contains(rec, `"x":"val"`) || !strings.Contains(rec, `"matched_rule":"my rule"`) || !strings.Contains(rec, "rendered") || !strings.Contains(rec, "hidden") {
+		t.Fatalf("agent audit %q", rec)
 	}
 	if !strings.Contains(string(op.match), boundaryMarker) {
 		t.Fatalf("the rules must see the rendered command: %q", op.match)
+	}
+}
+
+// A token in a stored url path reaches neither the approval nor the log; a path segment a parameter supplied and the
+// plain words of the path stay, so the approver still sees what is called.
+func TestAgentCustomCallAuditMasksTokensInTheURLPath(t *testing.T) {
+	const tok = "bot123456:AAH-SECRETtokenvalue_xyz"
+	op := buildCustomOp("http", []byte(`{"method":"POST","url":"https://api.test/`+tok+`/sendMessage/{chat}?k=v&token=abc"}`), map[string]any{"chat": "42"})
+	rec := string(op.agentAuditFor("r"))
+	if strings.Contains(rec, "AAH") || strings.Contains(rec, "bot123456") || strings.Contains(rec, "abc") {
+		t.Fatalf("a stored token reached the record: %q", rec)
+	}
+	for _, want := range []string{"https://api.test/", "sendMessage", "/42", "********"} {
+		if !strings.Contains(rec, want) {
+			t.Fatalf("record lost %q: %q", want, rec)
+		}
+	}
+	if !strings.Contains(string(op.match), tok) {
+		t.Fatalf("the rules must still see the real url: %q", op.match)
+	}
+	// A token a parameter supplies is the call's own input and is shown, as in the call's own record.
+	op = buildCustomOp("http", []byte(`{"method":"GET","url":"https://api.test/v1/users/{id}"}`), map[string]any{"id": "bot9:SUPPLIED"})
+	if !strings.Contains(string(op.agentAuditFor("r")), "bot9:SUPPLIED") || !strings.Contains(string(op.agentAuditFor("r")), "/v1/users/") {
+		t.Fatalf("parameter segment or plain words masked: %q", op.agentAuditFor("r"))
 	}
 }

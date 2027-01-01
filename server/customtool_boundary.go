@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"regexp"
 	"strings"
 
 	"github.com/mkilijanek/artex/intercept"
@@ -281,7 +282,7 @@ func restoreMaskedHTTPExec(incoming, stored json.RawMessage) (json.RawMessage, e
 type testToolPolicy interface {
 	Ready() error
 	IsToolEnabled(name string) bool
-	MatchCall(toolNames []string, inputs [][]byte) (intercept.Decision, bool)
+	MatchCall(toolNames []string, inputs [][]byte) (intercept.Decision, bool, error)
 	Judge(ctx context.Context, tool string, arguments json.RawMessage) (intercept.Decision, bool)
 	Log(ctx context.Context, convID int64, dec intercept.Decision, toolName string, input []byte, status string)
 	HandleAsk(ctx context.Context, convID int64, dec intercept.Decision, toolName string, input []byte) bool
@@ -313,10 +314,116 @@ type customOp struct {
 	// audit is what the test endpoint records, approves and gives the judge: no header values, no url or proxy
 	// userinfo. Its record is administrator-only (custom_tool_test).
 	audit json.RawMessage
-	// agentAudit is what an agent's call records under the tool's own key, which an analyst may read: the http form
-	// without a stored body too (a stored body is a credential, GHSA-8wjf), and for a command or a script the call's
-	// parameters, as the call's own record already holds them, never the rendered template.
-	agentAudit json.RawMessage
+	// agentAudit is what an agent's call records, shows an approver and gives the log under the tool's own key, which an
+	// analyst may read. Stored credentials are not in it: the http form has no header values, no userinfo, no secret
+	// query value, no stored body (a credential, GHSA-8wjf) and masks the literal path segments that look like a token
+	// (a bot token or webhook id in a path); a command or a script shows the call's parameters and a note that the
+	// rendered text is hidden, because its operator-written template may hold stored secrets and cannot be masked
+	// reliably. agentAuditFor adds the rule that matched.
+	agentAudit map[string]any
+}
+
+// agentAuditFor is the record of a call a rule matched: the masked operation and the name of the rule.
+func (o customOp) agentAuditFor(rule string) json.RawMessage {
+	out := make(map[string]any, len(o.agentAudit)+1)
+	for k, v := range o.agentAudit {
+		out[k] = v
+	}
+	out["matched_rule"] = rule
+	return encodeNoHTML(out)
+}
+
+const renderedHiddenNote = "hidden: the operator-defined command or code may contain stored secrets"
+
+// renderTemplateLit is renderTemplate that also reports, per byte of the result, whether it is template text (true) or
+// an inserted parameter value (false).
+func renderTemplateLit(tmpl string, params map[string]any) (string, []bool) {
+	var b strings.Builder
+	lit := make([]bool, 0, len(tmpl))
+	for i := 0; i < len(tmpl); {
+		if tmpl[i] == '{' {
+			if j := strings.IndexAny(tmpl[i+1:], "{}"); j >= 0 && tmpl[i+1+j] == '}' {
+				if v, ok := params[tmpl[i+1:i+1+j]]; ok {
+					val := valToStr(v)
+					b.WriteString(val)
+					for range len(val) {
+						lit = append(lit, false)
+					}
+					i += j + 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(tmpl[i])
+		lit = append(lit, true)
+		i++
+	}
+	return b.String(), lit
+}
+
+var (
+	plainPathWord = regexp.MustCompile(`^[A-Za-z][A-Za-z_.~-]*$`)
+	shortNumber   = regexp.MustCompile(`^[0-9]{1,6}$`)
+	versionSeg    = regexp.MustCompile(`^v?[0-9][0-9.]{0,9}$`)
+)
+
+// secretLikeSegment reports whether a literal path segment of a stored url may be a token: anything that is not a
+// plain word, a short number or a version. A token made only of letters and under 12 characters is not recognised.
+func secretLikeSegment(seg string) bool {
+	switch {
+	case seg == "", shortNumber.MatchString(seg), versionSeg.MatchString(seg):
+		return false
+	case plainPathWord.MatchString(seg) && len(seg) <= 32:
+		mixed := strings.ToLower(seg) != seg && strings.ToUpper(seg) != seg
+		return mixed && len(seg) >= 12
+	}
+	return true
+}
+
+// maskURLPathSecrets masks the path segments of a rendered url that come wholly from the tool's template text and look
+// like a token (a Telegram bot token, a webhook id). Segments a parameter supplied are the call's own and stay.
+func maskURLPathSecrets(rendered string, lit []bool) string {
+	sch := strings.Index(rendered, "://")
+	if sch < 0 {
+		return rendered
+	}
+	ps := strings.IndexByte(rendered[sch+3:], '/')
+	if ps < 0 {
+		return rendered
+	}
+	ps += sch + 3
+	pe := len(rendered)
+	if q := strings.IndexAny(rendered[ps:], "?#"); q >= 0 {
+		pe = ps + q
+	}
+	var b strings.Builder
+	b.WriteString(rendered[:ps])
+	for i := ps; i < pe; {
+		if rendered[i] == '/' {
+			b.WriteByte('/')
+			i++
+			continue
+		}
+		j := i
+		for j < pe && rendered[j] != '/' {
+			j++
+		}
+		allLit := true
+		for k := i; k < j; k++ {
+			if !lit[k] {
+				allLit = false
+				break
+			}
+		}
+		if allLit && secretLikeSegment(rendered[i:j]) {
+			b.WriteString(maskedSecret)
+		} else {
+			b.WriteString(rendered[i:j])
+		}
+		i = j
+	}
+	b.WriteString(rendered[pe:])
+	return b.String()
 }
 
 // inputs returns the renderings the rules are matched against.
@@ -336,13 +443,13 @@ func buildCustomOp(kind string, execRaw json.RawMessage, params map[string]any) 
 		var spec commandExec
 		_ = json.Unmarshal(execRaw, &spec)
 		in := encodeNoHTML(map[string]any{"command": renderTemplate(spec.Command, params, shellQuote)})
-		return customOp{tool: "Bash", match: in, audit: in, agentAudit: encodeNoHTML(params)}
+		return customOp{tool: "Bash", match: in, audit: in, agentAudit: map[string]any{"parameters": params, "rendered": renderedHiddenNote}}
 	case "script":
 		// The interpreter runs on the panel like a Bash command; the parameters reach it on stdin.
 		var spec scriptExec
 		_ = json.Unmarshal(execRaw, &spec)
 		in := encodeNoHTML(map[string]any{"code": spec.Code, "params": params})
-		return customOp{tool: "Bash", match: in, audit: in, agentAudit: encodeNoHTML(params)}
+		return customOp{tool: "Bash", match: in, audit: in, agentAudit: map[string]any{"parameters": params, "rendered": renderedHiddenNote}}
 	case "http":
 		var spec httpExec
 		_ = json.Unmarshal(execRaw, &spec)
@@ -366,6 +473,7 @@ func buildCustomOp(kind string, execRaw json.RawMessage, params map[string]any) 
 		}
 		var body string
 		agentMasked := map[string]any{}
+		renderedURL, lit := renderTemplateLit(spec.URL, p)
 		if spec.Body != "" {
 			body = renderTemplate(spec.Body, p, identity)
 			call["body"] = body
@@ -380,11 +488,12 @@ func buildCustomOp(kind string, execRaw json.RawMessage, params map[string]any) 
 		for k, v := range masked {
 			agentMasked[k] = v
 		}
+		agentMasked["url"] = maskURLQuery(maskURLUserinfo(maskURLPathSecrets(renderedURL, lit)))
 		if spec.Body != "" {
 			agentMasked["body"] = maskedSecret
 		}
 		return customOp{
-			tool: "WebFetch", match: encodeNoHTML(call), audit: encodeNoHTML(masked), agentAudit: encodeNoHTML(agentMasked),
+			tool: "WebFetch", match: encodeNoHTML(call), audit: encodeNoHTML(masked), agentAudit: agentMasked,
 			text: intercept.HTTPCallText(method, rendered, headers, body),
 		}
 	}
@@ -426,7 +535,11 @@ func (s *Server) gateTestTool(ctx context.Context, kind string, execRaw json.Raw
 		return "", errTestPolicyUnavailable
 	}
 	ctx = intercept.WithCall(ctx, testToolAuditName, audit)
-	dec, matched := pol.MatchCall([]string{tool}, op.inputs())
+	dec, matched, merr := pol.MatchCall([]string{tool}, op.inputs())
+	if merr != nil {
+		log.Printf("[customtool] test refused: intercept rules unavailable")
+		return "", errTestPolicyUnavailable
+	}
 	if !matched && pol.IsToolEnabled(tool) {
 		dec, matched = pol.Judge(ctx, tool, audit)
 	}
@@ -474,23 +587,32 @@ var errCallPolicyUnavailable = errors.New("the intercept rules are unavailable; 
 // ones every tool call goes through, tried in priority order on the tool's own key and on the built-in tool the
 // operation equals (Bash, WebFetch); the first match decides, so an allow rule keeps the meaning it has: it lets the
 // call through, and is not recorded for a tool the list does not name. deny refuses the call, ask waits for an
-// approval and refuses without one. It returns the refusal text, or "" to run. Rules that cannot be read refuse the
-// call (fail closed); a server without an interceptor has no rules to apply, as for every other tool. in is the raw
+// approval and refuses without one. It returns the refusal text, or "" to run. Every edge fails closed: rules
+// that cannot be read (also when the reload fails between the check and the match), no interceptor and an operation
+// that could not be rendered refuse the call. in is the raw
 // input the model sent (what the guard matched).
 func (s *Server) gateCustomCall(ctx context.Context, key, kind string, in, execRaw json.RawMessage, params map[string]any) string {
-	pol := testToolPolicyOf(s)
-	if pol == nil {
-		return ""
-	}
 	op := buildCustomOp(kind, execRaw, params)
-	if op.tool == "" || op.match == nil {
-		return ""
+	if op.tool == "" {
+		return "" // an unknown kind runs nothing; the caller reports it
+	}
+	// From here every edge refuses: the gate is the fail-closed layer. No interceptor, an operation that could not be
+	// rendered, rules that cannot be read and a rule set that fails to reload between the check and the match are all
+	// refusals, never a run.
+	pol := testToolPolicyOf(s)
+	if pol == nil || op.match == nil {
+		log.Printf("[customtool] call refused: no intercept policy or operation to judge")
+		return callRefusal(errCallPolicyUnavailable.Error())
 	}
 	if err := pol.Ready(); err != nil {
 		log.Printf("[customtool] call refused: intercept rules unavailable")
 		return callRefusal(errCallPolicyUnavailable.Error())
 	}
-	dec, matched := pol.MatchCall([]string{key, op.tool}, op.inputs())
+	dec, matched, err := pol.MatchCall([]string{key, op.tool}, op.inputs())
+	if err != nil {
+		log.Printf("[customtool] call refused: intercept rules unavailable")
+		return callRefusal(errCallPolicyUnavailable.Error())
+	}
 	if !matched {
 		return ""
 	}
@@ -499,27 +621,33 @@ func (s *Server) gateCustomCall(ctx context.Context, key, kind string, in, execR
 	// time: asking again could refuse a call the operator just approved. A different rule, which only the rendered
 	// operation (or the other name) hits, still applies.
 	if pol.IsToolEnabled(key) {
-		if gd, gm := pol.MatchCall([]string{key}, [][]byte{in}); gm && gd.RuleID == dec.RuleID && gd.RuleName == dec.RuleName {
+		gd, gm, gerr := pol.MatchCall([]string{key}, [][]byte{in})
+		if gerr != nil {
+			log.Printf("[customtool] call refused: intercept rules unavailable")
+			return callRefusal(errCallPolicyUnavailable.Error())
+		}
+		if gm && gd.RuleID == dec.RuleID && gd.RuleName == dec.RuleName {
 			return ""
 		}
 	}
-	ctx = intercept.WithCall(ctx, key, op.agentAudit)
+	audit := op.agentAuditFor(dec.RuleName)
+	ctx = intercept.WithCall(ctx, key, audit)
 	convID := intercept.ConvIDFromContext(ctx)
 	switch dec.Action {
 	case "allow":
 		return ""
 	case "deny":
-		pol.Log(ctx, convID, dec, key, op.agentAudit, "denied")
+		pol.Log(ctx, convID, dec, key, audit, "denied")
 		return callRefusal(dec.Message)
 	case "ask":
 		if ctx.Err() != nil {
 			return callRefusal("work cancelled; platform safety controls blocked execution")
 		}
-		if !pol.HandleAsk(ctx, convID, dec, key, op.agentAudit) {
+		if !pol.HandleAsk(ctx, convID, dec, key, audit) {
 			return callRefusal("manual approval not granted (user rejected or approval timed out)")
 		}
 		return ""
 	}
-	pol.Log(ctx, convID, dec, key, op.agentAudit, "denied")
+	pol.Log(ctx, convID, dec, key, audit, "denied")
 	return callRefusal("unknown intercept decision")
 }

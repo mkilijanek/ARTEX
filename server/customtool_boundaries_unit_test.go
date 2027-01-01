@@ -25,12 +25,14 @@ import (
 // stubPolicy is a testToolPolicy: rules are substrings of the match input mapped to an action; it records what it
 // was shown, so a test can compare it with what the run sent.
 type stubPolicy struct {
-	mu       sync.Mutex
-	rules    map[string]string // substring -> action
-	readyErr error
-	enabled  bool
-	judge    *intercept.Decision
-	askOK    bool
+	mu                        sync.Mutex
+	rules                     map[string]string // substring -> action
+	readyErr                  error
+	matchErrAfter, matchCalls int   // MatchCall fails from its (matchErrAfter+1)th call on
+	matchErr                  error // MatchCall fails (a reload that failed after Ready)
+	enabled                   bool
+	judge                     *intercept.Decision
+	askOK                     bool
 
 	matched, judged, logged, asked []string
 	seenInputs                     []string // every rendering the rules were matched against
@@ -38,9 +40,13 @@ type stubPolicy struct {
 
 func (p *stubPolicy) Ready() error              { return p.readyErr }
 func (p *stubPolicy) IsToolEnabled(string) bool { return p.enabled }
-func (p *stubPolicy) MatchCall(tools []string, inputs [][]byte) (intercept.Decision, bool) {
+func (p *stubPolicy) MatchCall(tools []string, inputs [][]byte) (intercept.Decision, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.matchCalls++
+	if p.matchErr != nil && p.matchCalls > p.matchErrAfter {
+		return intercept.Decision{}, false, p.matchErr
+	}
 	p.matched = append(p.matched, tools[0]+" "+string(inputs[0]))
 	for _, in := range inputs {
 		p.seenInputs = append(p.seenInputs, string(in))
@@ -48,11 +54,11 @@ func (p *stubPolicy) MatchCall(tools []string, inputs [][]byte) (intercept.Decis
 	for sub, action := range p.rules {
 		for _, in := range inputs {
 			if strings.Contains(string(in), sub) {
-				return intercept.Decision{Action: action, Message: "stub rule " + sub, RuleName: "stub:" + sub}, true
+				return intercept.Decision{Action: action, Message: "stub rule " + sub, RuleName: "stub:" + sub}, true, nil
 			}
 		}
 	}
-	return intercept.Decision{}, false
+	return intercept.Decision{}, false, nil
 }
 func (p *stubPolicy) Judge(_ context.Context, tool string, in json.RawMessage) (intercept.Decision, bool) {
 	p.mu.Lock()

@@ -546,18 +546,23 @@ func judgeActionLabel(action string) string {
 // Returns (Decision, true) for the first matching enabled rule, or
 // (Decision{}, false) if no rule matches.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
-	return i.MatchCall([]string{toolName}, [][]byte{input})
+	dec, ok, _ := i.MatchCall([]string{toolName}, [][]byte{input})
+	return dec, ok
 }
 
 // MatchCall is Match for one call that can be read in more than one way: every name the call answers to (a custom
 // tool's own key and the built-in tool its operation equals) and every rendering of its input (the JSON the tool
 // receives, and the decoded text of its structured fields, see HTTPCallText). A rule matches when it matches any
 // name (target tool_name) or any rendering (target tool_input); rules are tried in priority order and the first
-// match decides, exactly as Match does. With no name or no rendering nothing can match.
-func (i *Interceptor) MatchCall(toolNames []string, inputs [][]byte) (Decision, bool) {
+// match decides, exactly as Match does. With no name or no rendering nothing can match. Unlike Match, a rule set
+// that cannot be read is returned as an error, so a caller that must fail closed can refuse (Match treats it as no match).
+func (i *Interceptor) MatchCall(toolNames []string, inputs [][]byte) (Decision, bool, error) {
 	rules, err := i.rules()
-	if err != nil || len(rules) == 0 {
-		return Decision{}, false
+	if err != nil {
+		return Decision{}, false, err
+	}
+	if len(rules) == 0 {
+		return Decision{}, false, nil
 	}
 	for _, r := range rules {
 		if ruleMatchesCall(r, toolNames, inputs) {
@@ -574,10 +579,10 @@ func (i *Interceptor) MatchCall(toolNames []string, inputs [][]byte) (Decision, 
 				TimeoutEnabled: r.TimeoutEnabled,
 				TimeoutSeconds: r.TimeoutSeconds,
 				TimeoutAction:  r.TimeoutAction,
-			}, true
+			}, true, nil
 		}
 	}
-	return Decision{}, false
+	return Decision{}, false, nil
 }
 
 func ruleMatchesCall(r compiledRule, toolNames []string, inputs [][]byte) bool {

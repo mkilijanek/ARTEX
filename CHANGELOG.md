@@ -112,9 +112,13 @@ All notable changes to this project are documented in this file. The format is b
 - Intercept rules see the structured operation of an `http` custom tool: method, url, headers and body are matched as
   decoded text too, so the built-in DELETE rule matches `"method":"DELETE"` and a newline or quote in a body no
   longer escapes a rule.
+- The decoded text also carries the effective method: the values of `X-HTTP-Method-Override`, `X-Method-Override`,
+  `X-HTTP-Method` and `X-Method`, `_method` in the query or a form body, and a `method` / `_method` key of a JSON object
+  body each become a method line, so the DELETE rule matches them. Other encodings (XML, multipart, nested JSON, an
+  override only the origin defines) are not read: a rule cannot see them.
 - Every custom tool call is now judged by the intercept rules on the operation it will run (the rendering the test
   endpoint checks), whether or not its key is on the intercept-enabled list. An unreadable rule set refuses the call.
-  The record under the tool's key holds no stored header, body or url credential.
+  Every edge of that check fails closed (no interceptor, unreadable or failing rule reload). The record under the tool's key, which an approver and an analyst read, names the matched rule and holds no stored header, body, url credential or token-like path segment; for a command or script it shows the parameters and says the rendered text is hidden.
 
 ### Security: task scope and task rules in every sandbox mode, for tasks and retests; remote MCP disabled for them (Refs #794, Refs #805, Refs #559)
 

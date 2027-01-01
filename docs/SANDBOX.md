@@ -375,3 +375,12 @@ scope entries or allow rules. Porting the approval record is a follow-up.
   `ARTEX_SANDBOX_FILETOOLS_UNCONFINED=1` to accept the bridge between tasks. Chat and other sessions that carry no
   task sandbox context are not confined.
 - A proxy configured on an `http` custom tool must itself be inside the task scope.
+
+### Intercept rules and the effective method of an `http` custom tool (#889)
+
+The intercept rules match an `http` custom tool's operation as JSON and as decoded text (method, url, headers, body).
+The text carries, as method lines, the method override forms of common frameworks: the `X-HTTP-Method-Override`,
+`X-Method-Override`, `X-HTTP-Method` and `X-Method` headers, `_method` in the query or in a form body, and a `method`
+or `_method` key of a JSON object body, so the built-in DELETE rule matches them. An override that is encoded
+otherwise (XML, multipart, nested JSON) or that only the origin defines is not seen by a rule; do not rely on the
+DELETE rule alone where an origin honours such overrides.
