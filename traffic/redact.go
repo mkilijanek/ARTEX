@@ -330,8 +330,8 @@ func unescapePercent(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
 		if s[i] == '%' && i+2 < len(s) {
-			if r, ok := hexValue(s[i+1 : i+3]); ok {
-				b.WriteByte(byte(r))
+			if c, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				b.WriteByte(byte(c))
 				i += 2
 				continue
 			}
