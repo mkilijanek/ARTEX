@@ -126,6 +126,14 @@ var dosShapes = []dosShape{
 	{"arithmetic repeated over a chain", func(n int) string {
 		return "b=1; a='" + strings.Repeat("b ", 1000) + "'; c='" + strings.Repeat("a ", 1000) + "'; echo " + strings.Repeat("$((c)) ", n)
 	}, nil, []int{10, 1000, 3000}},
+	{"taint of a chain read between assignments", func(n int) string {
+		var b strings.Builder
+		b.WriteString("v0=a")
+		for i := 1; i < 200; i++ {
+			fmt.Fprintf(&b, "; v%d=v%d", i, i-1)
+		}
+		return b.String() + strings.Repeat(`; t=1; : $((v199)); echo "$v199"`, n)
+	}, nil, []int{1, 100, 900}},
 	{"arithmetic over a cycle of variables", func(n int) string {
 		return "a='" + strings.Repeat("b ", n) + "'; b='" + strings.Repeat("a ", n) + "'; echo $((a))"
 	}, []int{1, 1000, 7000}, nil},

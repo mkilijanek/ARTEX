@@ -613,3 +613,26 @@ deny	x='a[$(r""m -r -f ./d)]'; set -- "$x"; echo ${!1}
 deny	x='a[$(r""m -r -f ./d)]'; set -- "$x"; echo ${!@}
 deny	x='a[$(r""m -r -f ./d)]'; cat <<E\N${!x}\NE
 deny	x='a[$(r""m -r -f ./d)]'; y=abc; cat <<E\N${y:x}\NE
+## round 9B: the taint rule, and shapes the differential fuzz found
+deny	x='a[$(r""m -r -f ./d)]'; y=$x; z=y; : $((z))
+deny	x='a[$(r""m -r -f ./d)]'; y=x; z=y; [[ "$z" -eq 1 ]]
+deny	x='a[$(r""m -r -f ./d)]'; y=$x; printf -v "$y" %s 1
+deny	x='a[$(r""m -r -f ./d)]'; y=$x; test -v "$y"
+deny	x='a[$(r""m -r -f ./d)]'; [[ a && x -eq 1 ]]
+deny	x='a[$(r""m -r -f ./d)]'; [[ a == b || -v y ]]; y=$x; echo $y; : $((y))
+deny	x='a[$(r""m -r -f ./d)]'; true && builtin printf -v 'a[$(r""m -r -f ./d)]' %s 1
+deny	x='a[$(r""m -r -f ./d)]'; command test -v 'a[$(r""m -r -f ./d)]'
+deny	x='a[$(r""m -r -f ./d)]'; n=z; z=1; for i in 1 2; do : $((n)); z=$x; done
+deny	x='a[$(r""m -r -f ./d)]'; function g { z=x; }; z=1; g; : $((z))
+deny	x='a[$(r""m -r -f ./d)]'; z=1; for i in 1 2; do test -v "$z"; z=$x; done
+deny	x='a[$(r""m -r -f ./d)]'; z=1; f(){ : $((z)); }; z=$x; f
+deny	x='a[$(r""m -r -f ./d)]'; declare -n r=y; y=$x; test -v "$r"
+deny	x='a[$(r""m -r -f ./d)]'; echo "$(z=1; for i in 1 2; do [[ z -eq 1 ]]; z=x; done)"
+deny	x='a[$(r""m -r -f ./d)]'; if true; then y=$x; fi; echo $((y))
+deny	x='a[$(r""m -r -f ./d)]'; set -- "$x"; echo $(($1))
+deny	x='a[$(r""m -r -f ./d)]'; echo $(( $(echo "$x") ))
+deny	x='a[$(r""m -r -f ./d)]'; y=abc; set -- "$x"; echo ${y:$1}
+deny	[[ a && 'a[$(r""m -r -f ./d)]' -eq 1 ]]
+deny	[[ a == b || -v 'a[$(r""m -r -f ./d)]' ]]
+deny	true; if true; then PS4='$(r""m -r -f ./d)'; set -x; :; fi
+deny	env 'BASH_FUNC_f%%=() { r""m -r -f ./d; }' bash -c f

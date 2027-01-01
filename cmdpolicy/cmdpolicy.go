@@ -419,11 +419,13 @@ type ch struct {
 type word []ch
 
 type simpleCmd struct {
-	words   []word
-	bodies  []string // heredoc / here-string bodies fed to the command (Wild marks unknown text)
-	piped   bool     // stdin comes from the previous command through |
-	cond    bool     // runs only conditionally (after &&, ||) or in a pipeline subshell
-	certain bool     // its variable assignments certainly take effect in this shell
+	words    []word
+	bodies   []string   // heredoc / here-string bodies fed to the command (Wild marks unknown text)
+	piped    bool       // stdin comes from the previous command through |
+	cond     bool       // runs only conditionally (after &&, ||) or in a pipeline subshell
+	certain  bool       // its variable assignments certainly take effect in this shell
+	marks    []wordMark // words that expand a tainted value
+	hereMark uint8      // the same, of a here-string
 }
 
 type pendingDoc struct {
@@ -442,6 +444,11 @@ type varVal struct {
 	wild    bool // some value is only known at run time (a command's output, read, ...)
 	integer bool // declare -i: assigned values are evaluated as arithmetic
 	nameref bool // declare -n: what is assigned names another variable
+	env     bool // it may still hold what it had before: from the environment
+	lit     bool // an array literal of words that are all fully known and clean
+	// Taint does not depend on the order of the text (loops, functions, traps):
+	bad  bool     // it was ever given a value that is not known or may be code
+	refs []string // the names any value it was ever given mentions
 }
 
 const (
@@ -475,6 +482,14 @@ type lexer struct {
 	numeric bool // the value being assigned is an integer whatever it is at run time
 	// allUnknown: a command that changes variables in ways that are not followed ran.
 	allUnknown bool
+	mark       uint8            // taint of the word being read
+	operand    bool             // lexing an operand or a substitution to derive its value
+	inTest     bool             // between [[ and ]]
+	namerefs   bool             // a nameref was declared: any name may write any variable
+	aliases    bool             // an alias was defined
+	used       map[string]uint8 // names read while their value was known, and how
+	tmemo      map[string]bool  // isTainted, until a variable changes
+	arrayDirty []bool           // of the open array literals: a word is not clean
 }
 
 func (l *lexer) peek(off int) rune {
@@ -510,13 +525,17 @@ func (l *lexer) endCmd(sep string) {
 		if len(l.arrays) > 0 {
 			l.checkArrayKeys(c)
 			l.checkIntArray(c)
+			l.checkArrayClean(c)
 		}
 		l.checkEval(c)
+		if !l.operand {
+			l.checkTaint(c)
+		}
 		l.applyAssignments(c)
 	}
 	if n := len(l.arrays); n > 0 && sep == ")" && l.arrays[n-1] == l.parens {
 		l.arrays = l.arrays[:n-1] // the array literal ended
-		l.arrayNames = l.arrayNames[:n-1]
+		l.arrayNames, l.arrayDirty = l.arrayNames[:n-1], l.arrayDirty[:n-1]
 	}
 	l.cond = sep == "&&" || sep == "||" || sep == "|"
 	l.cur = simpleCmd{cond: l.cond}
@@ -552,12 +571,24 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 		inWord = false
 		cw := w
 		w = nil
+		mk := l.mark
+		l.mark = 0
+		if !anyQuoted(cw) && !hasAlts(cw) && plain(cw) == "]]" {
+			l.inTest = false
+		}
+		if mk != 0 && (l.inTest || l.redir) {
+			l.refuse("a value that is not known at decode time is used in [[ ]] or as the target of a redirection")
+		}
+		if !anyQuoted(cw) && !hasAlts(cw) && plain(cw) == "[[" && l.onlyKeywords() {
+			l.inTest = true
+		}
 		switch {
 		case l.docOp:
 			l.docOp = false
 			l.docs = append(l.docs, pendingDoc{delim: plain(cw), quoted: anyQuoted(cw), strip: l.docTab, owner: len(l.cmds)})
 		case l.hsWord:
 			l.hsWord = false
+			l.cur.hereMark |= mk
 			for _, t := range l.wordTexts(cw) {
 				l.cur.bodies = append(l.cur.bodies, t+"\n")
 			}
@@ -565,6 +596,9 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			l.redir = false
 		default:
 			l.addWord(cw)
+			if mk != 0 {
+				l.cur.marks = append(l.cur.marks, wordMark{len(l.cur.words) - 1, mk})
+			}
 		}
 		return nil
 	}
@@ -650,6 +684,7 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			if err != nil {
 				return l.finish(err)
 			}
+			l.markTaint(false)
 			if err := l.b.spend(len(seg) * 2 * chSize); err != nil {
 				return l.finish(err)
 			}
@@ -665,6 +700,19 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			l.i = end + 1
 			// The process substitution is an argument whose value is a path.
 			l.addWord(word{{r: '/', q: true}, {r: 'd', q: true}, {r: 'e', q: true}, {r: 'v', q: true}, {r: '/', q: true}, {r: 'f', q: true}, {r: 'd', q: true}, {r: '/', q: true}, {r: '6', q: true}, {r: '3', q: true}})
+		case l.inTest && (c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>' || c == '\n'):
+			// Inside [[ ]] these are operators of the test, not of the shell: splitting
+			// the command there would hide its operands from the rules of [[.
+			_ = flush()
+			if c != '\n' {
+				op := word{{r: c}}
+				if (c == '&' || c == '|') && l.peek(1) == c {
+					op = append(op, ch{r: c})
+					l.i++
+				}
+				l.addWord(op)
+			}
+			l.i++
 		case c == '#' && !inWord:
 			for l.i < len(l.src) && l.src[l.i] != '\n' {
 				l.i++
@@ -741,6 +789,9 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 		}
 	}
 	_ = flush()
+	if l.inTest {
+		return l.finish(incomplete("unterminated [["))
+	}
 	l.endCmd("")
 	return l.finish(nil)
 }
@@ -759,6 +810,7 @@ func (l *lexer) finish(err error) ([]simpleCmd, error) {
 // as nested scripts.
 func (l *lexer) bodySubstitutions(body string) error {
 	src := []rune(body)
+	const why = "a here-document expands a value that is not known at decode time"
 	for i := 0; i < len(src); i++ {
 		switch {
 		case src[i] == '\\':
@@ -779,6 +831,7 @@ func (l *lexer) bodySubstitutions(body string) error {
 			if err != nil {
 				return err
 			}
+			l.refuse(why)
 			l.nested = append(l.nested, string(src[i+2:end]))
 			i = end
 		case src[i] == '$' && i+1 < len(src) && src[i+1] == '{':
@@ -787,15 +840,28 @@ func (l *lexer) bodySubstitutions(body string) error {
 			if err != nil {
 				return err
 			}
-			if _, err := l.braced(string(src[i+2:end]), true, string(src[i:end+1])); err != nil {
+			mark := l.mark
+			l.mark = 0
+			l.taintBraced(string(src[i+2:end]), true)
+			if l.mark != 0 {
+				l.refuse(why)
+			}
+			_, err = l.braced(string(src[i+2:end]), true, string(src[i:end+1]))
+			l.mark = mark
+			if err != nil {
 				return err
 			}
 			i = end
+		case src[i] == '$' && i+1 < len(src) && src[i+1] != '(' && src[i+1] != '[':
+			if p := paramIn(string(src[i+1 : min(len(src), i+66)])); p != "" && (isName(p) || strings.ContainsAny(p, "0123456789@*-")) && l.isParam(p) {
+				l.refuse(why)
+			}
 		case src[i] == '`':
 			end := indexRune(src, i+1, '`')
 			if end < 0 {
 				return incomplete("unterminated backtick substitution in a heredoc")
 			}
+			l.refuse(why)
 			l.nested = append(l.nested, string(src[i+1:end]))
 			i = end
 		}
@@ -955,6 +1021,7 @@ func (l *lexer) dquote() (word, error) {
 			if err != nil {
 				return nil, err
 			}
+			l.markTaint(true)
 			if err := l.b.spend(len(seg) * 2 * chSize); err != nil {
 				return nil, err
 			}
@@ -1203,6 +1270,7 @@ func (l *lexer) dollar(quoted bool) (word, error) {
 		inner := string(l.src[l.i+1 : end])
 		l.nested = append(l.nested, inner)
 		l.i = end + 1
+		l.markTaint(quoted)
 		return l.substitution(inner, quoted, string(l.src[start:l.i])), nil
 	case c == '{':
 		end, err := matchBrace(l.src, l.i+1)
@@ -1211,12 +1279,22 @@ func (l *lexer) dollar(quoted bool) (word, error) {
 		}
 		inner := string(l.src[l.i+1 : end])
 		l.i = end + 1
-		return l.braced(inner, quoted, string(l.src[start:l.i]))
+		// The operands of an operator are judged by taintBraced, not as words.
+		mark := l.mark
+		l.taintBraced(inner, quoted)
+		own := l.mark
+		w, err := l.braced(inner, quoted, string(l.src[start:l.i]))
+		l.mark = mark | own
+		return w, err
 	case isNameRune(c, false):
 		for l.i < len(l.src) && isNameRune(l.src[l.i], true) {
 			l.i++
 		}
-		return oneOf(l.varWords(string(l.src[start+1:l.i]), quoted, string(l.src[start:l.i]))), nil
+		name := string(l.src[start+1 : l.i])
+		if l.isTainted(name) {
+			l.markTaint(quoted)
+		}
+		return oneOf(l.varWords(name, quoted, string(l.src[start:l.i]))), nil
 	case c == '[':
 		end := matchBracket(l.src, l.i+1)
 		if end < 0 {
@@ -1232,6 +1310,7 @@ func (l *lexer) dollar(quoted bool) (word, error) {
 		if strings.ContainsRune("#?$!", c) {
 			return l.dynNum(string(l.src[start:l.i])), nil
 		}
+		l.markTaint(quoted)
 		return l.dynWord(string(l.src[start:l.i])), nil
 	}
 	return word{{r: '$', q: quoted}}, nil
@@ -1276,6 +1355,7 @@ func (l *lexer) braced(inner string, quoted bool, text string) (word, error) {
 		n++
 	}
 	if rest := inner[n:]; (strings.HasPrefix(rest, ":") && len(rest) > 1 && !strings.ContainsRune("-=+?", rune(rest[1]))) || strings.HasPrefix(rest, "[") {
+		l.taintArith(rest)
 		for _, id := range identifiers(rest) {
 			if l.arithVar(id) {
 				return nil, incomplete("an offset or index evaluates %q, whose value holds a command substitution or is only known at run time", trunc(id))
@@ -1446,7 +1526,7 @@ func caseConvert(s, op string) string {
 // the expansion, into its possible values.
 func (l *lexer) subWords(text string, quoted bool) ([]word, error) {
 	sub := newLexer(text, l.copyVars(), l.b)
-	sub.allUnknown = l.allUnknown
+	sub.allUnknown, sub.operand = l.allUnknown, true
 	if quoted {
 		sub.src = append(sub.src, '"')
 		w, err := sub.dquote()
@@ -1489,7 +1569,7 @@ func (l *lexer) substitution(inner string, quoted bool, text string) word {
 // staticOutput derives the output of a command substitution without running it.
 func (l *lexer) staticOutput(inner string) ([]string, bool) {
 	sub := newLexer(inner, l.copyVars(), l.b)
-	sub.allUnknown = l.allUnknown
+	sub.allUnknown, sub.operand = l.allUnknown, true
 	cmds, err := sub.parse()
 	if err != nil || len(cmds) != 1 || len(sub.nested) > 0 {
 		return nil, false
@@ -1641,7 +1721,23 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 	if l.dead() != nil {
 		return
 	}
-	l.amemo = nil
+	if shellVariables[name] && !l.numeric && !(name == "IFS" && len(vals) == 1 && !dirty(vals[0])) {
+		for _, val := range vals {
+			if l.taintedValue(val) {
+				l.refuse(name + " is a variable bash itself uses, and is given a value that is not known at decode time or may be code")
+			}
+		}
+	}
+	// The text is read once and in order, but loops, functions and traps run it in
+	// another: a name read as known may not be given a value that is not.
+	if use := l.used[name]; use != 0 && !l.numeric {
+		for _, val := range vals {
+			if dirty(val) || l.findTaint(identifiers(val), true, use == usedArith) {
+				l.refuse(name + " was used as a known value and is later given one that is not")
+			}
+		}
+	}
+	l.amemo, l.tmemo = nil, nil
 	if _, ok := l.vars[name]; !ok && len(l.vars) >= MaxVars {
 		l.b.fatal("more than %d variables", MaxVars)
 		return
@@ -1654,12 +1750,17 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 	v := l.vars[name]
 	if certain || v == nil {
 		nv := &varVal{integer: v != nil && v.integer, nameref: v != nil && v.nameref}
+		if v != nil {
+			nv.bad, nv.refs = v.bad, v.refs
+		}
 		if !certain {
-			nv.unknown = true // the value it had before: from the environment, or unset
+			nv.unknown, nv.env = true, true // the value it had before: from the environment, or unset
 		}
 		v = nv
 		l.vars[name] = v
 	}
+	v.lit = false
+	l.noteValues(v, vals)
 	for _, val := range vals {
 		if strings.ContainsRune(val, Wild) {
 			v.unknown = true
@@ -1672,7 +1773,7 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 	}
 	if len(v.vals) > maxVarVals {
 		v.vals = v.vals[:maxVarVals]
-		v.unknown = true
+		v.unknown, v.env = true, true
 	}
 }
 
@@ -1680,7 +1781,7 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 // not tracked (eval, source, mapfile, ...).
 func (l *lexer) markAllUnknown() {
 	l.allUnknown = true
-	l.amemo = nil
+	l.amemo, l.tmemo = nil, nil
 	for _, v := range l.vars {
 		v.unknown = true
 	}
@@ -1711,6 +1812,16 @@ func progName(c simpleCmd) string {
 // applyAssignments records the variable assignments a finished simple command makes.
 func (l *lexer) applyAssignments(c simpleCmd) {
 	words := c.words
+	// then x=1, do read y, { z=$(w): keywords do not make it another command.
+	for len(words) > 0 && !anyQuoted(words[0]) && !hasAlts(words[0]) && !hasDyn(words[0]) {
+		if t := plain(words[0]); keywords[t] {
+			words = words[1:]
+		} else if t == "function" && len(words) > 2 {
+			words = words[2:]
+		} else {
+			break
+		}
+	}
 	p := 0
 	for p < len(words) {
 		if _, _, ok := assignment(words[p]); !ok {
@@ -1857,6 +1968,9 @@ func (l *lexer) applyAssignments(c simpleCmd) {
 			var vals []string
 			for _, a := range args[2:] {
 				vals = append(vals, l.wordTexts(a)...)
+				if slices.ContainsFunc(a, func(c ch) bool { return !c.q && (c.r == '*' || c.r == '?') }) {
+					vals = append(vals, string(Wild)) // file names
+				}
 			}
 			// A top-level for over a non-empty list of known words gives the
 			// variable one of those values; anything else may leave it as it was.
@@ -3671,6 +3785,12 @@ func identifiers(s string) []string {
 			i = j
 			continue
 		}
+		if unicode.IsDigit(rs[i]) {
+			for i < len(rs) && isNameRune(rs[i], true) {
+				i++
+			}
+			continue
+		}
 		i++
 	}
 	return out
@@ -3730,9 +3850,13 @@ func (l *lexer) arithText(s string) bool {
 // arith records the substitutions of an arithmetic expression, and refuses it when a
 // variable it evaluates may hold code.
 func (l *lexer) arith(src []rune) error {
+	mark := l.mark
+	defer func() { l.mark = mark }()
 	if err := l.scanSubstitutions(src); err != nil {
 		return err
 	}
+	l.loopInit(string(src))
+	l.taintArith(string(src))
 	if lhsSubscript(string(src)) {
 		return incomplete("an arithmetic expression assigns to a subscripted name whose subscript is not an integer literal")
 	}
@@ -3820,6 +3944,13 @@ func (l *lexer) checkEval(c simpleCmd) {
 		refuse(why)
 		return
 	}
+	// command and builtin run the builtin that follows them.
+	for p < len(c.words) && (plain(c.words[p]) == "command" || plain(c.words[p]) == "builtin") {
+		p++
+		for p < len(c.words) && strings.HasPrefix(plain(c.words[p]), "-") {
+			p++
+		}
+	}
 	if p >= len(c.words) || hasAlts(c.words[p]) || hasDyn(c.words[p]) {
 		return
 	}
@@ -3892,6 +4023,11 @@ func (l *lexer) checkEval(c simpleCmd) {
 				return
 			}
 		case prog == "let" || (numeric && prog == "[[" && !strings.HasPrefix(t, "-") && t != "[[" && t != "]]"):
+			for _, id := range identifiers(t) {
+				if l.memoTaint(id, true) {
+					l.refuse(prog + " evaluates " + trunc(id) + ", whose value is not known at decode time")
+				}
+			}
 			if l.arithText(t) {
 				refuse(prog + " evaluates a value that is only known at run time or holds a command substitution")
 				return
@@ -4003,6 +4139,10 @@ func (l *lexer) arrayAssign() {
 		l.assign(name, []string{string(Wild)}, false)
 		l.arrays = append(l.arrays, l.parens) // the words up to ) may be [key]=value
 		l.arrayNames = append(l.arrayNames, name)
+		l.arrayDirty = append(l.arrayDirty, false)
+		if v := l.vars[name]; v != nil {
+			v.lit = true // until a word of it is not clean
+		}
 	}
 }
 
@@ -4155,6 +4295,7 @@ func (l *lexer) nameOperands(prog string, texts []string) string {
 			for _, t := range texts {
 				if len(t) > 1 && t[0] == '-' && t[1] != '-' && strings.Contains(t, "n") {
 					nameref = true
+					l.namerefs, l.tmemo, l.amemo = true, nil, nil
 				}
 			}
 		}
@@ -4234,6 +4375,9 @@ func (l *lexer) subscriptRefs(inner string) error {
 			return incomplete("an unterminated subscript in a parameter expansion")
 		}
 		sub := string(rs[i+1 : end])
+		if l.taintedOperand(sub) {
+			l.refuse("a subscript expands a value that is not known at decode time")
+		}
 		if strings.Contains(sub, "$(") || strings.Contains(sub, "`") {
 			// A command substitution written in the subscript is decoded and matched as a
 			// command (scanSubstitutions); what else it names must not hold code.
@@ -4440,4 +4584,45 @@ func (l *lexer) indirect(inner string) error {
 		}
 	}
 	return nil
+}
+
+// checkArrayClean notes whether the words of an array literal are all clean.
+func (l *lexer) checkArrayClean(c simpleCmd) {
+	n := len(l.arrays) - 1
+	bad := len(c.marks) > 0
+	for _, w := range c.words {
+		if hasDyn(w) || hasAlts(w) || slices.ContainsFunc(w, func(c ch) bool { return !c.q && (c.r == '*' || c.r == '?') }) {
+			bad = true
+			continue
+		}
+		t := plain(w)
+		bad = bad || strings.Contains(t, "$(") || strings.ContainsRune(t, '`') || l.findTaint(identifiers(t), true, false)
+	}
+	if bad {
+		l.arrayDirty[n] = true
+	}
+	if v := l.vars[l.arrayNames[n]]; v != nil {
+		v.lit = !l.arrayDirty[n]
+		l.tmemo = nil
+	}
+}
+
+var loopInitRe = regexp.MustCompile(`^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([0-9]+)\s*(;|,|$)`)
+
+// loopInit records the integer assignments an arithmetic expression starts with
+// (for ((i=0; ...))): the name holds an integer whatever the environment had.
+func (l *lexer) loopInit(expr string) {
+	for {
+		m := loopInitRe.FindStringSubmatch(expr)
+		if m == nil || shellVariables[m[1]] {
+			return
+		}
+		if l.vars[m[1]] == nil { // an earlier value stays: this may not run
+			l.assign(m[1], []string{m[2]}, true)
+		}
+		if m[3] != "," {
+			return
+		}
+		expr = expr[len(m[0]):]
+	}
 }

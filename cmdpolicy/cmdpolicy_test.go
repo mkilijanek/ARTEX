@@ -10,7 +10,8 @@ import (
 func mustForms(t *testing.T, cmd string) []string {
 	t.Helper()
 	f, err := Forms(cmd)
-	if err != nil {
+	// The taint rule may refuse a command whose forms are still derived in full.
+	if err != nil && !errors.Is(err, ErrTainted) {
 		t.Fatalf("Forms(%q): unexpected error %v", cmd, err)
 	}
 	return f
@@ -215,7 +216,7 @@ func TestDecodeDerivedAndWildValues(t *testing.T) {
 	}
 	for _, c := range cases {
 		d := Decode(c.cmd)
-		if d.Err != nil {
+		if d.Err != nil && !errors.Is(d.Err, ErrTainted) {
 			t.Errorf("%q: unexpected error %v", c.cmd, d.Err)
 			continue
 		}
@@ -244,7 +245,7 @@ func TestDecodeReviewConstructs(t *testing.T) {
 		"cat <<'EOF'\n$(not run)\nEOF",
 	}
 	for _, cmd := range clean {
-		if d := Decode(cmd); d.Err != nil {
+		if d := Decode(cmd); d.Err != nil && !errors.Is(d.Err, ErrTainted) {
 			t.Errorf("%q: unexpected error %v", cmd, d.Err)
 		}
 	}
@@ -354,7 +355,7 @@ func TestDecodeRound3Constructs(t *testing.T) {
 		`sg root -c 'r""m -r -f ./d'`,
 	} {
 		f, err := Forms(cmd)
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrTainted) {
 			t.Errorf("Forms(%q): %v", cmd, err)
 			continue
 		}

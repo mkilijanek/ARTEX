@@ -2,8 +2,11 @@ package intercept
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/mkilijanek/artex/cmdpolicy"
 )
 
 // GHSA-pjr4 / GHSA-v5v4 item 3 / GHSA-7pg5 / GHSA-2crf: the seeded [built-in] deny
@@ -220,11 +223,19 @@ var legitimateCommands = []string{
 	"xargs -n 1 echo < ./list.txt",
 }
 
+// taintRefused are legitimate commands the taint rule refuses: they use a value
+// that is not known at decode time outside a quoted argument (cmdpolicy/taint.go).
+var taintRefused = map[string]bool{
+	`cd "$(git rev-parse --show-toplevel)" && make test`: true, // cd is a builtin
+	`"$HOME/.local/bin/tool" --version`:                  true, // the program name
+}
+
 func TestBuiltinRulesAllowLegitimateCommands(t *testing.T) {
 	i := builtinInterceptor(t)
 	for _, cmd := range legitimateCommands {
-		if dec, ok := i.Match("Bash", bashInput(cmd)); ok {
-			t.Errorf("%q: legitimate command matched rule %q (action %s)", cmd, dec.RuleName, dec.Action)
+		dec, ok := i.Match("Bash", bashInput(cmd))
+		if want := taintRefused[cmd]; ok != want {
+			t.Errorf("%q: want refused=%v, got matched=%v %q (action %s)", cmd, want, ok, dec.RuleName, dec.Action)
 		}
 	}
 }
@@ -325,7 +336,7 @@ var typicalTaskCommands = []string{
 // Measures how many typical commands each incomplete-argument mode refuses. The
 // numbers go to the owner's decision (#887); the test fails if a literal-only
 // command is refused, or if mode 2 refuses a command whose program no built-in
-// rule names.
+// rule names for another reason than the taint rule (which refuses in any mode).
 func TestIncompleteArgPolicyOverBlocking(t *testing.T) {
 	i := builtinInterceptor(t)
 	for _, cmd := range typicalTaskCommands {
@@ -352,6 +363,9 @@ func TestIncompleteArgPolicyOverBlocking(t *testing.T) {
 		}
 		if mode == FailClosedWhenProgramNamed {
 			for _, c := range refused {
+				if errors.Is(cmdpolicy.Decode(c).Err, cmdpolicy.ErrTainted) {
+					continue
+				}
 				if !strings.Contains(c, "curl") && !strings.Contains(c, "wget") && !strings.Contains(c, "rm ") && !strings.Contains(c, "kill") &&
 					!strings.HasPrefix(c, "docker run") && !strings.HasPrefix(c, "timeout $T") { // option values tried as programs
 					t.Errorf("mode 2 refuses %q, whose program no built-in rule names", c)

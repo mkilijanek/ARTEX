@@ -385,37 +385,32 @@ scope entries or allow rules. Porting the approval record is a follow-up.
     `shell_send`), kill and yank (`Ctrl-U` in one call, `Ctrl-Y` in the next: a `Ctrl-Y` that submits in the same call is
     refused), and `histchars` or `set -o histexpand` set through a path the decoder does not read (`shell_send`
     refuses the spellings it decodes: `histchars`, `set -H`, `set -o history`);
-  - arithmetic evaluation of values the decoder cannot track: `${x@P}` is refused; `$((x))`, `((x))`, `let`,
-    `[[ -eq ]]`, `declare -i`, offsets and indexes are refused when `x` holds a `$(` or a backtick, or a value known only at run
-    time, and a subscripted assignment `a[$x]=1` evaluates `$x` the same way; as one rule for the class, a word in the position of a variable name (operands of `read`, `mapfile`, `readarray`, `declare`, `typeset`, `local`, `export`, `readonly`, `unset`, `getopts`, `printf -v`, `wait -p`, `test -v`, `[[ -v ]]`, any `name[sub]` inside a `${...}` parameter expansion (`#`, `!`, `@Q`, defaults, substrings, patterns, case operators, nested expansions: the rule is applied to the text of the whole expansion, not per operator), the left side of `let` and `((`, assignment words, nameref targets) is refused when it has a subscript that is not an integer literal, `@` or `*`, whatever the variable holds and however it is quoted; `declare -n` with a target that is not a plain identifier is refused; a shell started while such a value is in its environment
-    (`x=... bash -c '...'`, `export x; bash -c ...`, `eval`) is refused; `compgen -C`, `complete -C`, `mapfile -C` and `readarray -C` are refused; a value that arrives from an array element, `mapfile` or the environment is not followed;
   - text a program reads at run time: interpreters, script files written and then run, config files, and commands
     that content-only rules (SQL, Redis, MongoDB, HTTP DELETE in Python) would match when the text is built at run
     time in the default incomplete-argument mode (`psql -c "$Q"`); the stricter mode refuses them.
 
-  *Contexts that evaluate arithmetic or subscripts (bash 5.2 manual, each run in a container with a value that holds a command substitution), and what the decoder does:*
+  *Values the decoder does not know (owner decision for #904: variant (i), fix the known sinks and allow-list the
+  rest; #887).* Command rules are an additional layer, not a boundary: the boundaries are the sandbox, system
+  isolation, authorisation, the task scope and egress control. Bash evaluates data as code in more places than can
+  be listed (arithmetic, subscripts, variable names, indirection, prompts), so the decoder does not list them. A
+  value is *tainted* when it is not fully known at decode time (input of `read` and `mapfile`, output of `$(...)`,
+  the environment, positional parameters, a bash shell variable), when it holds `$(`, a backtick or `[`, or when
+  it names a tainted variable; taint does not depend on the order of the text. A tainted value may only be:
 
-  | Context in bash 5.2 | Evaluates arithmetic/subscript? | Decoder |
-  |---|---|---|
-  | `$(( ))`, `$[ ]`, `(( ))`, `for (( ))` | yes | rule: a variable named in it that holds `$(`, a backtick or run-time text is refused; an assignment to `name[sub]` needs a literal sub |
-  | `let` | yes | rule (operands, left side) |
-  | `declare -i` / `typeset -i` / `local -i`, integer assignment and `+=` | yes | rule (tracked integer variables) |
-  | `[[ a -eq\|-ne\|-lt\|-le\|-gt\|-ge b ]]` (also a bare name) | yes | rule |
-  | `test` / `[` with `-eq` etc. | no (verified) | not arithmetic; text with `[`..`$(` is over-refused |
-  | `name[sub]=v`, `+=`, `name[sub]` as a name operand (`read`, `mapfile`, `readarray`, `printf -v`, `declare`/`typeset`/`local`/`export`/`readonly`/`unset`, `getopts`, `wait -p`, `test -v`, `[[ -v ]]`, `let`/`((` left side) | yes | rule: literal integer, `@` or `*`, otherwise refused |
-  | `${name[sub]}` and any operator inside `${...}` (`#`, `!`, `@Q`, `:-`, `:=`, `:+`, `:?`, substring, pattern, case, nested) | yes | rule on the text of the whole expansion |
-  | compound array literal `name=([key]=v ...)`, `+=`, readonly/export/declare/local, quoted or escaped keys | yes (indexed arrays) | rule on every `[key]=` word (new in round 8); `declare -A` keys are not arithmetic, but cannot be told apart and are refused too |
-  | substring offset and length `${v:o:l}`, `${a[@]:o:l}` | yes | rule (variables in it are checked) |
-  | indirect `${!x}` (the value of x taken as a name, subscript included) | yes | refused when x holds a value that is not a plain name (new in round 8) |
-  | nameref (`declare -n`, assignment to a nameref) | yes (target subscript) | target must be a plain identifier |
-  | assignment to `OPTIND`, `RANDOM`, `SECONDS`, `HISTCMD` (also via `read`, `printf -v`, `mapfile`, `for`, `export`, `declare`, `+=`) | yes | refused unless the value is an integer literal (new in round 8); `local OPTIND` stays allowed |
-  | `LINENO`, `HISTSIZE`, `HISTFILESIZE`, `TMOUT`, `SHLVL`, `EPOCHSECONDS`, `MAILCHECK`, `COLUMNS`, `LINES`, `FUNCNEST`, ... assignment | no (verified) | not arithmetic |
-  | `shift n`, `return n`, `exit n`, `break n`, `continue n`, `ulimit`, `umask`, `kill`, `fg`, `wait -n`, `history n`, `read -t/-n/-N`, `mapfile -n/-O/-s`, `printf %d`, `printf %(..)T`, `select` PS3, `case` | no (verified) | not arithmetic |
-  | `fc`, `history -s/-r/-n`, `${x@P}`, `PS1`/`PS0` prompt expansion | runs commands | refused |
-  | `trap 'action' SIG` | action runs later | decoded as a script; a child-shell check applies (new in round 8); `PROMPT_COMMAND`, `BASH_ENV` stay in the not-covered list |
-  | `shopt -s assoc_expand_once` | changes double evaluation only | the subscript rule still applies; no other `shopt`/`set -o` option changes what is evaluated |
-  | `eval`, `bash -c`, `sh -c`, `coproc`, function bodies, `command_not_found_handle` | code | decoded; a child shell started while a value with `$(` is in its environment is refused |
+  - a double-quoted bare expansion (`"$x"`, `"${x}"`, `"$1"`, `"$(cmd)"`, also with literal text around it) in an
+    argument of an external command, of `echo`, of the data of `printf`, of `export NAME=`, in a `for`/`select`
+    list, or in a here-string of `read`;
+  - a bare expansion in the value of a plain assignment to a name that is not a bash shell variable.
 
+  Every other use is refused, among them: an unquoted `$VAR`, `[`/`test`/`[[`/`case`/`cd` with a tainted value,
+  operators (`${x:-d}`, `${#x}`, `${x#p}`, array elements of an unknown array), redirection targets, here-documents
+  that expand it, and arithmetic on it. `declare`/`typeset`/`local -i` and `-I` are refused. These refusals apply
+  in both incomplete-argument modes, and they are broad: on the corpus of this repository's skill and documentation
+  commands, review probes and typical task commands the refused share went from 14% to 29%. The rule is checked
+  against bash by `cmdpolicy/testdata/difffuzz/run.sh` (fixed seed and budget; verified with bash 5.2.15 of
+  Debian bookworm, which must be re-checked when the release images are built). Decoding stays a guard, not a
+  boundary: what it does not read is listed above. Policy enforcement where processes are executed, independent of
+  this decoder, is a separate issue before v1.0.0.
 
 - **One installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner adopts every
   container labelled `artex.managed_by=artex-runner` on its daemon at start, and task container names

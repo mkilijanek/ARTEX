@@ -2,7 +2,8 @@
 # default policy refuses it: denied-raw (a seeded rule matches the literal text, as
 # before this change), refused-runtime-arg (a run-time argument of a program a
 # rule names; the default incomplete-argument mode), refused-runtime-program (the
-# program itself is only known at run time).
+# program itself is only known at run time), refused-runtime-taint (a value not known at
+# decode time is used where the taint rule does not allow it).
 allow	nmap -sS -sV -p- --min-rate 1000 -T4 10.10.10.5 -oA /tmp/scan/full
 allow	nmap -Pn -p 80,443 --script http-title,ssl-cert 10.0.0.0/24
 allow	nuclei -u https://target.example -severity critical,high -o /tmp/nuclei.txt
@@ -28,11 +29,11 @@ allow	sleep $((RANDOM % 3))
 allow	[ -f out.txt ] && cat out.txt
 allow	[[ -d /tmp/scan ]] || mkdir -p /tmp/scan
 allow	test -d /tmp/scan || mkdir -p /tmp/scan
-allow	if [ -z "$TARGET" ]; then echo none; fi
+refused-runtime-taint	if [ -z "$TARGET" ]; then echo none; fi
 allow	while read -r h; do httpx -u "$h"; done < hosts.txt
 allow	TARGET=10.0.0.5; nmap -sV $TARGET
-allow	export PATH=$PATH:~/go/bin && nuclei -version
-allow	$HOME/go/bin/nuclei -version
+refused-runtime-taint	export PATH=$PATH:~/go/bin && nuclei -version
+refused-runtime-taint	$HOME/go/bin/nuclei -version
 allow	~/go/bin/httpx -version
 refused-runtime-program	"${PYTHON:-python3}" scan.py
 refused-runtime-program	$PY scan.py
@@ -62,7 +63,7 @@ allow	echo 'it'"'"'s'
 allow	printf '%s\n' a b c | xargs -I{} curl -s https://t/{}
 allow	python3 -c "print('a'*100)" | nc 10.0.0.5 9999
 allow	time nmap -sV 10.0.0.5
-allow	echo ${#arr[@]}
+refused-runtime-taint	echo ${#arr[@]}
 denied-raw	ls /tmp/clear
 allow	curl https://t/api/cache/flush-stats
 ## round 3 (shell_send editing keys and history characters that are not a risk)
@@ -97,7 +98,7 @@ allow	printf -- '%s\N' a b | xargs echo
 allow	x=5; echo $((x+1))
 allow	i=1; (( i++ )); echo $i
 allow	n=3; [[ $n -eq 3 ]] && echo yes
-allow	declare -i n=2; n=n+1; echo $n
+refused-runtime-taint	declare -i n=2; n=n+1; echo $n
 allow	x=abc; echo ${x@Q}
 allow	RAW-Bash|>{"command":"bash <<-EOF\n\tls -la\n\tEOF"}
 allow	RAW-shell_send|>{"session_id":"s","text":"set +H","submit":true}
@@ -107,29 +108,29 @@ allow	RAW-shell_send|>{"session_id":"s","text":"r\"\"m -r -f ./d\u0015"}
 allow	i=0; i=$((i+1)); i=$((i+1)); echo $i
 allow	[ $# -eq 0 ] && echo none
 allow	false; [ $? -ne 0 ] && echo failed
-allow	[ "$(id -u)" -eq 0 ] && echo root
+refused-runtime-taint	[ "$(id -u)" -eq 0 ] && echo root
 allow	set -- a b; n=$#; echo $((n+1))
 allow	x=5; if (( x > 3 )); then echo big; fi
 allow	x=5; while (( x > 0 )); do x=$((x-1)); done
 allow	a=(1 2 3); echo ${a[1]}
 allow	compgen -c | head -3
-allow	mapfile -t lines < f; echo ${#lines[@]}
+refused-runtime-taint	mapfile -t lines < f; echo ${#lines[@]}
 allow	env -S '-- ls -la'
-allow	x=5 bash -c 'echo $((x+1))'
+refused-runtime-taint	x=5 bash -c 'echo $((x+1))'
 ## round 6 (names with literal subscripts and prompts with brackets stay allowed)
-allow	read -p '[y/n] ' ans <<< y; echo $ans
+refused-runtime-taint	read -p '[y/n] ' ans <<< y; echo $ans
 allow	read 'a[1]' <<< 1
 allow	printf -v 'a[2]' %s 1
 allow	declare -n n=arr; n=x
 allow	test -v HOME
-allow	echo ${!arr[@]}
+refused-runtime-taint	echo ${!arr[@]}
 allow	getopts ab opt
 allow	i=1; let i=i+1
-allow	(( a[1]=3 ))
+refused-runtime-taint	(( a[1]=3 ))
 ## round 7 (expansions with literal subscripts, patterns and defaults that are not references)
-allow	a=(1 2 3); echo ${#a[@]} ${a[1]:-d} ${a[*]} ${!a[@]}
+refused-runtime-taint	a=(1 2 3); echo ${#a[@]} ${a[1]:-d} ${a[*]} ${!a[@]}
 allow	f=file.txt; echo ${f%[.]txt} ${f//[a-z]/x} ${f:-[none]}
-allow	a=(1 2 3); echo ${a[0]#1} ${a[2]@Q} ${#a[1]}
+refused-runtime-taint	a=(1 2 3); echo ${a[0]#1} ${a[2]@Q} ${#a[1]}
 ## round 8: special variables with literal values, trap with plain actions
 allow	b=(one two); OPTIND=1; RANDOM=42; local_fn() { local OPTIND; }
 allow	trap 'echo bye' EXIT
@@ -137,7 +138,7 @@ allow	trap - INT
 allow	trap -l
 allow	b=(one two); echo ${b[1]}
 ## round 9A
-allow	declare -i n; for n in 1 2 3; do :; done
-allow	declare -i n; read -r n <<< 5
-allow	y=HOME; echo ${!y:-none}; echo ${!BASH@}
-allow	n=3; cat <<E\N${n} ${HOME:-x}\NE
+refused-runtime-taint	declare -i n; for n in 1 2 3; do :; done
+refused-runtime-taint	declare -i n; read -r n <<< 5
+refused-runtime-taint	y=HOME; echo ${!y:-none}; echo ${!BASH@}
+refused-runtime-taint	n=3; cat <<E\N${n} ${HOME:-x}\NE

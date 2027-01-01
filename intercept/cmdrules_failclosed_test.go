@@ -103,8 +103,8 @@ func TestLegitimateCommandsDecode(t *testing.T) {
 		if strings.Contains(cmd, "nmap") {
 			continue
 		}
-		if dec, ok := i.Match("Bash", bashInput(cmd)); ok {
-			t.Errorf("%q: legitimate command refused on the host shell: %+v", cmd, dec)
+		if dec, ok := i.Match("Bash", bashInput(cmd)); ok != taintRefused[cmd] {
+			t.Errorf("%q: want refused=%v on the host shell, got %v %+v", cmd, taintRefused[cmd], ok, dec)
 		}
 	}
 }
@@ -180,10 +180,12 @@ func TestIncompleteArgPolicyModes(t *testing.T) {
 		cmd          string
 		mode1, mode2 bool // refused?
 	}{
-		{"nmap -sV $TARGET", true, false},                 // nmap is not named by the rule
-		{"python3 scan.py --target $TARGET", true, false}, // nor is python3
-		{"curl -s $URL/api/status", true, true},           // curl is: any unknown argument
-		{"sudo curl -s $URL", true, true},                 // also behind a wrapper
+		{`nmap -sV "$TARGET"`, true, false},                 // nmap is not named by the rule
+		{`python3 scan.py --target "$TARGET"`, true, false}, // nor is python3
+		{"nmap -sV $TARGET", true, true},                    // unquoted: the taint rule, in any mode
+		{"python3 scan.py --target $TARGET", true, true},
+		{"curl -s $URL/api/status", true, true}, // curl is: any unknown argument
+		{"sudo curl -s $URL", true, true},       // also behind a wrapper
 		{"curl -X $METHOD http://127.0.0.1/x", true, true},
 		{"curl -X DEL$(cat ./suffix) http://127.0.0.1/x", true, true},
 		{"curl -X ${M^^} http://127.0.0.1/x", true, true},
