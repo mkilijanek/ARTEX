@@ -877,7 +877,8 @@ func (g *TargetGuard) CheckRedirect(req *http.Request, via []*http.Request) erro
 // configured proxy and the environment proxy of the request being served, which are
 // dialled as given. Through ANY proxy (recording, per-tool, global, environment) only
 // the proxy address is dialled and the proxy re-resolves the name. The in-panel recording
-// proxy checks the address it dials against this control-plane denylist itself
+// proxy checks the address it dials against the control-plane denylist (not the panel
+// never-list) itself
 // (RecorderDialDenied, traffic/upstream_guard.go, #955) when no global proxy is set; the
 // task's IP-based allow rules are not re-applied there. Through a per-tool, global or
 // environment proxy neither DNS rebinding nor IP rules are enforced on that leg (residual).
