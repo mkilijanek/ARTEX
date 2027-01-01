@@ -788,6 +788,8 @@ func TestCustomHTTPErrorTextIsContentFree(t *testing.T) {
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	ln.Close() // nothing listens here any more
+	// The never-list would refuse loopback before the dial; this test is about the text of a dial failure.
+	agent.AllowLocalForTest(t, netip.MustParseAddrPort("127.0.0.1:"+port))
 	setCredPolicy(t, credStaticRules(nil, nil), "9", nil)
 	for name, tmpl := range map[string]string{
 		"connection refused": "http://127.0.0.1:" + port + "/x?key=SECRET",
