@@ -108,7 +108,13 @@ var dosShapes = []dosShape{
 	}, []int{100, 3000}, nil},
 	{"nested $( carrying a payload", func(n int) string {
 		return strings.Repeat("$(echo "+strings.Repeat("y", 400)+" ", n) + strings.Repeat(")", n)
-	}, []int{30, 60}, []int{3}},
+	}, []int{30, 60}, []int{3, 20, MaxNest}},
+	{"nested ${ at the nesting limit with payloads", func(n int) string {
+		return strings.Repeat("${x:-"+strings.Repeat("y", 300), n) + "a" + strings.Repeat("}", n)
+	}, []int{MaxNest + 1}, []int{12, MaxNest}},
+	{"nested quoted $( at the nesting limit", func(n int) string {
+		return strings.Repeat("\"$(echo "+strings.Repeat("z", 300)+" ", n) + strings.Repeat(")\"", n)
+	}, []int{2 * MaxNest}, []int{12, MaxNest / 2}},
 }
 
 func measure(cmd string) (d Decoded, elapsed time.Duration, alloc uint64) {
@@ -190,5 +196,22 @@ func TestDecodePanicIsRefusal(t *testing.T) {
 	d := Decode("ls")
 	if !errors.Is(d.Err, ErrIncomplete) || len(d.Forms) != 0 {
 		t.Fatalf("Decode after a panic = %+v, want an ErrIncomplete and no forms", d)
+	}
+}
+
+// A derived value may be as long as MaxVarLen and no longer: a 2 KB value (a long token) decodes,
+// one past the limit fails closed. (The limit counts bytes of the value, not the bytes charged.)
+func TestDecodeValueLengthLimit(t *testing.T) {
+	ok := "x=" + strings.Repeat("a", 2000) + `; echo "$x" | wc -c`
+	if d := Decode(ok); d.Err != nil {
+		t.Errorf("a 2000-byte value: %v", d.Err)
+	}
+	edge := "x=" + strings.Repeat("a", MaxVarLen) + `; echo "$x"`
+	if d := Decode(edge); d.Err != nil {
+		t.Errorf("a value of MaxVarLen bytes: %v", d.Err)
+	}
+	over := "x=" + strings.Repeat("a", MaxVarLen+1) + `; echo "$x"`
+	if d := Decode(over); d.Err == nil {
+		t.Error("a value longer than MaxVarLen decoded without error")
 	}
 }

@@ -58,6 +58,11 @@ func TestTerminalCommand(t *testing.T) {
 		{"history: in a paste", Terminal{Paste: "rm !!:*\n"}, "", true},
 		{"history: from hex", Terminal{Hex: []string{"21", "72", "6d"}}, "", true},
 		{"history: on the second line", Terminal{Text: "ls\nrm !$\n"}, "", true},
+		{"history: a backslash does not escape the closing single quote", Terminal{Text: `: 'x\' ; rm !!:1-3`, Submit: true}, "", true},
+		{"history: a backslash in single quotes, then a quoted !", Terminal{Text: `echo 'a\' 'b!c'`, Submit: true}, `echo 'a\' 'b!c'` + "\n", false},
+		{"ctrl+c then text", Terminal{Text: "\x03rm -r -f ./d", Submit: true}, "rm -r -f ./d\n", false},
+		{"text before ctrl+c stays visible", Terminal{Text: "rm -r -f ./d\x03ls", Submit: true}, "rm -r -f ./d\nls\n", false},
+		{"text, cursor key, ctrl+c, paste", Terminal{Text: "ab", Keys: []string{"left", "ctrl+c"}, Paste: "rm -r -f ./d\n"}, "ab\nrm -r -f ./d\n", false},
 		{"history: single quotes suppress", Terminal{Text: `echo 'wow!rm'`, Submit: true}, "echo 'wow!rm'\n", false},
 		{"history: backslash suppresses", Terminal{Text: `echo \!rm`, Submit: true}, "echo \\!rm\n", false},
 		{"history: ! at the end", Terminal{Text: "echo done!", Submit: true}, "echo done!\n", false},
@@ -147,6 +152,38 @@ func TestDecodeIsRaceFree(t *testing.T) {
 	for i := 1; i < 16; i++ {
 		if n := <-done; n != first {
 			t.Fatalf("concurrent decodes disagree: %d vs %d", n, first)
+		}
+	}
+}
+
+// Whatever the input, a successful decode of a call that types text holds no control byte
+// other than newline and tab in it: a control byte cannot end up inside a program word.
+func TestTerminalCommandHoldsNoControlByte(t *testing.T) {
+	texts := []string{"rm -r -f ./d", "ab", "\x03x", "x\x03rm", "a\x7fb", "a\x15b", "echo \x03 hi", "\x1b[Arm", "r\x00m", "\x16rm", "lss\x7f -la"}
+	keys := [][]string{nil, {"ctrl+c"}, {"left", "ctrl+c"}, {"up", "ctrl+c", "enter"}, {"backspace"}, {"ctrl+u"}, {"enter"}, {"tab"}}
+	hexes := [][]string{nil, {"03"}, {"03", "72", "6d"}, {"7f"}, {"15"}}
+	pastes := []string{"", "echo a\n", "rm -r -f ./d\n", "a\tb"}
+	for _, tx := range texts {
+		for _, k := range keys {
+			for _, h := range hexes {
+				for _, p := range pastes {
+					for _, sub := range []bool{false, true} {
+						in := Terminal{Text: tx, Submit: sub, Keys: k, Hex: h, Paste: p}
+						got, err := in.Command()
+						if err != nil || strings.TrimSpace(got) == "" {
+							continue
+						}
+						for _, r := range got {
+							if r < 0x20 && r != '\n' && r != '\t' || r == 0x7f {
+								// only input that types no printable text may return control bytes
+								if payload, _, _ := in.Payload(); strings.ContainsAny(string(payload), "abcdefghijklmnopqrstuvwxyz") {
+									t.Fatalf("%+v decoded to %q: a control byte in the command", in, got)
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 }

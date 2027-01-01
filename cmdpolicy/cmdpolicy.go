@@ -470,9 +470,10 @@ func newLexer(src string, vars map[string]*varVal, b *budget) *lexer {
 	if vars == nil {
 		vars = map[string]*varVal{"IFS": {vals: []string{" \t\n"}}} // bash ignores IFS from the environment
 	}
-	// One scan of src builds its runes and the words made from them; charged up
-	// front, so nested rescans cannot multiply work past the budget.
-	if b.spend(len(src)*(chSize+4)) != nil {
+	// One scan of src builds its runes and the words made from them (a ch is 32 bytes
+	// and a growing slice of them can hold twice that); charged up front, so nested
+	// rescans cannot multiply work past the budget.
+	if b.spend(len(src)*(2*chSize+8)) != nil {
 		return &lexer{vars: vars, b: b}
 	}
 	return &lexer{src: []rune(src), vars: vars, b: b}
@@ -1000,7 +1001,7 @@ func oneOf(alts []word) word {
 // valueWords renders a known value as it appears after expansion: quoted, as is;
 // unquoted, split at the characters of $IFS (one alternative per possible $IFS).
 func (l *lexer) valueWords(v string, quoted bool) []word {
-	if l.b.value(len(v)*chSize) != nil {
+	if l.b.value(len(v)) != nil || l.b.spend(len(v)*chSize) != nil {
 		return []word{l.dynWord("$")} // over the limit: the decode is over
 	}
 	if quoted {
@@ -1959,6 +1960,10 @@ func (c simpleCmd) expand(b *budget) ([][]string, error) {
 				err = e
 			}
 			for _, p := range parts {
+				// splitFields copies the word, render builds its string: charged first.
+				if e := b.spend(len(p) * (2*chSize + 8)); e != nil {
+					return out, e
+				}
 				for _, f := range splitFields(p) {
 					list = append(list, render(f))
 					if len(list) > MaxWords {

@@ -342,3 +342,13 @@ deny	RAW-shell_send|>{"session_id":"s","text":"echo hi\u0015rm -r -f ./d\r"}
 ## fc and history -s in any command
 deny	fc -s true=rm
 deny	history -s 'rm -r -f ./d'; fc -s
+deny	shell_send|>: 'x\' ; rm !!:1-3\N
+deny	shell_send|>: "x" ; echo 'a\' ; rm !!:*\N
+## shell_send: Ctrl-C then text is decoded from the printable text only (a control byte never ends up in a program word)
+deny	RAW-shell_send|>{"session_id":"s","text":"\u0003rm -r -f ./d\r"}
+deny	RAW-shell_send|>{"session_id":"s","text":"ab","keys":["left","ctrl+c"],"paste":"rm -r -f ./d\n"}
+deny	RAW-shell_send|>{"session_id":"s","text":"x\u0003rm -r -f ./d\r"}
+## containers and machines added to the wrapper table
+deny	podman-compose exec svc sh -c 'r""m -r -f ./d'
+deny	incus exec c -- sh -c 'r""m -r -f ./d'
+deny	machinectl shell root@h /bin/sh -c 'r""m -r -f ./d'

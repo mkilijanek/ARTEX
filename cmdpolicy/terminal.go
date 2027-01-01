@@ -195,6 +195,9 @@ func (t Terminal) Command() (string, error) {
 		case r == 0x03:
 			// Ctrl-C discards the line: whatever editing came before, the line is empty and
 			// known again (the text typed before it is still matched, never dropped).
+			if len(cur) > 0 {
+				lines = append(lines, string(cur))
+			}
 			cur = cur[:0]
 			editing = false
 		case r == 0x15:
@@ -223,10 +226,11 @@ func (t Terminal) Command() (string, error) {
 		err = terminalErr("terminal input mixes command text with line-editing keys")
 	}
 	var out string
-	if edited || err != nil {
-		// Backspace and Ctrl-U were followed: the lines as the shell reads them. With an
-		// error, the same lines without the bytes that could not be followed (a message
-		// can show them, and a caller can match them: they hold no control byte).
+	if edited || err != nil || printable {
+		// The lines as the shell reads them (Backspace and Ctrl-U followed), built from
+		// the printable text only: no control byte can end up in a program word. With an
+		// error, the same lines without the bytes that could not be followed. Only input
+		// that types no text at all (control keys alone) is returned as it is.
 		out = strings.Join(append(lines, string(cur)), "\n")
 	} else {
 		raw, _ := t.typed()
@@ -272,10 +276,13 @@ func (Terminal) historyRisk(text string) bool {
 		for i := 0; i < len(rs); i++ {
 			c := rs[i]
 			switch {
+			case sq:
+				// Inside single quotes only the closing quote counts: a backslash does not
+				// escape it (readline may treat $'...' otherwise; closing at the first quote
+				// can only refuse more).
+				sq = c != '\''
 			case c == '\\':
 				i++
-			case sq:
-				sq = c != '\''
 			case c == '\'' && !dq:
 				sq = true
 			case c == '"':
