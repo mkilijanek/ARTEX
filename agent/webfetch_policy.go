@@ -87,6 +87,10 @@ type ControlPlane struct {
 	DBCaptured     bool
 	Resolver       func(ctx context.Context, host string) ([]netip.Addr, error)
 	InterfaceAddrs func() ([]netip.Addr, error)
+
+	// RunnerEndpoints are the sandbox runner's API endpoints (ARTEX_RUNNER_URL), denied
+	// like the database: by name and by address on their port (GHSA-x658-jhf8-jxvx).
+	RunnerEndpoints []DBEndpoint
 }
 
 type targetPolicy struct {
@@ -258,6 +262,38 @@ type DBEndpoint struct {
 	Port uint16
 }
 
+// RunnerEndpoints returns the endpoint of the sandbox runner API at rawURL (ARTEX_RUNNER_URL,
+// default sandbox.DefaultRunnerURL when empty), for ControlPlane.RunnerEndpoints. A URL
+// that does not parse yields the default endpoint: something is always protected.
+func RunnerEndpoints(rawURL string) []DBEndpoint {
+	parse := func(raw string) (DBEndpoint, bool) {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || u.Hostname() == "" {
+			return DBEndpoint{}, false
+		}
+		ps := u.Port()
+		if ps == "" {
+			ps = "80"
+			if strings.EqualFold(u.Scheme, "https") {
+				ps = "443"
+			}
+		}
+		port, err := strconv.ParseUint(ps, 10, 16)
+		if err != nil {
+			return DBEndpoint{}, false
+		}
+		return DBEndpoint{Host: u.Hostname(), Port: uint16(port)}, true
+	}
+	out := []DBEndpoint{}
+	if e, ok := parse(rawURL); ok {
+		out = append(out, e)
+	}
+	if e, ok := parse(sandbox.DefaultRunnerURL); ok && !slices.Contains(out, e) {
+		out = append(out, e)
+	}
+	return out
+}
+
 // DatabaseEndpoint returns every (host, port) the application's driver would try for dsn:
 // the primary and each fallback host, with the port that belongs to it. A unix-socket host
 // (a path) stays in the list: it is no network endpoint, but the database then runs on this
@@ -336,6 +372,7 @@ func buildDenylist(ctx context.Context, cp ControlPlane, ri RunInfo) (*denylist,
 	if err != nil {
 		return nil, err
 	}
+	endpoints = append(slices.Clip(endpoints), cp.RunnerEndpoints...)
 	resolve := cp.Resolver
 	if resolve == nil {
 		resolve = systemResolver

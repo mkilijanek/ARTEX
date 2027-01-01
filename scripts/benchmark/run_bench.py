@@ -85,7 +85,11 @@ class Api:
 
 
 def mint_jwt(key_path: str) -> str:
-    """Mint a 7-day HS256 token from the server's jwt.key (sub=ARTEX)."""
+    """Mint a 7-day HS256 token from the server's jwt.key for the administrator ARTEX.
+
+    The server accepts only tokens that carry the account id (uid) and token version (tv) of the account
+    (GHSA-wvw6-2jj4-h35g): ARTEX_JWT_UID (default 1, the administrator of a fresh install) and ARTEX_JWT_TV
+    (default 0, before any password change). Prefer ARTEX_TOKEN from a login."""
     key = pathlib.Path(key_path).read_bytes().strip()
 
     def b64(b: bytes) -> str:
@@ -93,7 +97,9 @@ def mint_jwt(key_path: str) -> str:
 
     header = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
     now = int(time.time())
-    payload = b64(json.dumps({"sub": "ARTEX", "iat": now, "exp": now + 7 * 86400}).encode())
+    uid = int(os.environ.get("ARTEX_JWT_UID", "1"))
+    tv = int(os.environ.get("ARTEX_JWT_TV", "0"))
+    payload = b64(json.dumps({"sub": "ARTEX", "uid": uid, "tv": tv, "iat": now, "exp": now + 7 * 86400}).encode())
     sig = b64(hmac.new(key, f"{header}.{payload}".encode(), hashlib.sha256).digest())
     return f"{header}.{payload}.{sig}"
 
