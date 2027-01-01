@@ -65,7 +65,7 @@ var startupFlagKeys = map[string]string{
 	"finding_workflow_tools_v2_reporter":                "server/finding_workflow.go:32",
 	"finding_traffic_tools_v1":                          "server/finding_traffic.go:30",
 	"finding_retester_seed_v1":                          "server/finding_retests.go:202",
-	"finding_workflow_tools_v3_host_search_description": "server/finding_workflow.go:18",
+	"finding_workflow_tools_v3_host_search_description": "server/finding_workflow.go:17",
 	"interactive_shell_default_v1":                      "db/db.go:286",
 	"asset_intercept_default_rules_v1":                  "db/db.go:331",
 	"intercept_default_rules_v1":                        "db/db.go:387",

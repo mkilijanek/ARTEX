@@ -53,7 +53,7 @@ func TestRefusedToolCallEndsToolProcesses(t *testing.T) {
 	p := &scriptedProvider{uses: []llm.ContentBlock{toolUse("c1", "Bash", map[string]any{"command": "cat " + pkg + " > " + leak})}}
 	opts := agentcore.Options{Provider: p, Tools: []actool.CoreTool{actool.NewBash()}, DisableBackgroundTasks: true,
 		NonStreaming: true, MaxTurns: 3, PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir()}
-	s, closeFn, err := newSession(t.Context(), opts, SessionInfo{Kind: "worker", ID: "w-sweep"})
+	s, closeFn, err := newSession(withTestGuard(t.Context()), opts, SessionInfo{Kind: "worker", ID: "w-sweep"})
 	if err != nil {
 		t.Fatal(err)
 	}

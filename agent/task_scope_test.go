@@ -251,7 +251,7 @@ func TestTaskScopeSessionDropsAndHookRefuses(t *testing.T) {
 	var emitted []string
 	info := SessionInfo{Kind: "worker", ID: "w", Emit: func(a db.Activity) { emitted = append(emitted, a.Summary) }}
 	opts := agentcore.Options{Tools: tools, DisableBackgroundTasks: false}
-	s, closeS, err := newSession(taskCtx(), opts, info)
+	s, closeS, err := newSession(withTestGuard(taskCtx()), opts, info)
 	if err != nil {
 		t.Fatal(err)
 	}

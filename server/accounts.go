@@ -196,17 +196,57 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, tok
 	return p, true
 }
 
-// extractToken reads the JWT from the Authorization: Bearer header or the ?token= query parameter (EventSource, which
-// cannot set a header). Both are put on the request by the caller. The artex_token cookie is NOT a credential: the
-// browser attaches it on its own, also to a request that a page of another origin on the same site sends (another port
-// of the host, a sibling subdomain; SameSite=Lax does not separate them), so accepting it let such a page change state
-// with the operator's session (GHSA-722v-v7rm-x93c). The panel sends the header on every API call; the cookie only
-// tells the web route guard that a session exists.
+// extractToken reads the JWT from the Authorization: Bearer header or, on the event streams only (queryTokenAllowed),
+// the ?token= query parameter (EventSource cannot set a header). Both are put on the request by the caller. A token
+// in a URL can leak through proxy logs, history and Referer, so no other route takes it (#970). The artex_token cookie
+// is NOT a credential: the browser attaches it on its own, also to a request that a page of another origin on the same
+// site sends (another port of the host, a sibling subdomain; SameSite=Lax does not separate them), so accepting it let
+// such a page change state with the operator's session (GHSA-722v-v7rm-x93c). The panel sends the header on every
+// other API call; the cookie only tells the web route guard that a session exists.
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
 	}
+	if !queryTokenAllowed(r) {
+		return ""
+	}
 	return r.URL.Query().Get("token")
+}
+
+// queryTokenAllowed reports whether r is a GET (or HEAD) of one of the event streams the panel opens with EventSource
+// (web/src/lib/api.ts sseUrl): /api/logs/stream, /api/exploration/activity/stream and
+// /api/side-questions/{requestID}/events. The decoded path must match exactly, with one non-empty segment for the id.
+func queryTokenAllowed(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	// Only the canonical spelling: a path that the client percent-encoded (an encoded slash, an encoded letter) is
+	// not the route's path as written here, whatever ServeMux makes of it.
+	if r.URL.RawPath != "" && r.URL.EscapedPath() != r.URL.Path {
+		return false
+	}
+	switch p := r.URL.Path; p {
+	case "/api/logs/stream", "/api/exploration/activity/stream":
+		return true
+	default:
+		id, ok := strings.CutPrefix(p, "/api/side-questions/")
+		if !ok {
+			return false
+		}
+		id, ok = strings.CutSuffix(id, "/events")
+		// One real segment: not empty, not a dot segment (ServeMux would clean it and redirect, with the query).
+		return ok && id != "" && id != "." && id != ".." && !strings.Contains(id, "/")
+	}
+}
+
+// noteQueryToken marks the response of a request that carries a ?token= query parameter as not to be stored and not
+// to be referred from: whatever the route answers (the stream, a 401, a redirect), a cache or a later Referer must
+// not keep or pass on the URL. Handlers must not weaken these headers (the streams use no-store themselves).
+func noteQueryToken(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" && r.URL.Query().Has("token") {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+	}
 }
 
 // requireAuth wraps the whole mux: every request except the exact public routes is authenticated, and the principal
@@ -214,6 +254,7 @@ func extractToken(r *http.Request) string {
 // registrar (router.classGate) checks the class.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noteQueryToken(w, r)
 		if isPublicRequest(r) {
 			h.ServeHTTP(w, r)
 			return

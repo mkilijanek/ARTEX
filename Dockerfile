@@ -381,7 +381,8 @@ RUN --mount=type=bind,source=docker/base/check-tools.sh,target=/mnt/check-tools.
 
 
 # Preinstall Playwright MCP and CLI (globally) so no npx network download is needed at runtime.
-# @playwright/mcp: browser MCP runs directly via `npx @playwright/mcp` (installed globally, no -y/@latest needed).
+# @playwright/mcp: the browser MCP runs the installed binary /usr/bin/playwright-mcp (never npx, which would
+# resolve the package against the registry at start; #842).
 # All three packages are pinned to exact versions; upgrade them together and deliberately.
 # @playwright/cli: provides playwright-cli, verified with --help right after install.
 # Then install playwright (browser management) and preinstall chromium plus its system

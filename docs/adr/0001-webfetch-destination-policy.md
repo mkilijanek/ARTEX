@@ -127,7 +127,10 @@ Further rules:
 - **`EvaluateAssetGate` as the matcher.** Substring matching allows bypasses through
   userinfo, query text and label suffixes.
 - **A PreToolUse guard hook.** Planner and main-agent sessions have no guard hooks
-  (deferred to a D.1 follow-up).
+  (deferred to a D.1 follow-up). *Superseded (owner directive 2026-12-31, #842, branch
+  `fix/842-session-guard-coverage`):* planner, goal-decomposition and main-agent sessions now carry the
+  task's intercept guard, and a session without a guard is given no exec-capable tool. The
+  WebFetch destination policy of this ADR stays the egress control; the guard adds the intercept rules.
 - **An SDK patch.** Not needed: the SDK already exposes `CheckRedirect`, `DialContext`
   and `DisableDirectRetry`.
 - **Blocking all loopback and private addresses.** This breaks lab targets and the

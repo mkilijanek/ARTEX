@@ -103,6 +103,41 @@ class SupplyPins(unittest.TestCase):
         self.f.write("Dockerfile.x", f"FROM later\nFROM golang:1{D} AS later\n")
         self.assertFinding("Dockerfile.x:1: base image later")
 
+    # Compose files and one digest per tag (#842, after #886)
+    def test_compose_tag_only_image_fails(self):
+        for line in ("    image: postgres:16-alpine", "    image: ${POSTGRES_IMAGE:-postgres:16-alpine}",
+                     "    image: \"postgres:16-alpine\"", "    image: postgres:16-alpine@sha256:abc",
+                     "    image: redis  # comment"):
+            with self.subTest(line=line):
+                self.f.write("example-deployment/docker-compose.yml", "services:\n  db:\n" + line + "\n")
+                self.assertFinding("example-deployment/docker-compose.yml:3: image")
+
+    def test_compose_pinned_and_own_images_allowed(self):
+        self.f.write("docker-compose.yml", "services:\n"
+                     f"  db:\n    image: postgres:16-alpine{D}\n"
+                     f"  db2:\n    image: ${{POSTGRES_IMAGE:-postgres:16-alpine{D}}}\n"
+                     "  a:\n    image: artex:local\n  b:\n    image: artex-bench:latest\n"
+                     "  c:\n    image: ${ARTEX_IMAGE:-ghcr.io/mkilijanek/artex}:${ARTEX_VERSION:?set}\n"
+                     "  d:\n    image: ${ARTEX_SIGNAL_IMAGE:-ghcr.io/mkilijanek/artex-signal:${ARTEX_VERSION:?x}}\n")
+        rc, out = self.f.run()
+        self.assertEqual(rc, 0, out)
+
+    def test_same_tag_two_digests_fails(self):
+        other = "@sha256:" + "b" * 64
+        self.f.write("docker/signal/Dockerfile", f"FROM debian:bookworm-slim{other}\n")
+        self.assertFinding("debian:bookworm-slim is pinned to")
+
+    def test_same_tag_across_dockerfile_and_compose_fails(self):
+        other = "@sha256:" + "b" * 64
+        self.f.write("docker-compose.yml", f"services:\n  db:\n    image: debian:bookworm-slim{other}\n")
+        self.assertFinding("docker-compose.yml:3: debian:bookworm-slim is pinned to")
+
+    def test_same_tag_same_digest_and_digest_only_allowed(self):
+        self.f.write("docker/signal/Dockerfile", f"FROM debian:bookworm-slim{D} AS a\nFROM gcr.io/distroless/x{D}\n"
+                     "FROM gcr.io/distroless/x@sha256:" + "c" * 64 + "\n")
+        rc, out = self.f.run()
+        self.assertEqual(rc, 0, out)
+
     # Lockfiles
     def test_lock_entry_without_integrity_fails(self):
         e = pkg()
