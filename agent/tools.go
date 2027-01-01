@@ -8,6 +8,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 
 	acperm "github.com/mkilijanek/Norma/permission"
 	actool "github.com/mkilijanek/Norma/tool"
@@ -157,7 +158,10 @@ type ToolSet struct {
 	ownerNode int64
 	GoalMet   bool
 	Reason    string
-	writes    WriteCounts
+	// goalMu guards the writes of GoalMet and Reason: prove_goal calls of one turn can overlap,
+	// and one of them now waits for the operator. The fields are read after the run ends.
+	goalMu sync.Mutex
+	writes WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -1381,8 +1385,10 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				msg = fmt.Sprintf("goal %d was already proven by this evidence (no change)", goal)
 			}
 			if verdict.Complete {
+				t.goalMu.Lock()
 				t.GoalMet = true
 				t.Reason = fmt.Sprintf("all %d goals are met (last triggered by goal %d)", verdict.Total, goal)
+				t.goalMu.Unlock()
 				return actool.Text(msg + "; all goals of this task are met — the task is automatically judged complete"), nil
 			}
 			return actool.Text(msg + fmt.Sprintf("; %d of %d goals still open", verdict.Open, verdict.Total)), nil
@@ -1436,8 +1442,10 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 				log.Printf("[goals] goal_met_refused code=%s open=%d total=%d", verdict.Reason, verdict.Open, verdict.Total)
 				return actool.Errorf(fmt.Sprintf("goal_met refused: code=%s open=%d total=%d; prove each goal with prove_goal, or leave completion to the operator", verdict.Reason, verdict.Open, verdict.Total)), nil
 			}
+			t.goalMu.Lock()
 			t.GoalMet = true
 			t.Reason = a.Reason
+			t.goalMu.Unlock()
 			return actool.Text("acknowledged: all goals are met; the task is judged complete"), nil
 		})
 }

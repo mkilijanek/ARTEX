@@ -312,9 +312,9 @@ proxy's handling of target certificates, are unchanged.
   tool result supports is **not trusted on its own** either: the proof is refused with `validation_required` unless the
   same line was also observed by a *different tool or intent* (two tool results), or the operator approves exactly that
   goal, fact content and set of observations on the approvals page (tool `prove_goal`, shown with the tool, intent and
-  origin of each observation; a rejection, a timeout of 30 minutes, a cancellation or a failure to record denies). Only
-  tools on a short allowlist (`list_goals`) read ARTEX's own state; every other tool, including an unknown one, is
-  treated as target-derived. The provenance of the evidence is stored in the completed goal's `payload.proof` (JSON; no
+  origin of each observation; a rejection, a timeout of 30 minutes, a cancellation or a failure to record denies). No tool is
+  trusted by name (the allowlist of tools that read only ARTEX's own state is empty); every tool, including an unknown
+  one, is treated as target-derived. The provenance of the evidence is stored in the completed goal's `payload.proof` (JSON; no
   schema change and no migration); it is written by the server only. **Effect:** a planner that used to complete a goal
   from one command's output now waits for an operator decision or for a second observation; goals that were already met
   stay met. Two observations are still the same target answering twice: a target can plant one string for both (open

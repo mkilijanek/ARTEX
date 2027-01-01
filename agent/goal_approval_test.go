@@ -142,29 +142,6 @@ func TestValidationNeedsADifferentToolOrIntent(t *testing.T) {
 	}
 }
 
-func TestOnlyAnARTEXToolIsArtexDerived(t *testing.T) {
-	for tool, want := range map[string]string{
-		"list_goals": db.OriginARTEX, " List_Goals ": db.OriginARTEX,
-		"bash": db.OriginTarget, "WebFetch": db.OriginTarget, "my_custom_http_tool": db.OriginTarget,
-		"": db.OriginTarget, "graph_overview": db.OriginTarget, "get_worker_output": db.OriginTarget,
-	} {
-		if got := db.ObservationOrigin(tool); got != want {
-			t.Errorf("ObservationOrigin(%q) = %s, want %s", tool, got, want)
-		}
-	}
-	// An observation of ARTEX's own state needs no second observation.
-	f := newGoalFixture(t)
-	tsx := NewToolSet(f.ts, "planner")
-	goal := f.goal(t, "state read")
-	ev := boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{single: true, tool: "list_goals"})
-	if res := callProve(t, tsx, goal, ev, ""); res.IsError {
-		t.Fatalf("an ARTEX-derived observation passes: %q", res.Flatten())
-	}
-	if p := goalProof(t, f, goal); p["validation"] != db.ValidationARTEX {
-		t.Fatalf("stored proof: %+v", p)
-	}
-}
-
 func TestAModelCannotSeedAProofOnAGoal(t *testing.T) {
 	f := newGoalFixture(t)
 	id, err := f.ts.AddGoal(map[string]any{"text": "g", "proof": map[string]any{"validation": "operator_approval"}}, "planner")
@@ -189,6 +166,24 @@ func TestConcurrentApprovedProofsOfOneGoal(t *testing.T) {
 			tsx.SetGoalApprover(func(context.Context, map[string]any) bool { return true })
 			callProve(t, tsx, goal, ev, "")
 		}()
+	}
+	wg.Wait()
+	if goalState(t, f.ts, goal) != "met" || proofEdges(t, f, goal) != 1 {
+		t.Fatalf("state %s edges %d", goalState(t, f.ts, goal), proofEdges(t, f, goal))
+	}
+}
+
+// One ToolSet shared by overlapping prove_goal calls (tool calls of one planner turn).
+func TestConcurrentProveGoalOnOneToolSet(t *testing.T) {
+	f := newGoalFixture(t)
+	tsx := NewToolSet(f.ts, "planner")
+	tsx.SetGoalApprover(func(context.Context, map[string]any) bool { return true })
+	goal := f.goal(t, "flag found")
+	ev := boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{single: true})
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); callProve(t, tsx, goal, ev, "") }()
 	}
 	wg.Wait()
 	if goalState(t, f.ts, goal) != "met" || proofEdges(t, f, goal) != 1 {

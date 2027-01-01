@@ -213,12 +213,13 @@ const (
 	OriginARTEX  = "artex"
 )
 
-// artexDerivedTools is the allowlist of tools whose output is ARTEX's own state. Every
-// other tool, including one this list has never heard of, is target-derived: the
-// classification fails closed.
-var artexDerivedTools = map[string]bool{
-	"list_goals": true,
-}
+// artexDerivedTools is the allowlist of tools whose output is ARTEX's own state and can carry
+// no text a model or a target wrote. It is empty on purpose: list_goals returns the goal text
+// the planner wrote, the graph and worker-trace tools return worker text quoting the target, and
+// every other tool reads the outside world. An entry is added only with a review of what its
+// output can contain. Every tool not listed, including one this list has never heard of, is
+// target-derived: the classification fails closed.
+var artexDerivedTools = map[string]bool{}
 
 // ObservationOrigin classifies the tool that produced a recorded result.
 func ObservationOrigin(tool string) string {

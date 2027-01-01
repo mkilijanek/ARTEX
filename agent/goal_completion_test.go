@@ -73,8 +73,6 @@ type factBinding struct {
 	// single records ONE tool result (bash) instead of two observations by different tools
 	// (bash, WebFetch): the evidence is then content one target answer supports (#966).
 	single bool
-	// tool replaces the only tool of a single observation (for ARTEX-derived output).
-	tool string
 	// sameTool records the second observation with the first one's tool and intent.
 	sameTool bool
 }
@@ -106,9 +104,6 @@ func boundFactWith(t *testing.T, ts *db.ExplorationStore, origin, source, confid
 		evidence = b.evidence
 	}
 	tool1 := "bash"
-	if b.tool != "" {
-		tool1 = b.tool
-	}
 	acts := []db.Activity{
 		{NodeID: &intent, Worker: origin, Kind: "tool_use", Tool: tool1, ToolUseID: tu, Detail: string(input)},
 		{NodeID: &resultNode, Worker: origin, Kind: "tool_result", Tool: tool1, ToolUseID: tu, IsError: b.errorResult,

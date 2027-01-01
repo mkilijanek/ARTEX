@@ -55,3 +55,36 @@ func TestEvidenceEligibility(t *testing.T) {
 		}
 	}
 }
+
+// The allowlist of ARTEX-derived tools is empty: no tool's output is trusted by name (#966).
+func TestNoToolIsArtexDerivedByDefault(t *testing.T) {
+	for _, tool := range []string{"", "bash", "WebFetch", "list_goals", "graph_overview", "get_worker_output", "list_facts", "node_detail", "some_new_tool"} {
+		if got := ObservationOrigin(tool); got != OriginTarget {
+			t.Errorf("ObservationOrigin(%q) = %s, want %s", tool, got, OriginTarget)
+		}
+	}
+}
+
+// Validation is decided from the observations alone: an observation of ARTEX's own state
+// validates, two observations that differ in tool or intent validate, anything else does not.
+func TestProofReviewValidated(t *testing.T) {
+	obs := func(tool string, intent int64, origin string) EvidenceObservation {
+		return EvidenceObservation{Tool: tool, IntentID: intent, Origin: origin}
+	}
+	for _, c := range []struct {
+		name string
+		obs  []EvidenceObservation
+		want string
+	}{
+		{"none", nil, ""},
+		{"one target observation", []EvidenceObservation{obs("bash", 1, OriginTarget)}, ""},
+		{"same tool and intent twice", []EvidenceObservation{obs("bash", 1, OriginTarget), obs(" Bash ", 1, OriginTarget)}, ""},
+		{"different tool", []EvidenceObservation{obs("bash", 1, OriginTarget), obs("WebFetch", 1, OriginTarget)}, ValidationIndependent},
+		{"same tool, different intent", []EvidenceObservation{obs("bash", 1, OriginTarget), obs("bash", 2, OriginTarget)}, ValidationIndependent},
+		{"artex-derived", []EvidenceObservation{obs("state_tool", 1, OriginARTEX)}, ValidationARTEX},
+	} {
+		if got := (ProofReview{Observations: c.obs}).validated(); got != c.want {
+			t.Errorf("%s: validated() = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
