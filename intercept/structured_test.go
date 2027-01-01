@@ -171,6 +171,8 @@ func TestMethodOverrideIsMatchedAsTheEffectiveMethod(t *testing.T) {
 		{"X-Method-Override lower case name and value", u, map[string]string{"x-method-override": "delete"}, ""},
 		{"X-HTTP-Method", u, map[string]string{"X-HTTP-Method": " Delete "}, ""},
 		{"X-Method", u, map[string]string{"X-Method": "DELETE"}, ""},
+		{"a comma list", u, map[string]string{"X-HTTP-Method-Override": "GET, DELETE"}, ""},
+		{"a semicolon list in a form body", u, nil, "_method=put%3Bdelete"},
 		{"_method in the query", u + "?_method=delete", nil, ""},
 		{"_method in a form body", u, nil, "a=1&_method=DELETE"},
 		{"method in a form body", u, nil, "method=DELETE"},

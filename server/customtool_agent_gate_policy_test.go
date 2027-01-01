@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -196,26 +197,57 @@ func TestAgentCustomCallAuditForCommandIsTheParameters(t *testing.T) {
 	}
 }
 
-// A token in a stored url path reaches neither the approval nor the log; a path segment a parameter supplied and the
-// plain words of the path stay, so the approver still sees what is called.
-func TestAgentCustomCallAuditMasksTokensInTheURLPath(t *testing.T) {
-	const tok = "bot123456:AAH-SECRETtokenvalue_xyz"
-	op := buildCustomOp("http", []byte(`{"method":"POST","url":"https://api.test/`+tok+`/sendMessage/{chat}?k=v&token=abc"}`), map[string]any{"chat": "42"})
-	rec := string(op.agentAuditFor("r"))
-	if strings.Contains(rec, "AAH") || strings.Contains(rec, "bot123456") || strings.Contains(rec, "abc") {
-		t.Fatalf("a stored token reached the record: %q", rec)
-	}
-	for _, want := range []string{"https://api.test/", "sendMessage", "/42", "********"} {
-		if !strings.Contains(rec, want) {
-			t.Fatalf("record lost %q: %q", want, rec)
+// The record of a stored url is masked by default: every stored path segment, query value and host label that is not a
+// short plain word, a version or a short number, and the fragment. Parameter-supplied parts stay visible.
+func TestAgentCustomCallAuditMasksStoredURLDefaultDeny(t *testing.T) {
+	audit := func(tmpl string, params map[string]any) string {
+		op := buildCustomOp("http", []byte(`{"method":"GET","url":"`+tmpl+`"}`), params)
+		var m map[string]any
+		if err := json.Unmarshal(op.agentAuditFor("r"), &m); err != nil {
+			t.Fatal(err)
 		}
+		return m["url"].(string)
 	}
-	if !strings.Contains(string(op.match), tok) {
-		t.Fatalf("the rules must still see the real url: %q", op.match)
+	hidden := []struct{ name, tmpl, secret string }{
+		{"the token of a bot url", "https://api.test/bot123456:AAH-SECRETtokenvalue_xyz/x", "AAH"},
+		{"a 7 to 10 digit segment", "https://api.test/pin/1234567890/x", "1234567890"},
+		{"a 32 character single-case token", "https://api.test/k/abcdefghijklmnopqrstuvwxyzabcdef/x", "abcdefghijklmnopqrstuvwxyzabcdef"},
+		{"an upper-case single-case token", "https://api.test/k/ABCDEFGHIJKLMNOPQRST/x", "ABCDEFGHIJKLMNOPQRST"},
+		{"a mixed-case token under 12 characters", "https://api.test/k/Abcdefghijk/x", "Abcdefghijk"},
+		{"a passphrase of words", "https://api.test/correct-horse-battery-staple/x", "correct-horse"},
+		{"a query value under an ordinary name", "https://api.test/x?k=SECRET2", "SECRET2"},
+		{"a query value under a secret name", "https://api.test/x?token=SECRET3", "SECRET3"},
+		{"a fragment", "https://api.test/x#frag-SECRET4", "SECRET4"},
+		{"a host label", "https://SECRETSUB.api.test/x", "SECRETSUB"},
+		{"a digit host label", "https://k8f3a9.api.test/x", "k8f3a9"},
+		{"userinfo", "https://svc:SECRET5@api.test/x", "SECRET5"},
 	}
-	// A token a parameter supplies is the call's own input and is shown, as in the call's own record.
-	op = buildCustomOp("http", []byte(`{"method":"GET","url":"https://api.test/v1/users/{id}"}`), map[string]any{"id": "bot9:SUPPLIED"})
-	if !strings.Contains(string(op.agentAuditFor("r")), "bot9:SUPPLIED") || !strings.Contains(string(op.agentAuditFor("r")), "/v1/users/") {
-		t.Fatalf("parameter segment or plain words masked: %q", op.agentAuditFor("r"))
+	for _, c := range hidden {
+		t.Run("masked: "+c.name, func(t *testing.T) {
+			got := audit(c.tmpl, nil)
+			if strings.Contains(got, c.secret) || (c.name != "a fragment" && !strings.Contains(got, "********")) {
+				t.Fatalf("a stored secret stayed visible: %q", got)
+			}
+		})
 	}
+	t.Run("shown: short words, versions, short numbers, the registered domain, keys", func(t *testing.T) {
+		got := audit("https://www.api.test:8443/v1/users/42/items/v2.3?page=7&sort=asc", nil)
+		if got != "https://www.api.test:8443/v1/users/42/items/v2.3?page=7&sort=asc" {
+			t.Fatalf("plain url changed: %q", got)
+		}
+	})
+	t.Run("shown: parameter-supplied parts of the path, query and host", func(t *testing.T) {
+		got := audit("https://{sub}.api.test/v1/{id}/x?k={val}", map[string]any{"sub": "CALLSUB", "id": "bot9:SUPPLIED", "val": "SupplyVal"})
+		for _, want := range []string{"CALLSUB.api.test", "/bot9:SUPPLIED/", "k=SupplyVal"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("parameter part masked: %q", got)
+			}
+		}
+	})
+	t.Run("the rules still see the real url", func(t *testing.T) {
+		op := buildCustomOp("http", []byte(`{"method":"GET","url":"https://api.test/k/Abcdefghijk/x?k=SECRET2#f"}`), nil)
+		if !strings.Contains(string(op.match), "Abcdefghijk") || !strings.Contains(string(op.text), "SECRET2") {
+			t.Fatalf("match %q text %q", op.match, op.text)
+		}
+	})
 }

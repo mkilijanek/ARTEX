@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/netip"
 	"regexp"
 	"strings"
 
@@ -316,8 +317,8 @@ type customOp struct {
 	audit json.RawMessage
 	// agentAudit is what an agent's call records, shows an approver and gives the log under the tool's own key, which an
 	// analyst may read. Stored credentials are not in it: the http form has no header values, no userinfo, no secret
-	// query value, no stored body (a credential, GHSA-8wjf) and masks the literal path segments that look like a token
-	// (a bot token or webhook id in a path); a command or a script shows the call's parameters and a note that the
+	// query value, no stored body (a credential, GHSA-8wjf), and masks by default every stored path segment, query value
+	// and host label that is not a short plain word, a version or a short number, and drops the fragment (maskStoredURL); a command or a script shows the call's parameters and a note that the
 	// rendered text is hidden, because its operator-written template may hold stored secrets and cannot be masked
 	// reliably. agentAuditFor adds the rule that matched.
 	agentAudit map[string]any
@@ -362,43 +363,97 @@ func renderTemplateLit(tmpl string, params map[string]any) (string, []bool) {
 }
 
 var (
-	plainPathWord = regexp.MustCompile(`^[A-Za-z][A-Za-z_.~-]*$`)
-	shortNumber   = regexp.MustCompile(`^[0-9]{1,6}$`)
-	versionSeg    = regexp.MustCompile(`^v?[0-9][0-9.]{0,9}$`)
+	safeWord    = regexp.MustCompile(`^[a-z]{1,16}$`)
+	shortNumber = regexp.MustCompile(`^[0-9]{1,6}$`)
+	versionSeg  = regexp.MustCompile(`^v[0-9]+(\.[0-9]+){0,2}$`)
 )
 
-// secretLikeSegment reports whether a literal path segment of a stored url may be a token: anything that is not a
-// plain word, a short number or a version. A token made only of letters and under 12 characters is not recognised.
-func secretLikeSegment(seg string) bool {
-	switch {
-	case seg == "", shortNumber.MatchString(seg), versionSeg.MatchString(seg):
-		return false
-	case plainPathWord.MatchString(seg) && len(seg) <= 32:
-		mixed := strings.ToLower(seg) != seg && strings.ToUpper(seg) != seg
-		return mixed && len(seg) >= 12
-	}
-	return true
+// visibleStoredText reports whether a piece of stored (template-literal) url text may be shown: default deny, so only
+// the shapes that cannot hold a useful secret: a short lower-case word, a version (v1, v2.3) or a number of at most six
+// digits. Everything else (a longer or mixed-case word, hyphenated words, hex, anything with digits) is masked.
+func visibleStoredText(seg string) bool {
+	return seg == "" || safeWord.MatchString(seg) || shortNumber.MatchString(seg) || versionSeg.MatchString(seg)
 }
 
-// maskURLPathSecrets masks the path segments of a rendered url that come wholly from the tool's template text and look
-// like a token (a Telegram bot token, a webhook id). Segments a parameter supplied are the call's own and stay.
-func maskURLPathSecrets(rendered string, lit []bool) string {
+// maskStoredURL masks, default-deny, the parts of a rendered url that come from the tool's template text: every path
+// segment and every query value that is not a safe word, version or short number, the host labels that are not plain
+// words (the registered domain, the last two labels, stays), and the whole fragment. Parts a parameter supplied are the
+// call's own input and stay visible; a part mixing both is masked. The userinfo and secret-named query values are
+// masked by the callers.
+func maskStoredURL(rendered string, lit []bool) string {
+	allLit := func(i, j int) bool {
+		for k := i; k < j; k++ {
+			if !lit[k] {
+				return false
+			}
+		}
+		return true
+	}
+	anyLit := func(i, j int) bool {
+		for k := i; k < j; k++ {
+			if lit[k] {
+				return true
+			}
+		}
+		return false
+	}
 	sch := strings.Index(rendered, "://")
 	if sch < 0 {
-		return rendered
+		return maskedSecret // not a url the tool can send: show nothing of it
 	}
-	ps := strings.IndexByte(rendered[sch+3:], '/')
-	if ps < 0 {
-		return rendered
-	}
-	ps += sch + 3
-	pe := len(rendered)
-	if q := strings.IndexAny(rendered[ps:], "?#"); q >= 0 {
-		pe = ps + q
+	end := len(rendered)
+	if f := strings.IndexByte(rendered, '#'); f >= 0 {
+		end = f // the fragment is dropped
 	}
 	var b strings.Builder
-	b.WriteString(rendered[:ps])
-	for i := ps; i < pe; {
+	b.WriteString(rendered[:sch+3])
+	// authority
+	as := sch + 3
+	ae := end
+	if x := strings.IndexAny(rendered[as:end], "/?"); x >= 0 {
+		ae = as + x
+	}
+	auth := rendered[as:ae]
+	hs := 0
+	if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+		b.WriteString(auth[:at+1])
+		hs = at + 1
+	}
+	host, port := auth[hs:], ""
+	hostOff := as + hs
+	if !strings.HasPrefix(host, "[") {
+		if c := strings.LastIndexByte(host, ':'); c >= 0 {
+			host, port = host[:c], host[c:]
+		}
+	} else if c := strings.Index(host, "]"); c >= 0 {
+		host, port = host[:c+1], host[c+1:]
+	}
+	if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		b.WriteString(host)
+	} else {
+		labels := strings.Split(host, ".")
+		off := hostOff
+		for i, l := range labels {
+			if i > 0 {
+				b.WriteByte('.')
+			}
+			keep := i >= len(labels)-2 || !anyLit(off, off+len(l)) || safeWord.MatchString(l)
+			if keep {
+				b.WriteString(l)
+			} else {
+				b.WriteString(maskedSecret)
+			}
+			off += len(l) + 1
+		}
+	}
+	b.WriteString(port)
+	// path
+	i := ae
+	pe := end
+	if q := strings.IndexByte(rendered[i:end], '?'); q >= 0 {
+		pe = i + q
+	}
+	for i < pe {
 		if rendered[i] == '/' {
 			b.WriteByte('/')
 			i++
@@ -408,21 +463,43 @@ func maskURLPathSecrets(rendered string, lit []bool) string {
 		for j < pe && rendered[j] != '/' {
 			j++
 		}
-		allLit := true
-		for k := i; k < j; k++ {
-			if !lit[k] {
-				allLit = false
-				break
-			}
-		}
-		if allLit && secretLikeSegment(rendered[i:j]) {
+		if anyLit(i, j) && !(allLit(i, j) && visibleStoredText(rendered[i:j])) {
 			b.WriteString(maskedSecret)
 		} else {
 			b.WriteString(rendered[i:j])
 		}
 		i = j
 	}
-	b.WriteString(rendered[pe:])
+	// query: keys stay, every stored value is masked
+	if pe < end {
+		b.WriteByte('?')
+		i = pe + 1
+		for i <= end {
+			j := i
+			for j < end && rendered[j] != '&' {
+				j++
+			}
+			pair := rendered[i:j]
+			if eq := strings.IndexByte(pair, '='); eq >= 0 {
+				vs := i + eq + 1
+				b.WriteString(pair[:eq+1])
+				if anyLit(vs, j) && !(allLit(vs, j) && visibleStoredText(rendered[vs:j])) {
+					b.WriteString(maskedSecret)
+				} else {
+					b.WriteString(rendered[vs:j])
+				}
+			} else if anyLit(i, j) && !visibleStoredText(pair) {
+				b.WriteString(maskedSecret)
+			} else {
+				b.WriteString(pair)
+			}
+			if j >= end {
+				break
+			}
+			b.WriteByte('&')
+			i = j + 1
+		}
+	}
 	return b.String()
 }
 
@@ -488,7 +565,7 @@ func buildCustomOp(kind string, execRaw json.RawMessage, params map[string]any) 
 		for k, v := range masked {
 			agentMasked[k] = v
 		}
-		agentMasked["url"] = maskURLQuery(maskURLUserinfo(maskURLPathSecrets(renderedURL, lit)))
+		agentMasked["url"] = maskURLQuery(maskURLUserinfo(maskStoredURL(renderedURL, lit)))
 		if spec.Body != "" {
 			agentMasked["body"] = maskedSecret
 		}

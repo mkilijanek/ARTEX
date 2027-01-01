@@ -22,8 +22,11 @@ var overrideKeys = map[string]bool{"_method": true, "method": true, "http_method
 func effectiveMethods(rawURL string, headers map[string]string, body string) []string {
 	var out []string
 	add := func(v string) {
-		if v = strings.ToUpper(strings.TrimSpace(v)); v != "" {
-			out = append(out, v)
+		// A list value ("DELETE, GET") is read item by item.
+		for _, m := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ';' }) {
+			if m = strings.ToUpper(strings.TrimSpace(m)); m != "" {
+				out = append(out, m)
+			}
 		}
 	}
 	for k, v := range headers {
