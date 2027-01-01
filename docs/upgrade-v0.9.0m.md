@@ -454,8 +454,11 @@ proxy's handling of target certificates, are unchanged.
   - refuses everything with `409` while traffic capture is off (the extension then stops);
   - keeps only exchanges whose host is in the task's scope (`task_scope`, by name or CIDR) and never ARTEX's own
     origin; the rest is counted as `rejected`. A task without scope rows accepts nothing;
-  - replaces `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` values, and the caller's own ARTEX
-    token wherever it appears, with `[REDACTED by ARTEX ingest]`;
+  - replaces `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` values, the values of headers named like
+    credentials, and the caller's own ARTEX token and the task's stored credentials wherever they appear, with
+    `[REDACTED by ARTEX ingest]`;
+  - redacts URLs inside headers (`Referer`, `Location`, `Refresh`, `Link`, ...): userinfo, credential-named query
+    values, and the fragment;
   - removes password-like fields before anything is stored or indexed (#915): URL userinfo; the value of every
     query parameter, form field and JSON key whose name is a credential name (the list the chat bridge masking uses:
     password, passwd, token, secret, api key, authorization, ...), in the URL and in request bodies, and in response
@@ -463,8 +466,13 @@ proxy's handling of target certificates, are unchanged.
     content type or none, multipart, binary, cut short by the extension, invalid or ambiguous JSON, a form with `;`
     separators) is not stored: the exchange keeps its metadata (method, host, path, status, sizes, content type) and
     the body reads `[body not stored by ARTEX: ...]`. Other **response** bodies (HTML, scripts, plain text) are stored
-    as captured, so a page that shows a secret is still stored. Rows stored before the upgrade are not rewritten (no
-    migration).
+    as captured apart from known secret values, so a page that shows another secret is still stored. Rows stored
+    before the upgrade are not rewritten (no migration).
+  - keeps **only safe metadata** of an exchange (method, host, status, sizes, content type, and the path if it holds
+    no secret) when a stored credential shorter than 8 characters occurs in its URL or a body, or when a known secret
+    is still readable after replacement (looked for after undoing percent, JSON, HTML and UTF-16 escaping). This
+    over-drops on purpose: a short credential that is also a common string empties every captured exchange that
+    contains it.
   The extension itself captures only the tab's host at Start (with subdomains) and the hosts listed in its popup.
 
 ## Other fixes in scope

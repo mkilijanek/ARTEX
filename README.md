@@ -57,7 +57,7 @@ The bundled browser extension (`extension/`) turns your own browsing into agent-
 
 - Load the unpacked extension from `extension/` (Chrome/Edge, Developer Mode → Load unpacked);
 - In the popup, set your ARTEX URL, token and the **task ID** the capture is evidence for, open the target in the tab, then press **Start capture**;
-- Capture scope: only requests to the tab's host at Start (with its subdomains) and to the hosts listed under "Additional hosts" are captured; other sites and ARTEX's own requests never are. ARTEX keeps only exchanges whose host is in the task's scope (`task_scope`), stores nothing while traffic capture is off (the extension then stops), and replaces `Authorization`, `Cookie` and `Set-Cookie` values, and your own ARTEX token wherever it appears, with a marker;
+- Capture scope: only requests to the tab's host at Start (with its subdomains) and to the hosts listed under "Additional hosts" are captured; other sites and ARTEX's own requests never are. ARTEX keeps only exchanges whose host is in the task's scope (`task_scope`), stores nothing while traffic capture is off (the extension then stops), and replaces credential headers, credential-named values and known secrets with a marker (an exchange it cannot redact safely keeps only metadata);
 - Use the site normally; text requests/responses are batched to `POST /api/traffic/ingest` (authenticated). Binary bodies (images, fonts) are skipped, bodies are truncated at 256 KiB, batches are capped at 50 entries;
 - Press **Stop** when done. The captured exchanges belong to the task: its agents can read them, other tasks' agents cannot.
 

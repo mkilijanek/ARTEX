@@ -134,7 +134,7 @@ func TestRecordExternalStoresNoPasswordLikeField(t *testing.T) {
 // A header named like a credential is redacted, whatever browser-captured name it has (#915).
 func TestRedactExternalCredentialNamedHeaders(t *testing.T) {
 	got := RedactExternal(ExternalExchange{Method: "GET", URL: "https://a.example/",
-		RequestHeaders: map[string]string{"X-Api-Key": "k-1", "X-CSRF-Token": "c-2", "x-auth-token": "a-3", "Cookie": "s=4", "Accept": "text/html", "X-Requested-With": "XMLHttpRequest"},
+		RequestHeaders:  map[string]string{"X-Api-Key": "k-1", "X-CSRF-Token": "c-2", "x-auth-token": "a-3", "Cookie": "s=4", "Accept": "text/html", "X-Requested-With": "XMLHttpRequest"},
 		ResponseHeaders: map[string]string{"Set-Cookie": "s=5", "X-Session-Token": "t-6", "content-type": "text/html", "Server": "nginx"}})
 	for _, h := range []map[string]string{got.RequestHeaders, got.ResponseHeaders} {
 		for name, v := range h {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -307,4 +308,104 @@ func TestCustomToolURLHeadersAreRedacted(t *testing.T) {
 	if !strings.Contains(all, "/next?access_token=") || !strings.Contains(all, "page=7") {
 		t.Errorf("URL headers lost their non-secret parts: %s", all)
 	}
+}
+
+// ingestFor stores exchanges for a task that holds the given credentials.
+func ingestFor(t *testing.T, passwords []string, ex ...map[string]any) (*Server, string) {
+	t.Helper()
+	s, _ := ingestServer(t)
+	withIngestScope(t, s)
+	token, _ := signJWT(s.jwtKey)
+	task, err := s.m.pg.CreateTask("review ingest", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.m.pg.DeleteTask(task.ID) })
+	ingestTaskScope = func(*Server, int64) ([]string, []string, error) { return []string{"example.com"}, nil, nil }
+	for i, p := range passwords {
+		if _, err := s.m.pg.UpsertTaskCredential(task.ID, db.TaskCredentialInput{Domain: "x.example", Username: fmt.Sprint("u", i), Password: p, Source: "user"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := ingestResult(t, ingestAs(t, s, token, ingestBody(t, task.ID, ex...))); got.Ingested != len(ex) {
+		t.Fatalf("%+v", got)
+	}
+	return s, storedTraffic(t, s.m.Traffic())
+}
+
+// bindable copies every stored exchange the way a finding binding does.
+func bindable(t *testing.T, tr *traffic.Traffic) {
+	t.Helper()
+	rows, err := tr.DB().Query(`SELECT id FROM exchanges`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	for _, id := range ids {
+		reviewCall{tr: tr}.evidence(t, id)
+	}
+}
+
+func TestIngestEncodedAndShortCredentialsAreNotStored(t *testing.T) {
+	const pw, short = `P@ss w0rd"<x>!`, "Zq9!x"
+	std, _ := json.Marshal(pw)
+	jsonCT := map[string]string{"content-type": "application/json"}
+	cases := []map[string]any{
+		exchangeJSON("GET", "https://api.example.com/q1?q="+url.QueryEscape(pw), nil, nil, "", ""),
+		exchangeJSON("GET", "https://api.example.com/q2/"+url.PathEscape(pw), nil, nil, "", ""),
+		exchangeJSON("GET", "https://api.example.com/q3", nil, map[string]string{"content-type": "text/html"}, "", "var x="+string(std)),
+		exchangeJSON("POST", "https://api.example.com/q4", jsonCT, nil, `{"note":`+string(std)+`}`, ""),
+		exchangeJSON("GET", "https://api.example.com/q5", nil, map[string]string{"content-type": "text/plain"}, "", "hi "+short),
+		exchangeJSON("GET", "https://api.example.com/q6/"+short, nil, nil, "", ""),
+		exchangeJSON("GET", "https://api.example.com/q7", map[string]string{"X-Note": "n " + short}, nil, "", ""),
+		exchangeJSON("GET", "https://api.example.com/q8", nil, map[string]string{"content-type": "text/plain"}, "", "u=\\u0050\\u0040ss w0rd\\u0022<x>!"),
+		exchangeJSON("GET", "https://api.example.com/q9?v=Zq9%2521x", nil, nil, "", ""),
+		// Allowed use: nothing secret here, so all of it is kept.
+		exchangeJSON("POST", "https://api.example.com/ok?page=2", jsonCT, map[string]string{"content-type": "text/plain"}, `{ "note": "plain" }`, "welcome 100%"),
+	}
+	s, all := ingestFor(t, []string{pw, short}, cases...)
+	for _, sec := range []string{"w0rd", "Zq9"} {
+		if strings.Contains(all, sec) {
+			t.Errorf("stored credential (%s) recorded: %s", sec, all)
+		}
+	}
+	for _, want := range []string{"/ok?page=2", `{ "note": "plain" }`, "welcome 100%", "/q5", "/q4"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("over-dropped, missing %q", want)
+		}
+	}
+	bindable(t, s.m.Traffic())
+}
+
+func TestIngestRedactsURLsInHeaders(t *testing.T) {
+	s, all := ingestFor(t, nil,
+		exchangeJSON("GET", "https://api.example.com/cb",
+			map[string]string{"Referer": "https://u:sentinel-userinfo-0@api.example.com/reset?token=sentinel-referer-1&lang=pl",
+				"X-Forwarded-Uri": "/back?api_key=sentinel-relative-2", ":path": "/cb?password=sentinel-path-3"},
+			map[string]string{"Location": "https://api.example.com/app?access_token=sentinel-location-4#id_token=sentinel-fragment-5",
+				"Refresh":          "0; url=/next?session_token=sentinel-refresh-6",
+				"Link":             `</p?secret=sentinel-link-7>; rel="next", <https://api.example.com/p?page=3>; rel="last"`,
+				"Content-Location": "doc?return=%2Freset%3Ftoken%3Dsentinel-nested-8",
+				"ETag":             `"abc#1"`, "User-Agent": "Mozilla/5.0 (X11; +http://example.com/bot)"}, "", ""))
+	for i := 0; i <= 8; i++ {
+		for _, kind := range []string{"userinfo", "referer", "relative", "path", "location", "fragment", "refresh", "link", "nested"} {
+			if sec := fmt.Sprintf("sentinel-%s-%d", kind, i); strings.Contains(all, sec) {
+				t.Errorf("%s recorded or indexed", sec)
+			}
+		}
+	}
+	for _, want := range []string{"lang=pl", "page=3", `"abc#1"`, "Mozilla/5.0 (X11; +http://example.com/bot)", "/app?access_token="} {
+		if !strings.Contains(all, want) {
+			t.Errorf("non-secret header text lost: %q in %s", want, all)
+		}
+	}
+	bindable(t, s.m.Traffic())
 }

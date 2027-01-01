@@ -38,9 +38,6 @@ func (t *Traffic) RecordExternalForTask(e ExternalExchange, taskID int64) error 
 	return t.recordExternal(e, taskID)
 }
 
-// RedactedIngest replaces credential values in an ingested exchange.
-const RedactedIngest = "[REDACTED by ARTEX ingest]"
-
 // ingestCredentialHeaders are the headers whose values an ingested exchange
 // never keeps (GHSA-8rf2-rphq-f7j4): a browser tab sends the operator's own
 // sessions and third-party credentials with them.
@@ -49,53 +46,48 @@ var ingestCredentialHeaders = map[string]bool{
 }
 
 // RedactExternal returns e with the values of credential headers replaced by
-// RedactedIngest and every occurrence of each secret (the caller's own ARTEX
-// token) replaced wherever it appears: URL, header values and bodies.
+// RedactedIngest, the URLs inside headers redacted, and every occurrence of each secret
+// (the caller's own ARTEX token, the task's stored credentials) replaced in the URL,
+// header values and bodies. An exchange that cannot be made safe that way (a secret too
+// short to replace, or still readable after replacement: redact.go, leaks) keeps only safe
+// metadata.
 func RedactExternal(e ExternalExchange, secrets ...string) ExternalExchange {
-	scrubWith := func(v, marker string) string {
-		for _, s := range secrets {
-			if len(s) >= 8 {
-				v = strings.ReplaceAll(v, s, marker)
-			}
-		}
-		return v
-	}
-	scrub := func(v string) string { return scrubWith(v, RedactedIngest) }
+	p := newProtection(RedactedIngest, secrets)
 	headers := func(in map[string]string) map[string]string {
 		if in == nil {
 			return nil
 		}
 		out := make(map[string]string, len(in))
 		for k, v := range in {
+			if p.leaks(k) {
+				continue
+			}
 			if ingestCredentialHeaders[strings.ToLower(strings.TrimSpace(k))] || chatbridge.IsSecretName(k) {
 				out[k] = RedactedIngest
 				continue
 			}
-			out[k] = scrub(v)
+			if v = p.scrub(redactHeaderURLs(k, v)); p.leaks(v) {
+				v = RedactedIngest
+			}
+			out[k] = v
 		}
 		return out
 	}
-	e.URL = scrubWith(e.URL, "ARTEX-REDACTED") // stays a parseable URL
-	e.URL = redactExternalURL(e.URL)
-	// A secret too short to replace in text without destroying it (a stored credential such as
-	// "admin") cannot be scrubbed: a URL query or request body that contains one is not stored.
-	for _, sec := range secrets {
-		if sec == "" || len(sec) >= minScrubLen {
-			continue
+	inURL := *p
+	inURL.marker = "ARTEX-REDACTED" // stays a parseable URL
+	e.URL = redactExternalURL(inURL.scrub(e.URL))
+	safe := true
+	u, err := url.Parse(e.URL)
+	if err == nil && (p.leaks(u.EscapedPath()) || p.leaks(u.RawQuery)) {
+		safe = false
+		u.RawQuery = ""
+		if p.leaks(u.EscapedPath()) {
+			u.Path, u.RawPath = "/", ""
 		}
-		if u, err := url.Parse(e.URL); err == nil && strings.Contains(u.RawQuery, sec) {
-			u.RawQuery = ""
-			e.URL = u.String()
-		}
-		if strings.Contains(e.RequestBody, sec) {
-			e.reqLen = len(e.RequestBody)
-			e.RequestBody = bodyNotStored
-		}
+		e.URL = u.String()
 	}
 	e.RequestHeaders = headers(e.RequestHeaders)
 	e.ResponseHeaders = headers(e.ResponseHeaders)
-	e.RequestBody = scrub(e.RequestBody)
-	e.ResponseBody = scrub(e.ResponseBody)
 
 	// Bodies (#915): a browser tab submits the operator's own logins and third parties'. The
 	// request body keeps its password-like form fields and JSON keys out of the store and the
@@ -103,13 +95,42 @@ func RedactExternal(e ExternalExchange, secrets ...string) ExternalExchange {
 	// binary, cut by the extension, invalid or ambiguous JSON) is not stored, only its
 	// metadata is. A response body is redacted the same way when it is a form or JSON
 	// document; any other response (HTML, scripts, plain text) is stored as captured.
-	if e.RequestBody != "" && e.RequestBody != bodyNotStored {
-		e.reqLen = len(e.RequestBody)
-		e.RequestBody = redactExternalBody(e.RequestBody, headerValue(e.RequestHeaders, "content-type"), true)
+	body := func(in, contentType string, request bool) string {
+		if in == "" {
+			return ""
+		}
+		out := p.scrub(redactExternalBody(in, contentType, request))
+		if p.leaks(out) {
+			safe = false
+		}
+		// A body in which nothing was redacted is stored as captured.
+		if out != bodyNotStored && !redacted([]byte(out)) && !p.leaks(in) {
+			return in
+		}
+		return out
+	}
+	e.reqLen, e.respLen = len(e.RequestBody), len(e.ResponseBody)
+	e.RequestBody = body(e.RequestBody, headerValue(e.RequestHeaders, "content-type"), true)
+	e.ResponseBody = body(e.ResponseBody, headerValue(e.ResponseHeaders, "content-type"), false)
+	if safe {
+		return e
+	}
+	typeOnly := func(h map[string]string) map[string]string {
+		if v := headerValue(h, "content-type"); v != "" && v != RedactedIngest {
+			return map[string]string{"Content-Type": v}
+		}
+		return nil
+	}
+	e.RequestHeaders, e.ResponseHeaders = typeOnly(e.RequestHeaders), typeOnly(e.ResponseHeaders)
+	if e.RequestBody != "" {
+		e.RequestBody = bodyNotStored
 	}
 	if e.ResponseBody != "" {
-		e.respLen = len(e.ResponseBody)
-		e.ResponseBody = redactExternalBody(e.ResponseBody, headerValue(e.ResponseHeaders, "content-type"), false)
+		e.ResponseBody = bodyNotStored
+	}
+	if u, err := url.Parse(e.URL); err == nil && u.RawQuery != "" {
+		u.RawQuery = ""
+		e.URL = u.String()
 	}
 	return e
 }
