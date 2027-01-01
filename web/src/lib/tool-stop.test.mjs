@@ -1,4 +1,4 @@
-import { toolStopText, toolStopWarns } from "./tool-stop.ts";
+import { toolStopText, toolStopTone, toolStopWarns } from "./tool-stop.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -17,4 +17,10 @@ test("not_confirmed, and any unknown state, warns", () => {
     assert.match(toolStopText({ state }), /NOT confirmed/);
     assert.equal(toolStopWarns({ state }), true);
   }
+});
+
+test("no outcome is shown as a success", () => {
+  assert.equal(toolStopTone({ state: "none_found" }), "info");
+  assert.equal(toolStopTone({ state: "not_confirmed" }), "warning");
+  assert.equal(toolStopTone(undefined), "success");
 });

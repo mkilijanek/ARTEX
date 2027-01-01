@@ -98,8 +98,10 @@ type Engine struct {
 	sandboxMode    string
 	sandboxDataDir string
 	// offIso is the isolation the off-mode kill asks (#940); nil means sandbox.Current(). Tests inject a fake.
-	offIso   offKillIsolation
-	debounce time.Duration
+	offIso offKillIsolation
+	// killStates orders the off-mode kills per task (engine_killorder.go).
+	killStates sync.Map
+	debounce   time.Duration
 
 	bc *Broadcaster // live activity pub/sub (SSE)
 
@@ -196,7 +198,8 @@ func (e *Engine) SetSandbox(client SandboxClient, mode, dataDir string) {
 
 func (e *Engine) killSandboxTask(taskID string, record bool) ToolStop {
 	if e.sandboxMode == sandbox.ModeOff {
-		return e.killOffModeTask(taskID, record) // #940: no runner sandbox to kill; end the task's escaped tool processes
+		// #940: no runner sandbox to kill; end the task's escaped tool processes.
+		return e.runKill(taskID, e.killState(taskID).asked.Add(1), record)
 	}
 	na := ToolStop{State: StopNotApplicable}
 	if e.sandboxClient == nil || e.sandboxMode != sandbox.ModeRequired {

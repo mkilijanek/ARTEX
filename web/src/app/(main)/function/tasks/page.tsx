@@ -123,7 +123,7 @@ import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
-import { toolStopText, toolStopWarns } from "@/lib/tool-stop";
+import { toolStopText, toolStopTone, toolStopWarns } from "@/lib/tool-stop";
 import type {
   AssetInterceptRuleInput,
   TaskCredentialInput,
@@ -538,10 +538,8 @@ export default function TasksPage() {
         const summary = `${deleteSummary(result)}${stop ? `; ${stop}` : ""}`;
         if (result.cleanup_warning) {
           toast.warning(`${summary}; some external data cleanup did not finish: ${result.cleanup_warning}`);
-        } else if (toolStopWarns(result.tool_stop)) {
-          toast.warning(summary);
         } else {
-          toast.success(summary);
+          toast[toolStopTone(result.tool_stop)](summary);
         }
         load();
       } catch (e) {
@@ -564,8 +562,7 @@ export default function TasksPage() {
           action === "pause"
             ? `Task #${id} paused${stop ? `; ${stop}` : ""}`
             : `Task #${id} resumed${result.queued ? ", queued" : ""}`;
-        if (toolStopWarns(result.tool_stop)) toast.warning(message);
-        else toast.success(message);
+        toast[toolStopTone(result.tool_stop)](message);
       } catch (e) {
         toast.error(`${action === "pause" ? "Pause" : "Resume"} failed: ${(e as Error).message}`);
       } finally {
@@ -675,7 +672,9 @@ export default function TasksPage() {
         if (warnings.length > 0) {
           toast.warning(`${summary}; some external data cleanup did not finish: ${warnings.join("; ")}`);
         } else {
-          toast.success(noneFound ? `${summary}; ${noneFound}` : summary);
+          if (unconfirmed.length > 0) toast.warning(summary);
+          else if (noneFound) toast.info(`${summary}; ${noneFound}`);
+          else toast.success(summary);
         }
         if (unconfirmed.length > 0) {
           toast.warning(`Deleted, but tool processes may still be running: NOT confirmed for ${unconfirmed.join(", ")}`);
@@ -740,14 +739,15 @@ export default function TasksPage() {
         const succeeded = result.items.filter((item) => item.ok);
         const failed = result.items.filter((item) => !item.ok);
         if (succeeded.length > 0) {
-          const stop = toolStopText(succeeded.find((item) => item.tool_stop)?.tool_stop);
+          const reported = succeeded.find((item) => item.tool_stop)?.tool_stop;
+          const stop = toolStopText(reported);
           const unconfirmed = succeeded.filter((item) => toolStopWarns(item.tool_stop)).map((item) => `#${item.id}`);
           if (unconfirmed.length > 0) {
             toast.warning(
               `Paused ${succeeded.length} tasks; tool processes may still be running: NOT confirmed for ${unconfirmed.join(", ")}`,
             );
           } else {
-            toast.success(
+            toast[toolStopTone(reported)](
               action === "pause"
                 ? `Paused ${succeeded.length} tasks${stop ? `; ${stop}` : ""}`
                 : `Resumed ${succeeded.length} tasks${succeeded.some((item) => item.queued) ? ", some tasks were queued" : ""}`,

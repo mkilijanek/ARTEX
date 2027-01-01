@@ -10,6 +10,7 @@ import (
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 type goalSpec struct {
@@ -183,8 +184,14 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// this ordering, its already-running worker loops can claim the newly-opened
 	// intent in the gap between status=running and queued=true.
 	if shouldQueue || wasTerminal || wasPaused || wasQueued {
-		s.engine.Pause(t.ID, agent.Causef("queued_for_admission", "task waiting for admission to run",
-			"the task is waiting on the concurrency queue or for its admission status to commit; this execution has stopped, and intents are claimed again only once it holds a run slot"))
+		cause := agent.Causef("queued_for_admission", "task waiting for admission to run",
+			"the task is waiting on the concurrency queue or for its admission status to commit; this execution has stopped, and intents are claimed again only once it holds a run slot")
+		if s.engine.sandboxMode == sandbox.ModeOff && wasPaused && !wasTerminal {
+			// The pause already ran the kill; do not repeat it under concMu, but admit only once none is owed (#940).
+			s.engine.holdForAdmission(t.ID, cause)
+		} else {
+			s.engine.Pause(t.ID, cause)
+		}
 	}
 
 	status := lifecycle.Status

@@ -18,3 +18,12 @@ export function toolStopText(stop?: ToolStop): string | undefined {
 export function toolStopWarns(stop?: ToolStop): boolean {
   return stop !== undefined && stop.state !== "none_found";
 }
+
+/**
+ * The toast of a result that carries this outcome. A result with an outcome is never shown as a success: none_found is
+ * neutral, anything else a warning. "success" is only for a result that reports no outcome at all.
+ */
+export function toolStopTone(stop?: ToolStop): "success" | "info" | "warning" {
+  if (!stop) return "success";
+  return toolStopWarns(stop) ? "warning" : "info";
+}

@@ -105,7 +105,13 @@ tool user has no capabilities, so it cannot drop the group, and the group stays 
 double forks and re-parenting. Pause, delete and Stop run `artex __killtask <gid>` through the drop chain: it sends
 SIGTERM to the tool user's processes that carry the group, waits up to 2 seconds, then runs all its SIGKILL rounds
 (an empty scan does not end them) and a last double scan. This takes at least 2 seconds per stop. Other tasks'
-processes are not touched. A second pause of an already paused task runs the kill again. A failure (for example an unreadable `/proc`) or processes left after the last round are
+processes are not touched. A second pause of an already paused task runs the kill again.
+
+Order of the kills. A pause persists the task as paused first and runs the kill after it, outside the lifecycle lock; a
+bulk pause runs up to 8 at once. At server start every paused task is put behind its pause barrier before the server
+listens, and the reload kills (up to 8 at once) run while it already serves requests; each outcome appears on the
+task's activity when its kill returns. A resume does not repeat the kill of the pause, and it admits nothing while a
+kill of the task is owed or running: it waits for it first. A failure (for example an unreadable `/proc`) or processes left after the last round are
 logged (`[sandbox] off mode: end the tool processes of task ...`) and recorded on the task's activity. With
 `ARTEX_SANDBOX=required` the runner ends the task's worker container instead.
 
@@ -140,8 +146,10 @@ Where the outcome appears:
 - delete: `tool_stop` in the response, and the audit log;
 - archive (a background job): a warning on the archive job (`GET /api/task-archives`), and the audit log.
 
-The audit log is the `[sandbox] [audit] task tool stop` server log line and the last 200 entries in the
-`task_tool_stop_audit` setting; it survives the deletion of the task's activity.
+The **evidence record is the server log**: one `[sandbox] [audit] task tool stop` line per delete or archive. The
+`task_tool_stop_audit` setting is only a supplement to it: a copy of the last 200 entries, so that an outcome outlives
+the task's activity in the database. A bulk delete or archive of more than 200 tasks evicts its own entries there, a
+stored value that cannot be read is replaced, and no API returns it. Keep the server log.
 
 Processes started by a version without the per-task group (before an upgrade), if the deployment keeps them alive
 across a server restart, carry no group and are not found.
