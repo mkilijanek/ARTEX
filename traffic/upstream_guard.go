@@ -110,17 +110,30 @@ type guardState struct {
 	port atomic.Uint32 // the leg's own port, denied on local addresses
 }
 
+// proxyState reads the global proxy and the blocked mark as one.
+func (t *Traffic) proxyState() (*url.URL, bool) {
+	t.upstreamMu.RLock()
+	defer t.upstreamMu.RUnlock()
+	return t.upstream.Load(), t.upstreamBlocked.Load()
+}
+
 // guardedUpstream is the upstream rule go-mitmproxy is given for every
 // request, on the intercepted, tunneled, WebSocket and separate-client paths.
 func (t *Traffic) guardedUpstream(req *http.Request) (*url.URL, error) {
-	if t.upstreamBlocked.Load() {
+	set, blocked := t.proxyState()
+	if blocked {
 		return nil, errUpstreamUnusable
 	}
-	if t.upstream.Load() != nil {
+	if set != nil {
 		// recorderUpstream reads the proxy again: cleared in between, it
 		// yields nil, which go-mitmproxy would dial directly and unchecked.
 		if u, err := upstreamFor(t, req); u != nil || err != nil {
 			return u, err
+		}
+		// The proxy changed under this request. Only a plain clear may go on
+		// to the guard leg; unusable, or set again, refuses.
+		if now, blocked := t.proxyState(); blocked || now != nil {
+			return nil, errUpstreamUnusable
 		}
 	}
 	return t.guardLeg()

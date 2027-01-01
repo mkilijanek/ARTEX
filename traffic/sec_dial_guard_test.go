@@ -271,7 +271,10 @@ func TestGuardKeptWhenProxyClearedMidRequest(t *testing.T) {
 	loop := netip.MustParseAddr("127.0.0.1")
 	fakeGuardResolver(t, map[string][]netip.Addr{"cleared.test": {loop}})
 	prev := upstreamFor
-	upstreamFor = func(*Traffic, *http.Request) (*url.URL, error) { return nil, nil }
+	upstreamFor = func(tr *Traffic, req *http.Request) (*url.URL, error) {
+		_ = tr.SetUpstreamProxy("")
+		return tr.recorderUpstream(req)
+	}
 	t.Cleanup(func() { upstreamFor = prev }) // runs after the recorder closed
 	tr, addr := startRecorderWith(t)
 	if err := tr.SetUpstreamProxy("http://192.0.2.1:3128"); err != nil {
@@ -290,6 +293,9 @@ func TestGuardKeptWhenProxyClearedMidRequest(t *testing.T) {
 		"http://cleared.test:" + plain.port + "/x",
 		"https://127.0.0.1:" + secure.port + "/x",
 	} {
+		if err := tr.SetUpstreamProxy("http://192.0.2.1:3128"); err != nil {
+			t.Fatal(err)
+		}
 		before := checked.Load()
 		if resp, err := c.Get(u); err == nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
@@ -339,5 +345,82 @@ func TestUpstreamRuleNeverDirect(t *testing.T) {
 	defer func() { close(stop); wg.Wait() }()
 	for i := 0; i < 200000; i++ {
 		check("switching")
+	}
+}
+
+// TestGuardRefusesWhenProxyTurnsUnusableMidRequest: an invalid proxy set while
+// a request is between the rule's two reads blocks that request too. So does a
+// proxy that is set again by then: neither is a reason to dial directly.
+func TestGuardRefusesWhenProxyTurnsUnusableMidRequest(t *testing.T) {
+	invalid := func(tr *Traffic) (*url.URL, error) {
+		_ = tr.SetUpstreamProxy("ftp://192.0.2.1")
+		return tr.recorderUpstream(nil)
+	}
+	for name, between := range map[string]func(*Traffic) (*url.URL, error){
+		"invalid": invalid,
+		"invalid then valid": func(tr *Traffic) (*url.URL, error) {
+			u, err := invalid(tr)
+			_ = tr.SetUpstreamProxy("http://192.0.2.2:3128")
+			return u, err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target := newCanary(t, false)
+			prev := upstreamFor
+			t.Cleanup(func() { upstreamFor = prev }) // runs after the recorder closed
+			upstreamFor = func(tr *Traffic, _ *http.Request) (*url.URL, error) { return between(tr) }
+			tr, addr := startRecorderWith(t)
+			if err := tr.SetUpstreamProxy("http://192.0.2.1:3128"); err != nil {
+				t.Fatal(err)
+			}
+			if u, err := tr.guardedUpstream(nil); u != nil || !errors.Is(err, errUpstreamUnusable) {
+				t.Fatalf("rule gave %v, %v; want the refusal", u, err)
+			}
+			if err := tr.SetUpstreamProxy("http://192.0.2.1:3128"); err != nil {
+				t.Fatal(err)
+			}
+			if resp, err := recorderClient(t, tr, addr).Get(target.srv.URL + "/x"); err == nil {
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					t.Error("request answered by the target")
+				}
+			}
+			if n := target.hits.Load(); n != 0 {
+				t.Fatalf("target dialed directly %d time(s)", n)
+			}
+		})
+	}
+}
+
+// TestUpstreamRuleKeepsBlockedWhileSwitching: switching between a proxy and an
+// invalid value never yields the guard leg: no proxy was ever cleared.
+func TestUpstreamRuleKeepsBlockedWhileSwitching(t *testing.T) {
+	tr, _ := startRecorderWith(t)
+	leg, err := tr.guardLeg()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SetUpstreamProxy("http://192.0.2.1:3128"); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = tr.SetUpstreamProxy([]string{"ftp://192.0.2.1", "http://192.0.2.1:3128"}[i%2])
+		}
+	}()
+	defer func() { close(stop); wg.Wait() }()
+	for i := 0; i < 200000; i++ {
+		if u, _ := tr.guardedUpstream(nil); u == leg {
+			t.Fatal("guard leg used while a proxy was configured or unusable")
+		}
 	}
 }

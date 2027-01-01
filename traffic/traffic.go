@@ -215,6 +215,8 @@ type Traffic struct {
 	// upstreamBlocked is set while a configured global proxy could not be
 	// applied; every request then fails instead of going direct (upstream_guard.go).
 	upstreamBlocked atomic.Bool
+	// upstreamMu makes the two above change as one for proxyState.
+	upstreamMu sync.RWMutex
 	// dialCheck and guard: the guard leg on direct dials (upstream_guard.go).
 	dialCheck atomic.Pointer[DialCheck]
 	guard     guardState
@@ -391,6 +393,8 @@ func (t *Traffic) ProxyAddr() string {
 // invalid value is refused, and the recorder then refuses every request (no
 // direct fallback) until a valid or an empty value is set (GHSA-mrm4).
 func (t *Traffic) SetUpstreamProxy(raw string) error {
+	t.upstreamMu.Lock()
+	defer t.upstreamMu.Unlock()
 	if strings.TrimSpace(raw) == "" {
 		t.upstream.Store(nil)
 		t.upstreamBlocked.Store(false)
@@ -400,8 +404,9 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if err != nil {
 		// Fail closed (GHSA-mrm4): a proxy that is configured but unusable must
 		// not leave the recorder dialing directly, nor keep an older proxy.
-		t.upstream.Store(nil)
+		// Blocked first: no reader sees "no proxy" and "not blocked".
 		t.upstreamBlocked.Store(true)
+		t.upstream.Store(nil)
 		return err
 	}
 	t.upstream.Store(u)
