@@ -454,7 +454,8 @@ proxy's handling of target certificates, are unchanged.
     registered secret shorter than 8 characters occurs in the URL or a body, when a secret is still readable after
     replacement (looked for after undoing percent, JSON, HTML and UTF-16 escaping), or when a response cannot be
     decoded (unknown or damaged coding, more than 2 content codings, more than 16 MiB decoded over all layers,
-    more than 2 seconds of decoding, UTF-16/32). **Trade-off:** this over-drops on
+    more than 2 seconds of decoding, UTF-16/32). At most 4 exchanges are decoded and searched at once; one that
+    gets no turn within 2 seconds also keeps only metadata. **Trade-off:** this over-drops on
     purpose. A short credential or configured header value that is also a common string (`admin`, `1`) empties every
     recorded exchange of the call that contains it; use credentials and header values of 8 characters or more where
     the recorded evidence matters. Transformations other than the ones listed (base64, hashes, ...) are not detected.

@@ -613,9 +613,19 @@ func (t *Traffic) recordMarked(f *mproxy.Flow, observed http.Header, m mark) {
 	ru, reqBody, respBody := f.Request.URL, f.Request.Body, f.Response.Body
 	respHeader := f.Response.Header
 	if m.call != "" {
-		redactionStarted()
-		x := t.callProtection(m.call).redactExchange(ru, observed, respHeader,
-			f.Request.Header.Get("Content-Type"), strings.Join(f.Request.Header.Values("Content-Encoding"), ","), reqBody, respBody)
+		// The slot is held until the exchange is written: the decoded bodies live that
+		// long. Nothing that holds the write lock waits for a slot.
+		release, ok := redactionSlot()
+		defer release()
+		var x recordedExchange
+		if p := t.callProtection(m.call); ok {
+			redactionStarted()
+			x = p.redactExchange(ru, observed, respHeader,
+				f.Request.Header.Get("Content-Type"), strings.Join(f.Request.Header.Values("Content-Encoding"), ","), reqBody, respBody)
+		} else {
+			log.Printf("[traffic] too many exchanges being redacted: keeping only the metadata of one from %s", f.Request.URL.Hostname())
+			x = p.redactMetadata(ru, observed, respHeader, len(reqBody), len(respBody))
+		}
 		ru, observed, respHeader, reqBody, respBody, ct = x.url, x.reqHead, x.respHead, x.reqBody, x.respBody, x.contentType
 	}
 	// Maintenance may have begun meanwhile.
@@ -796,7 +806,7 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		return storedBody{inline: incompletePreview(body), index: indexText()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
-	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
+	if !t.holdsBlob(h, int64(len(body))) {
 		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
 			log.Printf("[traffic] failed to write blob %s: %v", h, err)
 			return storedBody{inline: incompletePreview(body), index: indexText()}
@@ -809,6 +819,25 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		sb.inline = []byte(binaryTag(contentType, body))
 	}
 	return sb
+}
+
+// holdsBlob reports whether the blob stored under hash is the whole size-byte body. A write
+// that failed can leave only its beginning under that name; it must be written again, not
+// referenced.
+func (t *Traffic) holdsBlob(hash string, size int64) bool {
+	f, n, err := t.Blob(hash)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if n != size {
+		return false
+	}
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err != nil {
+		return false
+	}
+	return hex.EncodeToString(sum.Sum(nil)) == hash
 }
 
 // bodyIncomplete ends the preview of a body the blob store could not take. Evidence

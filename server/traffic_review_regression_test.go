@@ -3,11 +3,15 @@ package server
 import (
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -306,5 +310,56 @@ func TestCustomToolURLHeadersAreRedacted(t *testing.T) {
 	}
 	if !strings.Contains(all, "/next?access_token=") || !strings.Contains(all, "page=7") {
 		t.Errorf("URL headers lost their non-secret parts: %s", all)
+	}
+}
+
+// A blob left partial by a failed write is refused as evidence; once the same body is
+// recorded again the store holds it whole and the exchange binds.
+func TestPartialBlobIsRefusedAsEvidence(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	prev, _, _ := s.m.pg.GetSetting(settingAgentTrafficBinding)
+	if err := s.m.pg.SetSetting(settingAgentTrafficBinding, "true"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.m.pg.SetSetting(settingAgentTrafficBinding, prev) })
+	found, err := s.m.pg.GetFinding(f.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("D", 1<<20)
+	sum := sha256.Sum256([]byte(body))
+	h := hex.EncodeToString(sum[:])
+	p := filepath.Join(s.m.dir, "traffic", "_blobs", "sha256", h[:2], h+".bin")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body[:100]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const id = "1700000003-0001"
+	if _, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id) VALUES(?,1,'partial.local','GET','/','http://partial.local/',200,'text/plain',0,?,'',?)`, id, len(body), *found.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.traffic.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,req_body,resp_body,resp_blob) VALUES(?,'GET / HTTP/1.1','HTTP/1.1 200 OK',?,?,?)`, id, []byte{}, []byte(body[:100]), h); err != nil {
+		t.Fatal(err)
+	}
+	ctx := withTriggerTaskScope(context.Background(), []int64{*found.TaskID})
+	bind := func() (bool, string) {
+		t.Helper()
+		in := fmt.Sprintf(`{"finding_id":%d,"traffic_refs":[{"traffic_id":%q,"role":"proof"}]}`, f.FindingID, id)
+		r, err := s.toolBindFindingTraffic().Call(ctx, []byte(in), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return !r.IsError, r.Flatten()
+	}
+	if ok, answer := bind(); ok || !strings.Contains(answer, "incomplete") && !strings.Contains(answer, "mismatch") {
+		t.Errorf("a partial blob was bound as evidence: %s", answer)
+	}
+	if err := s.m.traffic.RecordExternal(traffic.ExternalExchange{Method: "GET", URL: "http://partial.local/again", ResponseBody: body}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, answer := bind(); !ok {
+		t.Errorf("the same body arrived again and the blob is still partial: %s", answer)
 	}
 }

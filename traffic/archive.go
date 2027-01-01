@@ -168,7 +168,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 			return 0, fmt.Errorf("traffic blob checksum mismatch: %s", hash)
 		}
 		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
-		if _, err := os.Stat(destination); os.IsNotExist(err) {
+		if !t.holdsBlob(hash, int64(len(data))) {
 			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
 				return 0, err
 			}
