@@ -53,8 +53,12 @@ before the upgrade keep their stored author.
 
 - The existing account becomes the admin with no action and no data loss (migration `5008_users.sql`; the administrator
   is seeded from the stored password hash). Details and the rollback recipe: [schema-upgrade.md](schema-upgrade.md).
-- Sessions issued before the upgrade stay valid for the admin until they expire (at most 7 days) or until the first
-  admin password change, whichever comes first. They carry no account id, so they are accepted for the admin only.
+- Sessions issued before the upgrade to v0.8.6m (tokens without an account id) are no longer accepted from v0.9.0m
+  (GHSA-wvw6-2jj4-h35g). Sessions issued by v0.8.6m to v0.8.9m carry the account id and stay valid after an upgrade to
+  v0.9.0m until they expire; only an install upgraded straight from v0.8.5m or older asks the admin to log in once.
+- A session token is accepted only when it carries the account id, the token version and its issue time, the issue
+  time is not in the future, and it lives at most 7 days from that time. A token without them, or with a longer
+  lifetime, is refused whoever signed it.
 - The legacy `auth.password_hash` setting is kept in step for one release so a downgrade brings back no old password.
   `reset-password.sh` updates both places.
 - Chats, tasks and findings are shared: every analyst sees every task, chat and finding. Per-user or per-task
@@ -71,6 +75,22 @@ before the upgrade keep their stored author.
   tools are then refused, except in sessions an administrator starts in the trusted administrator LAB mode (see
   `tool-isolation.md`). The
   Archived tab and the Archive actions of the Tasks page are shown to the admin only.
+
+## Ending every session (signing-key rotation)
+
+Sessions are signed with `jwt.key` (next to the executable, mode 0600, never in the data directory or in a backup).
+Anyone who holds that file can sign a session token for any account, so treat a suspected read of it as a compromise
+of every account. Disabling, deleting or resetting an account ends that account's sessions; to end **all** sessions,
+including any token signed outside the panel with a stolen key, rotate the key:
+
+1. Stop the panel (`artex`).
+2. Remove `jwt.key` (`/app/jwt.key` in the container, or recreate the container, which does not keep it).
+3. Start the panel. It writes a new random key and logs `[auth] new JWT key written to ...`.
+
+Every session ends and every user logs in again. The browser device cookie used by the login throttle is signed with a
+key derived from `jwt.key`, so after a rotation each browser is throttled by its source address until its next
+successful login. Restoring a backup does not bring back an old key (backups do not contain `jwt.key`), but a kept
+container keeps its key: recreate containers after a restore (see [schema-upgrade.md](schema-upgrade.md)).
 
 ## Limits of the separation
 
@@ -93,7 +113,10 @@ The roles separate the API. They do not make an analyst unable to run code:
    (`create_skill`, `update_skill_file`, `create_custom_tool`, `update_custom_tool`, `create_mcp`, `update_mcp`) stop at
    an approval that only the admin can decide; an analyst sees the item with its content redacted. Because sessions
    have no owner, an analyst can still post into a conversation an admin started, and a model's tool-call arguments
-   for these tools are visible in shared conversations.
+   for these tools are visible in shared conversations. Runs of the custom tool editor's test button are recorded
+   under `custom_tool_test` with the same treatment: the record (command, script or request, with stored
+   credentials masked) is shown to the admin only, an approval for it is decided by the admin only, and it is not
+   offered on a chat bridge.
 4. **Workspace** is limited for analysts to `tasks`, `sessions`, `spill`, `drafts` and `noa`; the admin sees the whole
    data directory.
 5. **LLM Recording and Tool Execution** are visible to analysts and show raw prompts and command lines (the recorder

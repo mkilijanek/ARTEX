@@ -38,6 +38,10 @@ var (
 	dataClosedDirs = []string{"traffic", "transcripts", "evidence", "archives", "export-staging", "secrets"}
 )
 
+// ClosedDataDirs returns the top-level data directories that are closed to tools (root 0700). Other components
+// that classify the data directory (the panel's file manager) check themselves against this list.
+func ClosedDataDirs() []string { return append([]string(nil), dataClosedDirs...) }
+
 // ApplyPermissions applies the permission table at every start. Every change goes through a
 // descriptor opened without following a final link, so a link planted before an upgrade is
 // reported and never followed. Ownership changes need root; without it only modes are set.
