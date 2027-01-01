@@ -3,8 +3,8 @@ package intercept
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/mkilijanek/artex/cmdpolicy"
@@ -93,11 +93,31 @@ func ShellSendTerminal(input []byte) (t cmdpolicy.Terminal, ok bool) {
 }
 
 // InputAmbiguity returns why a shell tool's input is refused before it is matched,
-// stored or run ("" when it is unambiguous): a shell field spelled with another letter
-// case than the executor's tag, or given twice.
+// stored or run, or "" when it is unambiguous: a top-level key repeated, or a key that
+// equals one of the tool's shell fields only when case is ignored (strings.EqualFold
+// also folds the Kelvin sign and the long s, as encoding/json does). The guard asks it
+// first, with or without rules; Match fails closed on the same inputs (shellInput).
+// Other tools and input that is not a JSON object are left to the tool.
 func InputAmbiguity(toolName string, input []byte) string {
-	if _, _, err := shellInput(toolName, input); err != nil && !errors.Is(err, cmdpolicy.ErrTerminalInput) {
-		return err.Error()
+	fields, ok := shellFields[toolName]
+	if !ok {
+		return ""
+	}
+	keys, valid := objectKeys(input)
+	if !valid {
+		return ""
+	}
+	seen := map[string]bool{}
+	for _, key := range keys {
+		if seen[key] {
+			return "the tool input has the key " + strconv.Quote(key) + " more than once"
+		}
+		seen[key] = true
+		for _, f := range fields {
+			if key != f && strings.EqualFold(key, f) {
+				return "the tool input has the key " + strconv.Quote(key) + "; write it as " + strconv.Quote(f)
+			}
+		}
 	}
 	return ""
 }

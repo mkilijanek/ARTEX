@@ -271,3 +271,25 @@ func TestShellInputReadsLikeTheExecutor(t *testing.T) {
 		t.Errorf("ambiguous input: want a fail-closed refusal, got matched=%v %+v", ok, dec)
 	}
 }
+
+// InputAmbiguity is what the guard asks before any rule is read: a repeated key or a
+// shell field in another letter case.
+func TestInputAmbiguity(t *testing.T) {
+	for _, c := range []struct {
+		tool, input string
+		want        bool
+	}{
+		{"Bash", `{"command":"ls","COMMAND":"echo other"}`, true},
+		{"Bash", `{"command":"ls","command":"echo other"}`, true},
+		{"Bash", `{"description":"a","description":"b","command":"ls"}`, true},
+		{"shell_send", `{"session_id":"s","\u212aeys":["enter"]}`, true}, // Kelvin sign folds to k
+		{"shell_send", `{"session_id":"s","text":"ls","submit":true,"keys":["enter"]}`, false},
+		{"Bash", `{"command":"echo COMMAND command"}`, false},
+		{"WebFetch", `{"url":"http://a","URL":"http://b"}`, false},
+		{"Bash", `["command"]`, false},
+	} {
+		if got := InputAmbiguity(c.tool, []byte(c.input)); (got != "") != c.want {
+			t.Errorf("%s %s: InputAmbiguity = %q, want refusal=%v", c.tool, c.input, got, c.want)
+		}
+	}
+}
