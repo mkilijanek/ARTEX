@@ -72,6 +72,10 @@ One check, `sandbox.Authorize`, decides who may hold execution-capable tools:
    - LAB does not relax RBAC, the network (egress, target) policy or the tool policy (capability profiles, approvals,
      interception).
    - **This is not a supported multi-user deployment.** Rootless isolation is not part of this release.
+   - **LAB does not isolate tools from the server's secrets or privileges.** Tools running in LAB can read the Compose
+     secrets that are present in the environment of PID 1 / `start.sh`, and tools running as root are not contained:
+     LAB is not a protection against tools running as root. This holds for `ARTEX_SANDBOX=off` as well. Passing the
+     secrets as files instead of environment variables is a separate issue after v0.9.0m, not part of this release.
 
 #### Server-native operations are not agent tool execution *(MERGED #674 `d53f63c4`, after #615 `49d8fd5b` and #677 `290310ac`)*
 

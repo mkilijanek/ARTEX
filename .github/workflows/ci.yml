@@ -141,7 +141,7 @@ jobs:
       - name: api-recon skill script tests
         # Loopback servers and synthetic data only (GHSA-wfhx-x3f7-g5pw: the MPA spider stays on its origin).
         working-directory: skills/api-recon/scripts
-        run: python3 -m unittest -v test_spider_mpa test_user_agent
+        run: python3 -m unittest -v test_spider_mpa test_spider_tls test_harvest_tls test_user_agent
       - name: go test -race
         # -timeout 25m: ./db alone takes close to the 10 minute default under -race on a
         # shared runner, and a timeout there fails the job without any test failing.
@@ -229,6 +229,8 @@ jobs:
       - run: scripts/release/promote-digests-test.sh
       # The owner's release tag check (verify-release-tag.sh) against real SSH-signed tags made with a throwaway key.
       - run: scripts/release/verify-release-tag-test.sh
+      # Row evaluation of verify-register-rc.sh (P11–P19, W3–W7) on made-up evidence: no docker, no images, no network.
+      - run: bash scripts/release/verify-register-rc-test.sh
       # The browser extension's own tests (#915): node:test, no dependencies, no network. Same pinned setup-node and Node
       # major as the web job. Node 22 takes a glob, not a directory; the checks below fail a run that found no test,
       # skipped one or reported a failure, since a run that finds nothing still exits 0.

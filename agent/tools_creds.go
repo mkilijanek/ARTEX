@@ -17,7 +17,7 @@ import (
 func (t *ToolSet) saveTaskCredential() actool.CoreTool {
 	return writeTool(
 		"save_task_credential",
-		"Record (or update) a test account for this task's target. ALWAYS call this immediately after registering an account on the target, with the exact username and password you chose, so the account is not lost. Also use it to update a known account whose password changed. Same (domain, username) is overwritten in place, not duplicated.\n"+
+		"Record (or update) a test account for this task's target. ALWAYS call this immediately after registering an account on the target, with the exact username and password you chose, so the account is not lost. Also use it to fill in an operator entry with an empty password, or to update an account you recorded whose password changed. Same (domain, username) is updated in place, not duplicated; an operator-provided password is never overwritten.\n"+
 			"Returns: {id, domain, username, source}.",
 		obj(map[string]any{
 			"domain":   str("domain or host the account belongs to (e.g. target.example.com)"),

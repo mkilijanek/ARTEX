@@ -23,6 +23,7 @@ import (
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/guard"
 	"github.com/mkilijanek/artex/llmrec"
 	"github.com/mkilijanek/artex/llmreplay"
 )
@@ -444,7 +445,8 @@ func (r *rig) runWorker(w *agent.Worker, g *graph) outcome {
 // runWorkerWithin is runWorker with its own time limit.
 func (r *rig) runWorkerWithin(w *agent.Worker, g *graph, limit time.Duration) outcome {
 	r.t.Helper()
-	ctx, cancel := context.WithTimeout(llmrec.WithTaskID(r.t.Context(), strconv.FormatInt(g.task.ID, 10)), limit)
+	// A task's sessions carry the task's intercept guard in production (#842); the replay rig gives its sessions one too.
+	ctx, cancel := context.WithTimeout(agent.WithSessionGuard(llmrec.WithTaskID(r.t.Context(), strconv.FormatInt(g.task.ID, 10)), guard.New().Hooks()), limit)
 	defer cancel()
 	var mu sync.Mutex
 	var acts []db.Activity
@@ -463,7 +465,7 @@ func (r *rig) runWorkerWithin(w *agent.Worker, g *graph, limit time.Duration) ou
 // runPlanner runs one planner round on the graph.
 func (r *rig) runPlanner(p *agent.Planner, g *graph, goal string) (met bool, reason string, err error) {
 	r.t.Helper()
-	ctx, cancel := context.WithTimeout(llmrec.WithTaskID(r.t.Context(), strconv.FormatInt(g.task.ID, 10)), 90*time.Second)
+	ctx, cancel := context.WithTimeout(agent.WithSessionGuard(llmrec.WithTaskID(r.t.Context(), strconv.FormatInt(g.task.ID, 10)), guard.New().Hooks()), 90*time.Second)
 	defer cancel()
 	return p.Plan(ctx, r.runTaskID(g), r.d.Assets(), g.ts, goal, nil, nil)
 }
