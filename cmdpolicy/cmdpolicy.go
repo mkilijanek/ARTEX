@@ -407,6 +407,7 @@ type ch struct {
 	r     rune
 	q     bool
 	dyn   bool
+	num   bool // a dyn char of a value that is always an integer ($((..)), $#, $?, ${#x})
 	split bool
 	// alts, when non-nil, makes this ch a placeholder for one of several possible
 	// values of an expansion (a variable assigned more than once, ${v:-w}, ...).
@@ -464,6 +465,12 @@ type lexer struct {
 	piped  bool // the command being read follows a |
 	b      *budget
 	docErr error // a heredoc body could not be decoded
+	// amemo memoizes arithVar per variable (0 unknown, 1 in progress, 2 safe, 3 tainted);
+	// it is dropped whenever a variable changes.
+	amemo   map[string]int8
+	numeric bool // the value being assigned is an integer whatever it is at run time
+	// allUnknown: a command that changes variables in ways that are not followed ran.
+	allUnknown bool
 }
 
 func (l *lexer) peek(off int) rune {
@@ -670,7 +677,7 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			_ = flush()
 			l.endCmd("||")
 			l.i += 2
-		case c == '(' && l.peek(1) == '(' && !inWord && (len(l.cur.words) == 0 || (len(l.cur.words) == 1 && plain(l.cur.words[0]) == "for")):
+		case c == '(' && l.peek(1) == '(' && !inWord && l.onlyKeywords():
 			// ((expr)) and for ((...)): arithmetic, unless it turns out to be nested subshells.
 			_ = flush()
 			if end, err := matchParen(l.src, l.i+2); err == nil && end+1 < len(l.src) && l.src[end+1] == ')' {
@@ -685,6 +692,9 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 		case c == ';' || c == '(' || c == ')':
 			_ = flush()
 			l.endCmd(string(c))
+			if c == '(' {
+				l.arrayAssign() // after the assignment name= was recorded
+			}
 			l.i++
 		case c == '&':
 			if l.peek(1) == '>' { // &> / &>> redirect stdout+stderr
@@ -1016,6 +1026,36 @@ func (l *lexer) digits(base, max int) int {
 // forms drop it (the "unset/empty" candidate); wildcard forms keep it.
 const Wild = '\uFFFF'
 
+// dynNum is dynWord for an expansion whose value is always an integer.
+func (l *lexer) dynNum(text string) word {
+	w := l.dynWord(text)
+	for i := range w {
+		w[i].num = true
+	}
+	return w
+}
+
+// allNumeric reports whether w is made only of integer-valued run-time text.
+func allNumeric(w word) bool {
+	if len(w) == 0 {
+		return false
+	}
+	for _, c := range w {
+		if c.alts != nil {
+			for _, a := range c.alts {
+				if !allNumeric(a) {
+					return false
+				}
+			}
+			continue
+		}
+		if !c.dyn || !c.num {
+			return false
+		}
+	}
+	return true
+}
+
 func (l *lexer) dynWord(text string) word {
 	if text == "" {
 		text = "$"
@@ -1132,7 +1172,7 @@ func (l *lexer) dollar(quoted bool) (word, error) {
 			return nil, err
 		}
 		l.i = end + 2
-		return l.dynWord(string(l.src[start:l.i])), nil
+		return l.dynNum(string(l.src[start:l.i])), nil
 	case c == '(':
 		end, err := matchParen(l.src, l.i+1)
 		if err != nil {
@@ -1164,9 +1204,12 @@ func (l *lexer) dollar(quoted bool) (word, error) {
 			return nil, err
 		}
 		l.i = end + 1
-		return l.dynWord(string(l.src[start:l.i])), nil
+		return l.dynNum(string(l.src[start:l.i])), nil
 	case strings.ContainsRune("@*#?$!-0123456789", c) && c != 0:
 		l.i++
+		if strings.ContainsRune("#?$!", c) {
+			return l.dynNum(string(l.src[start:l.i])), nil
+		}
 		return l.dynWord(string(l.src[start:l.i])), nil
 	}
 	return word{{r: '$', q: quoted}}, nil
@@ -1193,7 +1236,7 @@ func (l *lexer) braced(inner string, quoted bool, text string) (word, error) {
 	}
 	if rest := inner[n:]; (strings.HasPrefix(rest, ":") && len(rest) > 1 && !strings.ContainsRune("-=+?", rune(rest[1]))) || strings.HasPrefix(rest, "[") {
 		for _, id := range identifiers(rest) {
-			if l.arithVar(id, 0) {
+			if l.arithVar(id) {
 				return nil, incomplete("an offset or index evaluates %q, whose value holds a command substitution or is only known at run time", trunc(id))
 			}
 		}
@@ -1204,6 +1247,7 @@ func (l *lexer) braced(inner string, quoted bool, text string) (word, error) {
 func (l *lexer) braced1(inner string, quoted bool, text string) (word, error) {
 	dyn := l.dynWord(text)
 	if strings.HasPrefix(inner, "#") && isName(inner[1:]) { // ${#v}
+		dyn = l.dynNum(text)
 		v := l.vars[inner[1:]]
 		if v == nil || v.unknown {
 			return dyn, nil
@@ -1358,6 +1402,7 @@ func caseConvert(s, op string) string {
 // the expansion, into its possible values.
 func (l *lexer) subWords(text string, quoted bool) ([]word, error) {
 	sub := newLexer(text, l.copyVars(), l.b)
+	sub.allUnknown = l.allUnknown
 	if quoted {
 		sub.src = append(sub.src, '"')
 		w, err := sub.dquote()
@@ -1400,6 +1445,7 @@ func (l *lexer) substitution(inner string, quoted bool, text string) word {
 // staticOutput derives the output of a command substitution without running it.
 func (l *lexer) staticOutput(inner string) ([]string, bool) {
 	sub := newLexer(inner, l.copyVars(), l.b)
+	sub.allUnknown = l.allUnknown
 	cmds, err := sub.parse()
 	if err != nil || len(cmds) != 1 || len(sub.nested) > 0 {
 		return nil, false
@@ -1551,6 +1597,7 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 	if l.dead() != nil {
 		return
 	}
+	l.amemo = nil
 	if _, ok := l.vars[name]; !ok && len(l.vars) >= MaxVars {
 		l.b.fatal("more than %d variables", MaxVars)
 		return
@@ -1572,7 +1619,7 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 	for _, val := range vals {
 		if strings.ContainsRune(val, Wild) {
 			v.unknown = true
-			v.wild = true
+			v.wild = v.wild || !l.numeric
 			continue
 		}
 		if !slices.Contains(v.vals, val) {
@@ -1588,6 +1635,8 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 // markAllUnknown records that any variable may have been changed in a way that is
 // not tracked (eval, source, mapfile, ...).
 func (l *lexer) markAllUnknown() {
+	l.allUnknown = true
+	l.amemo = nil
 	for _, v := range l.vars {
 		v.unknown = true
 	}
@@ -1634,7 +1683,9 @@ func (l *lexer) applyAssignments(c simpleCmd) {
 			if appendOp {
 				vals = append(l.appendVals(name, vals), string(Wild)) // derived: see derived
 			}
+			l.numeric = !appendOp && allNumeric(val)
 			l.assign(name, vals, c.certain)
+			l.numeric = false
 		}
 		return
 	}
@@ -1720,6 +1771,20 @@ func (l *lexer) applyAssignments(c simpleCmd) {
 			}
 			l.assign(n, append(vals, string(Wild)), c.certain) // derived: see derived
 		}
+	case "mapfile", "readarray":
+		// The array receives lines of run-time text; its elements can be evaluated as
+		// arithmetic later.
+		names := 0
+		for _, a := range args {
+			if t := plain(a); isName(t) {
+				l.assign(t, []string{string(Wild)}, false)
+				names++
+			}
+		}
+		if names == 0 {
+			l.assign("MAPFILE", []string{string(Wild)}, false)
+		}
+		l.markAllUnknown()
 	case "printf":
 		if len(args) >= 3 && plain(args[0]) == "-v" {
 			name := plain(args[1])
@@ -3030,7 +3095,16 @@ func envSplitString(args []string) (string, bool) {
 			continue
 		}
 		var parts []string
-		for _, w := range envSplitWords(v) {
+		words := envSplitWords(v)
+		// env's own options in the string ('-i cmd', '-u NAME cmd') are not the command.
+		for len(words) > 0 && strings.HasPrefix(words[0], "-") && len(words[0]) > 1 && !strings.HasPrefix(words[0], "-S") && words[0] != "--" {
+			o := words[0]
+			words = words[1:]
+			if (o == "-u" || o == "--unset" || o == "-C" || o == "--chdir") && len(words) > 0 {
+				words = words[1:]
+			}
+		}
+		for _, w := range words {
 			// NAME=value words before the program are env's own assignments (not the
 			// program): they stay assignments, with the value quoted. The same word as
 			// an argument is an ordinary word either way.
@@ -3532,31 +3606,51 @@ func identifiers(s string) []string {
 	return out
 }
 
-// arithVar reports whether evaluating the variable name as arithmetic may run a command.
-func (l *lexer) arithVar(name string, depth int) bool {
+// arithVar reports whether evaluating the variable name as arithmetic may run a
+// command. The answer is memoized until a variable changes, and a variable that is
+// reached again while it is being evaluated (a=b, b=a) is refused, so the work is
+// linear in the size of the values, which are charged.
+func (l *lexer) arithVar(name string) bool {
+	switch l.amemo[name] {
+	case 1, 3:
+		return true // being evaluated (a cycle), or tainted
+	case 2:
+		return false
+	}
+	if l.amemo == nil {
+		l.amemo = map[string]int8{}
+	}
 	v := l.vars[name]
 	if v == nil {
-		return false // from the environment: outside the policy's reach
+		// From the environment, outside the policy's reach; unless a command that
+		// sets variables in a way that is not followed may have defined it.
+		res := l.allUnknown
+		l.amemo[name] = map[bool]int8{false: 2, true: 3}[res]
+		return res
 	}
-	if v.wild || depth > 6 {
-		return true
-	}
+	l.amemo[name] = 1
+	res := v.wild
 	for _, val := range v.vals {
-		if l.arithText(val, depth+1) {
-			return true
+		if res {
+			break
 		}
+		res = l.arithText(val)
 	}
-	return false
+	l.amemo[name] = map[bool]int8{false: 2, true: 3}[res]
+	return res
 }
 
 // arithText reports whether evaluating the (already expanded) text s as arithmetic
 // may run a command.
-func (l *lexer) arithText(s string, depth int) bool {
+func (l *lexer) arithText(s string) bool {
+	if l.b.spend(len(s)*chSize) != nil {
+		return true
+	}
 	if strings.ContainsRune(s, Wild) || strings.Contains(s, "$(") || strings.Contains(s, "`") {
 		return true
 	}
 	for _, id := range identifiers(s) {
-		if l.arithVar(id, depth) {
+		if l.arithVar(id) {
 			return true
 		}
 	}
@@ -3569,8 +3663,11 @@ func (l *lexer) arith(src []rune) error {
 	if err := l.scanSubstitutions(src); err != nil {
 		return err
 	}
+	if err := l.b.spend(len(src) * chSize); err != nil {
+		return err
+	}
 	for _, id := range identifiers(string(src)) {
-		if l.arithVar(id, 0) {
+		if l.arithVar(id) {
 			return incomplete("an arithmetic expression evaluates %q, whose value is only known at run time or holds a command substitution", trunc(id))
 		}
 	}
@@ -3597,20 +3694,26 @@ func (l *lexer) checkEval(c simpleCmd) {
 		}
 	}
 	p := 0
+	var prefix []string // values assigned for this command only: x=... let x
 	for p < len(c.words) {
-		name, val, ok := assignment(c.words[p])
-		if !ok {
-			break
-		}
-		if v := l.vars[strings.TrimSuffix(name, "+")]; v != nil && v.integer {
-			for _, t := range l.wordTexts(val) {
-				if l.arithText(t, 0) {
-					refuse("an assignment to an integer variable evaluates a value that may hold a command substitution")
-					return
+		if name, val, ok := assignment(c.words[p]); ok {
+			if v := l.vars[strings.TrimSuffix(name, "+")]; v != nil && v.integer {
+				for _, t := range l.wordTexts(val) {
+					if l.arithText(t) {
+						refuse("an assignment to an integer variable evaluates a value that may hold a command substitution")
+						return
+					}
 				}
 			}
+			prefix = append(prefix, l.wordTexts(val)...)
+			p++
+			continue
 		}
-		p++
+		if w := c.words[p]; !anyQuoted(w) && !hasAlts(w) && !hasDyn(w) && keywords[plain(w)] {
+			p++ // if, while, then, do, !, {, time ...: the command follows
+			continue
+		}
+		break
 	}
 	if p >= len(c.words) || hasAlts(c.words[p]) || hasDyn(c.words[p]) {
 		return
@@ -3618,6 +3721,12 @@ func (l *lexer) checkEval(c simpleCmd) {
 	prog := plain(c.words[p])
 	if !evalBuiltins[prog] {
 		return
+	}
+	for _, t := range prefix {
+		if strings.Contains(t, "$(") || strings.Contains(t, "`") || strings.ContainsRune(t, Wild) {
+			refuse("a value assigned for " + prog + " alone is evaluated by it, and may hold a command substitution")
+			return
+		}
 	}
 	integer := prog == "let"
 	numeric := false // [[ a -eq b ]]
@@ -3642,12 +3751,12 @@ func (l *lexer) checkEval(c simpleCmd) {
 		_, val, ok := strings.Cut(t, "=")
 		switch {
 		case integer && !strings.HasPrefix(t, "-") && prog != "let":
-			if ok && l.arithText(val, 0) {
+			if ok && l.arithText(val) {
 				refuse("declare -i evaluates a value that may hold a command substitution")
 				return
 			}
-		case prog == "let" || (numeric && (prog == "[[" || prog == "[" || prog == "test") && !strings.HasPrefix(t, "-") && t != "[[" && t != "]]" && t != "]"):
-			if l.arithText(t, 0) {
+		case prog == "let" || (numeric && prog == "[[" && !strings.HasPrefix(t, "-") && t != "[[" && t != "]]"):
+			if l.arithText(t) {
 				refuse(prog + " evaluates a value that is only known at run time or holds a command substitution")
 				return
 			}
@@ -3679,7 +3788,7 @@ func (r *renderer) noteReadline(words []string) {
 		if strings.Contains(t, "histchars") {
 			r.readline = true
 		}
-		if prog == "" && !isAssignWord(w) {
+		if prog == "" && !isAssignWord(w) && !(keywords[t] && !quotedWord(w)) {
 			prog = t
 			args = words[i+1:]
 		}
@@ -3716,5 +3825,45 @@ func (r *renderer) noteReadline(words []string) {
 				r.readline = true
 			}
 		}
+	}
+}
+
+// onlyKeywords is true when the command being read so far is empty or only reserved
+// words (if, while, then, do, !, {, time) and assignments, or for: what follows is a command.
+func (l *lexer) onlyKeywords() bool {
+	for _, w := range l.cur.words {
+		if _, _, ok := assignment(w); ok {
+			continue
+		}
+		if !anyQuoted(w) && !hasAlts(w) && !hasDyn(w) && (keywords[plain(w)] || plain(w) == "for") {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func quotedWord(w string) bool {
+	_, q, _ := wordInfo(w)
+	return q
+}
+
+// arrayAssign notes name=( ... ): the elements are data that arithmetic may later
+// evaluate as a[$(cmd)], so the variable counts as holding run-time text.
+func (l *lexer) arrayAssign() {
+	j := l.i - 1
+	if j < 0 || l.src[j] != '=' {
+		return
+	}
+	j--
+	if j >= 0 && l.src[j] == '+' {
+		j--
+	}
+	e := j + 1
+	for j >= 0 && isNameRune(l.src[j], true) {
+		j--
+	}
+	if name := string(l.src[j+1 : e]); isName(name) {
+		l.assign(name, []string{string(Wild)}, false)
 	}
 }

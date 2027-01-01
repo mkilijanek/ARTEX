@@ -115,6 +115,20 @@ var dosShapes = []dosShape{
 	{"brace expansion of a short variable", func(n int) string {
 		return "x=a; echo " + strings.Repeat("{$x,$x}", n)
 	}, []int{64, 256, 1024}, []int{1, 4}},
+	// Arithmetic evaluates variables that name variables: the check follows the chain once
+	// per variable (memoized), not once per mention.
+	{"arithmetic over a chain of variables, two levels", func(n int) string {
+		return "b=1; a='" + strings.Repeat("b ", n) + "'; c='" + strings.Repeat("a ", n) + "'; echo $((c))"
+	}, nil, []int{100, 1500, 7000}},
+	{"arithmetic over a chain of variables, three levels", func(n int) string {
+		return "b=1; a='" + strings.Repeat("b ", n) + "'; c='" + strings.Repeat("a ", n) + "'; d='" + strings.Repeat("c ", n) + "'; echo $((d))"
+	}, nil, []int{100, 1000, 5000}},
+	{"arithmetic repeated over a chain", func(n int) string {
+		return "b=1; a='" + strings.Repeat("b ", 1000) + "'; c='" + strings.Repeat("a ", 1000) + "'; echo " + strings.Repeat("$((c)) ", n)
+	}, nil, []int{10, 1000, 3000}},
+	{"arithmetic over a cycle of variables", func(n int) string {
+		return "a='" + strings.Repeat("b ", n) + "'; b='" + strings.Repeat("a ", n) + "'; echo $((a))"
+	}, []int{1, 1000, 7000}, nil},
 	{"nested $( after a comment quote", func(n int) string {
 		return "# '\n" + strings.Repeat("$(", n) + "a" + strings.Repeat(")", n) + "\n'"
 	}, []int{100, 3000}, nil},

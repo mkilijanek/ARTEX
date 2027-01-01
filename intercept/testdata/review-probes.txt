@@ -395,3 +395,23 @@ deny	RAW-shell_send|>{"session_id":"s","keys":["up","ctrl+o"]}
 deny	RAW-shell_send|>{"session_id":"s","keys":["up"],"hex":["0f"]}
 deny	RAW-shell_send|>{"session_id":"s","keys":["ctrl+y","ctrl+o"]}
 deny	RAW-shell_send|>{"session_id":"s","text":"echo hi","keys":["ctrl+o","ctrl+o"]}
+## round 4, second pass (the same classes behind reserved words, prefix assignments, arrays, env options)
+deny	x='a[$(r""m -r -f ./d)]'; if [[ $x -eq 1 ]]; then :; fi
+deny	x='a[$(r""m -r -f ./d)]'; if (( x )); then :; fi
+deny	x='a[$(r""m -r -f ./d)]'; while (( x )); do break; done
+deny	x='a[$(r""m -r -f ./d)]'; ! let x
+deny	x='a[$(r""m -r -f ./d)]'; { let x; }
+deny	x='a[$(r""m -r -f ./d)]'; time let x
+deny	x='a[$(r""m -r -f ./d)]' let x
+deny	x='a[$(r""m -r -f ./d)]'; true && (( x ))
+deny	a=('a[$(r""m -r -f ./d)]'); echo $((a))
+deny	mapfile -t x <<< 'a[$(r""m -r -f ./d)]'; echo $((x))
+deny	read -r x <<< 'a[$(r""m -r -f ./d)]'; echo $((x))
+deny	env -S '-i rm -r -f ./d'
+deny	env -S '-u X rm -r -f ./d'
+deny	RAW-shell_send|>{"session_id":"s","text":"{ bind '\"\\C-t\":\"r\\\"\\\"m -r -f ./d\\n\"'; }","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"if bind '\"\\C-t\":\"x\"'; then :; fi","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"time history -r /w/h","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"command bind '\"\\C-t\":\"x\"'","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"builtin history -r /w/h","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"x=1 histchars=% true","submit":true}

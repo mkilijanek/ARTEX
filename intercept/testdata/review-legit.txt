@@ -104,3 +104,11 @@ allow	RAW-shell_send|>{"session_id":"s","text":"set +H","submit":true}
 allow	RAW-shell_send|>{"session_id":"s","text":"bind -l","submit":true}
 allow	RAW-shell_send|>{"session_id":"s","text":"history | tail -3","submit":true}
 allow	RAW-shell_send|>{"session_id":"s","text":"r\"\"m -r -f ./d\u0015"}
+allow	i=0; i=$((i+1)); i=$((i+1)); echo $i
+allow	[ $# -eq 0 ] && echo none
+allow	false; [ $? -ne 0 ] && echo failed
+allow	[ "$(id -u)" -eq 0 ] && echo root
+allow	set -- a b; n=$#; echo $((n+1))
+allow	x=5; if (( x > 3 )); then echo big; fi
+allow	x=5; while (( x > 0 )); do x=$((x-1)); done
+allow	a=(1 2 3); echo ${a[1]}
