@@ -30,3 +30,17 @@ func TestTaskToolEnvMarksTaskRunsOnly(t *testing.T) {
 		t.Fatalf("no proxy env: %q", got)
 	}
 }
+
+// In ARTEX_SANDBOX=required the runner kills the task's container; the mark is not set there, so nothing new reaches
+// the runner's exec environment.
+func TestTaskToolEnvDoesNotMarkInRequiredMode(t *testing.T) {
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+	t.Cleanup(func() { SetSandboxExecutor(nil) })
+	if got := taskToolEnv(WithRunInfo(context.Background(), RunInfo{TaskID: 17}), nil); got != nil {
+		t.Fatalf("required mode marked the run: %q", got)
+	}
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeOff})
+	if got := taskToolEnv(WithRunInfo(context.Background(), RunInfo{TaskID: 17}), nil); !slices.Equal(got, []string{sandbox.EnvToolTask + "=17"}) {
+		t.Fatalf("off mode: %q", got)
+	}
+}

@@ -357,9 +357,7 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 		if c, bad := linkProtection(l.ProcRoot); bad {
 			failed = append(failed, c)
 		}
-		if c, bad := taskGroupsMapped(l.ProcRoot); bad {
-			failed = append(failed, c)
-		}
+
 		iso.mu.Lock()
 		iso.failed = append(iso.failed, failed...)
 		iso.recompute()
@@ -804,4 +802,17 @@ func (i *Isolation) KillTask(ctx context.Context, key string) error {
 		return errors.New("the configured killer cannot end the processes of one task")
 	}
 	return k.KillTask(ctx, key)
+}
+
+// CheckTaskGroups runs check C13 (#940). The server calls it when ARTEX_SANDBOX=off, the only mode whose Pause and
+// Stop use the per-task groups; with the runner sandbox required the groups are not used and a host that does not
+// map them is not degraded for it.
+func (i *Isolation) CheckTaskGroups() {
+	if !i.On() {
+		return
+	}
+	if c, bad := taskGroupsMapped(i.layout.ProcRoot); bad {
+		i.setCheck(c)
+		i.logf("[isolation] %s: %s", c.ID, c.Detail)
+	}
 }

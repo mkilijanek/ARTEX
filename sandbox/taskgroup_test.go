@@ -296,7 +296,7 @@ func TestGIDRangeMapped(t *testing.T) {
 	}
 }
 
-// C13: a user namespace that does not map the task groups degrades the status at activation.
+// C13: in off mode, a user namespace that does not map the task groups degrades the status.
 func TestActivateUnmappedTaskGroupsDegrade(t *testing.T) {
 	needRootForOwnership(t)
 	e := newActEnv(t)
@@ -307,8 +307,21 @@ func TestActivateUnmappedTaskGroupsDegrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if v := iso.View(); v.Status != Enforced {
+		t.Fatalf("activation alone (the required mode never calls C13): view %+v, want enforced", v)
+	}
+	iso.CheckTaskGroups()
 	if v := iso.View(); v.Status != Degraded || !iso.On() || !strings.Contains(v.Reason, "C13") {
 		t.Fatalf("view %+v, want degraded by C13 with isolation on", v)
+	}
+	// a mapped namespace passes
+	e = newActEnv(t)
+	if iso, err = Activate(t.Context(), e.cfg); err != nil {
+		t.Fatal(err)
+	}
+	iso.CheckTaskGroups()
+	if v := iso.View(); v.Status != Enforced {
+		t.Fatalf("mapped: view %+v, want enforced", v)
 	}
 }
 

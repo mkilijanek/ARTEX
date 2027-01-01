@@ -50,10 +50,11 @@ func RunInfoFrom(ctx context.Context) RunInfo {
 
 // taskToolEnv adds the task's mark (sandbox.EnvToolTask) to a task run's Bash environment (#940). The root stage of
 // the drop chain turns it into the task's supplementary group, which lets Pause and Stop in ARTEX_SANDBOX=off end the
-// task's processes, including those that left their process group. Runs that are not a task's are not marked.
+// task's processes, including those that left their process group. Runs that are not a task's are not marked, and
+// neither is any run with ARTEX_SANDBOX=required, where the runner ends the task's worker container instead.
 func taskToolEnv(ctx context.Context, env []string) []string {
 	id := RunInfoFrom(ctx).TaskID
-	if id <= 0 {
+	if id <= 0 || SandboxRequired() {
 		return env
 	}
 	return append(env[:len(env):len(env)], sandbox.EnvToolTask+"="+strconv.FormatInt(id, 10))
