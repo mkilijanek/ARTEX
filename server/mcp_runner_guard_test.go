@@ -1,7 +1,9 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -72,27 +74,87 @@ func TestMapLegacyBrowserMCPCopies(t *testing.T) {
 	}
 }
 
-// The result map is sized by what it receives, not by a capacity computed from the input: an empty
-// row, a row with many variables and a row whose keys equal the offline table all come back whole.
-func TestGuardPackageRunnerResultSizeBoundaries(t *testing.T) {
+// The env of a row is bounded (maxMCPEnvEntries, maxMCPEnvKeyLen, maxMCPEnvValueLen): exactly at a limit the
+// row starts, one over it is refused with the fixed error, and nothing is truncated.
+func TestGuardPackageRunnerEnvLimits(t *testing.T) {
 	args := []string{"-y", "@playwright/mcp"}
-	out, err := guardPackageRunner("npx", args, nil)
-	if err != nil || len(out) != len(npmOfflineEnv) {
-		t.Fatalf("nil env: %v %v", out, err)
+	fill := func(n int) map[string]string {
+		m := make(map[string]string, n)
+		for i := 0; i < n; i++ {
+			m[fmt.Sprintf("VAR_%d", i)] = "v"
+		}
+		return m
 	}
-	big := make(map[string]string, 5000)
-	for i := 0; i < 5000; i++ {
-		big[fmt.Sprintf("VAR_%d", i)] = "v"
+	// empty and nil input
+	for _, in := range []map[string]string{nil, {}} {
+		out, err := guardPackageRunner("npx", args, in)
+		if err != nil || len(out) != len(npmOfflineEnv) {
+			t.Fatalf("empty env: %v %v", out, err)
+		}
 	}
-	out, err = guardPackageRunner("npx", args, big)
-	if err != nil || len(out) != len(big)+len(npmOfflineEnv) {
-		t.Fatalf("big env: len %d err %v", len(out), err)
+	// exactly at the entry limit: accepted, the whole env comes back
+	at := fill(maxMCPEnvEntries)
+	out, err := guardPackageRunner("npx", args, at)
+	if err != nil || len(out) != maxMCPEnvEntries+len(npmOfflineEnv) {
+		t.Fatalf("at the limit: len %d err %v", len(out), err)
 	}
-	if len(big) != 5000 {
-		t.Fatal("the input map was written")
+	// one over: refused, for a runner and for any other command
+	over := fill(maxMCPEnvEntries + 1)
+	for _, cmd := range []string{"npx", "/usr/bin/playwright-mcp"} {
+		if out, err := guardPackageRunner(cmd, args, over); err != errMCPEnvTooMany || out != nil {
+			t.Fatalf("%s at limit+1: %v %v", cmd, out, err)
+		}
 	}
-	out, err = guardPackageRunner("npx", args, map[string]string{"npm_config_offline": "x"})
-	if err == nil {
-		t.Fatalf("npm_config_ override accepted: %v", out)
+	// the 5000-entry case is over the limit
+	if _, err := guardPackageRunner("npx", args, fill(5000)); err != errMCPEnvTooMany {
+		t.Fatalf("5000 entries: %v", err)
+	}
+	// value and name length
+	if _, err := guardPackageRunner("npx", args, map[string]string{"K": strings.Repeat("a", maxMCPEnvValueLen)}); err != nil {
+		t.Fatalf("value at the limit: %v", err)
+	}
+	if _, err := guardPackageRunner("npx", args, map[string]string{"K": strings.Repeat("a", maxMCPEnvValueLen+1)}); err != errMCPEnvValLong {
+		t.Fatalf("value over the limit: %v", err)
+	}
+	if _, err := guardPackageRunner("npx", args, map[string]string{strings.Repeat("K", maxMCPEnvKeyLen): "v"}); err != nil {
+		t.Fatalf("name at the limit: %v", err)
+	}
+	if _, err := guardPackageRunner("npx", args, map[string]string{strings.Repeat("K", maxMCPEnvKeyLen+1): "v"}); err != errMCPEnvKeyLong {
+		t.Fatalf("name over the limit: %v", err)
+	}
+	if _, err := guardPackageRunner("npx", args, map[string]string{"npm_config_offline": "x"}); err == nil {
+		t.Fatal("npm_config_ override accepted")
+	}
+}
+
+// The same limits hold where a row is saved, for every transport.
+func TestCheckMCPEnvLimitsAtSave(t *testing.T) {
+	build := func(n int, val string) json.RawMessage {
+		m := make(map[string]string, n)
+		for i := 0; i < n; i++ {
+			m[fmt.Sprintf("H_%d", i)] = val
+		}
+		b, _ := json.Marshal(m)
+		return b
+	}
+	for _, in := range []json.RawMessage{nil, json.RawMessage(""), json.RawMessage("null"), json.RawMessage("{}"), json.RawMessage("[1]")} {
+		if err := checkMCPEnvLimits(in); err != nil {
+			t.Fatalf("%q: %v", in, err)
+		}
+	}
+	if err := checkMCPEnvLimits(build(maxMCPEnvEntries, "v")); err != nil {
+		t.Fatalf("at the limit: %v", err)
+	}
+	if err := checkMCPEnvLimits(build(maxMCPEnvEntries+1, "v")); err != errMCPEnvTooMany {
+		t.Fatalf("limit+1: %v", err)
+	}
+	if err := checkMCPEnvLimits(build(5000, "v")); err != errMCPEnvTooMany {
+		t.Fatalf("5000: %v", err)
+	}
+	if err := checkMCPEnvLimits(build(1, strings.Repeat("a", maxMCPEnvValueLen))); err != nil {
+		t.Fatalf("value at the limit: %v", err)
+	}
+	if err := checkMCPEnvLimits(build(1, strings.Repeat("a", maxMCPEnvValueLen+1))); err != errMCPEnvValLong {
+		t.Fatalf("value limit+1: %v", err)
 	}
 }

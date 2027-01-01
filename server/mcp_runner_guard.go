@@ -66,6 +66,9 @@ func firstPositional(args []string) string {
 // guardPackageRunner returns the environment the stdio server starts with, or an error that says
 // why the row may not start. Commands that are not package runners pass unchanged.
 func guardPackageRunner(command string, args []string, env map[string]string) (map[string]string, error) {
+	if err := checkMCPEnvLimitsMap(env); err != nil {
+		return nil, err
+	}
 	kind := runnerKind(command, args)
 	switch kind {
 	case "":
