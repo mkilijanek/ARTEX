@@ -45,7 +45,7 @@ func idByURLPath(t *testing.T, tr *Traffic, path string) string {
 
 // waitRecorded waits until n exchanges are stored: the proxy records before it
 // answers, but the commit races the client's read of the response.
-func waitRecorded(t *testing.T, tr *Traffic, n int) {
+func waitCount(t *testing.T, tr *Traffic, n int) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -125,7 +125,7 @@ func TestTaskMarkerAttributesProxiedExchanges(t *testing.T) {
 		getOK(t, c, base+"/tls-"+tc.name)
 		getOK(t, c, base+"/tls2-"+tc.name) // a second request on the same tunnel
 	}
-	waitRecorded(t, tr, 3*len(cases))
+	waitCount(t, tr, 3*len(cases))
 	for _, tc := range cases {
 		for _, p := range []string{"/plain-", "/tls-", "/tls2-"} {
 			id := idByURLPath(t, tr, p+tc.name)
@@ -332,7 +332,7 @@ func TestTaskScopedReadsUnderConcurrency(t *testing.T) {
 		}(task)
 	}
 	wg.Wait()
-	waitRecorded(t, tr, 2*per)
+	waitCount(t, tr, 2*per)
 	for _, task := range []int64{7, 8} {
 		var n int
 		if err := tr.db.QueryRow(`SELECT count(*) FROM exchanges WHERE task_id=? AND url LIKE ?`, task, fmt.Sprintf("%%/c%d-%%", task)).Scan(&n); err != nil {
@@ -368,13 +368,13 @@ func TestProtectedHeadersAreNotStored(t *testing.T) {
 	release := tr.ProtectRequestHeaders(map[string]string{"authorization": "Bearer placeholder-secret-token", "X-Api-Key": "placeholder-api-key"})
 	again := tr.ProtectRequestHeaders(map[string]string{"Authorization": "Bearer placeholder-secret-token"}) // an overlapping call
 	send("/protected")
-	waitRecorded(t, tr, 1)
+	waitCount(t, tr, 1)
 	release()
 	send("/still-protected") // the overlapping call has not released yet
-	waitRecorded(t, tr, 2)
+	waitCount(t, tr, 2)
 	again()
 	send("/released")
-	waitRecorded(t, tr, 3)
+	waitCount(t, tr, 3)
 
 	if got := seen.get(t, "/protected").Get("Authorization"); got != "Bearer placeholder-secret-token" {
 		t.Errorf("the target did not receive the tool's header: %q", got)

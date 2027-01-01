@@ -139,6 +139,8 @@ type MaintenanceStatus struct {
 	LegacyFilesRewritten int64           `json:"legacy_files_rewritten"`
 	LegacyFilesFailed    int64           `json:"legacy_files_failed"`
 	LastPhysicalCleanup  *CleanupRun     `json:"last_physical_cleanup,omitempty"`
+	// Passthrough reports targets tunneled unrecorded (GHSA-gxx4-23m5-fg37).
+	Passthrough *PassthroughStatus `json:"passthrough"`
 }
 
 // maintState is the in-memory part of MaintenanceStatus.
@@ -190,7 +192,7 @@ func (t *Traffic) indexPath() string { return filepath.Join(t.dir, "_index", "in
 
 // Maintenance returns the current cleanup and recording status.
 func (t *Traffic) Maintenance() MaintenanceStatus {
-	st := MaintenanceStatus{AutoCompactMaxBytes: AutoCompactMaxBytes, Recording: RecordingActive, DroppedObservations: t.dropped.Load()}
+	st := MaintenanceStatus{AutoCompactMaxBytes: AutoCompactMaxBytes, Recording: RecordingActive, DroppedObservations: t.dropped.Load(), Passthrough: t.passthroughStatus()}
 	if fi, err := os.Stat(t.indexPath()); err == nil {
 		st.IndexBytes = fi.Size()
 	}

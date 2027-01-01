@@ -63,20 +63,36 @@ func (s *Server) bindTriggeredConversation(convID int64, ids []int64) error {
 }
 
 // triggerTitleRE matches the titles the scheduler gives the conversations it creates (scheduler.go, and the merged
-// runs of conversations.go), as stored (cut to 60 runes).
-var triggerTitleRE = regexp.MustCompile(`^(?:(?:Scheduled|Finding|Goal|Timeout|Task-create|Tool) trigger · |Merged triggers · )`)
+// runs of conversations.go), as stored (cut to 60 runes), including the titles of versions before the English
+// translation (e233c023).
+var triggerTitleRE = regexp.MustCompile(`^(?:(?:Scheduled|Finding|Goal|Timeout|Task-create|Tool) trigger · |Merged triggers · |(?:定时|finding |目标|超时|任务创建|工具|合并)触发 · )`)
 
 // withConversationTaskScope attaches the recorded trigger scope of a conversation to ctx. A conversation without a
-// record is an operator conversation, unless its title says a trigger created it: then it is scoped to no task (fail
-// closed). A record that cannot be read scopes the turn to no task.
+// record is first checked for trigger evidence (bindUnrecordedTriggerConversation): one created by a trigger of an
+// older version, renamed or not, gets its record then. One without a record and without trigger evidence is an
+// operator conversation; one whose title says a trigger created it is scoped to no task (fail closed). A record that
+// cannot be read or written scopes the turn to no task.
 func (s *Server) withConversationTaskScope(ctx context.Context, c *db.Conversation) context.Context {
 	if s.m == nil || s.m.pg == nil || c == nil {
 		return ctx
 	}
-	raw, err := s.m.pg.GetSchedState(triggerScopeStateKey(c.ID))
+	key := triggerScopeStateKey(c.ID)
+	raw, err := s.m.pg.GetSchedState(key)
 	if err != nil {
 		log.Printf("[conv %d] read trigger task scope: %v; task tools denied for this turn", c.ID, err)
 		return withTriggerTaskScope(ctx, nil)
+	}
+	if raw == "" {
+		// Re-run on every turn of a conversation without a record, so a conversation created by an older version
+		// after this check last ran (a rollback and a re-upgrade) is bound like the others.
+		if _, err := bindUnrecordedTriggerConversation(s.m.pg, c.ID); err != nil {
+			log.Printf("[conv %d] check for trigger evidence: %v; task tools denied for this turn", c.ID, err)
+			return withTriggerTaskScope(ctx, nil)
+		}
+		if raw, err = s.m.pg.GetSchedState(key); err != nil {
+			log.Printf("[conv %d] read trigger task scope: %v; task tools denied for this turn", c.ID, err)
+			return withTriggerTaskScope(ctx, nil)
+		}
 	}
 	if raw == "" {
 		if triggerTitleRE.MatchString(c.Title) {
@@ -165,46 +181,61 @@ func (s *Server) callerFindingAccess(ctx context.Context, findingTaskID *int64) 
 	return readable, writable
 }
 
-// triggerScopeBackfillFlag marks the one-time scope backfill of conversations created by triggers
-// before the scope was recorded.
-const triggerScopeBackfillFlag = "trigger_conv_scope_backfill_v1"
-
-// backfillTriggerConversationScopes records a scope for trigger conversations created by an older
-// version, so an operator follow-up in one is bound like a new one. Those carry no record; their
-// scheduler-made title is the only trace of their origin. A title naming one task, untruncated, is
-// bound to that task; any other trigger title (interval, merged across tasks, truncated) to none.
-// Existing records are kept. The flag is set only after success, so a failure is retried at the
-// next start.
-func (s *Server) backfillTriggerConversationScopes() {
-	if s.m == nil || s.m.pg == nil {
-		return
-	}
-	if v, _, _ := s.m.pg.GetSetting(triggerScopeBackfillFlag); v == "true" {
-		return
-	}
-	n, err := backfillTriggerScopes(s.m.pg)
-	if err != nil {
-		log.Printf("[trigger] scope backfill of older trigger conversations failed: %v", err)
-		return
-	}
-	log.Printf("[trigger] scope recorded for %d older trigger conversations", n)
-	_ = s.m.pg.SetSetting(triggerScopeBackfillFlag, "true")
-}
-
-func backfillTriggerScopes(pg interface {
+// bindUnrecordedTriggerConversation records a scope for conversation convID when it has none and shows that a
+// trigger created it: a conversation of a version before the scope record. Renaming changes the title, so the
+// evidence is the title or the first activity of the conversation: the message the scheduler wrote when it created
+// it, which carries a marker of the scheduler's own ("[This run was triggered by ...", "[This conversation merges
+// ...", and the texts of versions before the English translation). The chat endpoint keeps an operator's text in
+// the summary (the detail holds only an attachment list), and the model cannot write a user activity. Retest and
+// detection conversations, which open with a message of their own, are never bound here.
+//
+// The task is read only from text the server wrote ahead of any other content: the task header that opens the first
+// message ("[Task #N ", "[This conversation merges task #N's ") or an untruncated single-task trigger title. The rest
+// of that message (the operator's trigger text, finding summaries, tool input and output) is never parsed for a
+// task. Every other conversation with trigger evidence is bound to no task (fail closed). An operator turn with an
+// attachment whose text quotes a scheduler marker is bound to no task too: that errs on the closed side.
+//
+// An existing record is kept. It reports whether a record was written.
+func bindUnrecordedTriggerConversation(pg interface {
 	Exec(string, ...any) (sql.Result, error)
-}) (int64, error) {
+}, convID int64) (bool, error) {
 	res, err := pg.Exec(`
+WITH c AS (
+  SELECT cv.id, cv.title, fa.kind AS first_kind, COALESCE(fa.detail, '') AS first_detail
+  FROM conversations cv
+  LEFT JOIN LATERAL (SELECT a.kind, a.detail FROM conversation_activities a
+                     WHERE a.conversation_id = cv.id ORDER BY a.id LIMIT 1) fa ON true
+  WHERE cv.id = $1
+    -- Retest and detection conversations open with a message of their own; a retest acts for its finding's task.
+    AND NOT EXISTS (SELECT 1 FROM finding_retests r WHERE r.conversation_id = cv.id)
+    AND NOT `+db.DetectionConversationPredicate+`
+), e AS (
+  SELECT id,
+         COALESCE(
+           CASE WHEN first_kind = 'user' THEN COALESCE(
+             substring(first_detail from '^\[Task #([0-9]+) '),
+             substring(first_detail from '^\[This conversation merges task #([0-9]+)''s '),
+             substring(first_detail from '^【任务 #([0-9]+) '),
+             substring(first_detail from '^【本会话合并了任务 #([0-9]+) 的')) END,
+           substring(title from '^(?:Finding|Goal|Timeout|Task-create|Tool) trigger · (?:[^·]* · )?task#([0-9]+)$'),
+           substring(title from '^Merged triggers · task#([0-9]+) · [0-9]+ items$'),
+           substring(title from '^(?:finding |目标|超时|任务创建|工具)触发 · (?:[^·]* · )?task#([0-9]+)$'),
+           substring(title from '^合并触发 · task#([0-9]+) · [0-9]+ 条$')) AS task
+  FROM c
+  WHERE title ~ '^(?:(?:Scheduled|Finding|Goal|Timeout|Task-create|Tool) trigger|Merged triggers) · '
+     OR title ~ '^(?:定时|finding |目标|超时|任务创建|工具|合并)触发 · '
+     OR (first_kind = 'user' AND (strpos(first_detail, '[This run was triggered by ') > 0
+                                  OR first_detail LIKE '[This conversation merges %'
+                                  OR strpos(first_detail, '【本次为定时触发】') > 0
+                                  OR strpos(first_detail, '【本次由') > 0
+                                  OR first_detail LIKE '【本会话合并了%'))
+)
 INSERT INTO scheduler_state(key, value)
-SELECT 'trigger_conv_scope:' || id,
-       COALESCE('[' || substring(title from '^(?:Finding|Goal|Timeout|Task-create|Tool) trigger · (?:[^·]* · )?task#([0-9]+)$') || ']',
-                '[' || substring(title from '^Merged triggers · task#([0-9]+) · [0-9]+ items$') || ']',
-                '[]')
-FROM conversations
-WHERE title ~ '^(Scheduled|Finding|Goal|Timeout|Task-create|Tool) trigger · ' OR title ~ '^Merged triggers · '
-ON CONFLICT (key) DO NOTHING`)
+SELECT 'trigger_conv_scope:' || id, '[' || COALESCE(task, '') || ']' FROM e
+ON CONFLICT (key) DO NOTHING`, convID)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	return n > 0, err
 }

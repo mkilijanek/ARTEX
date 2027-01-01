@@ -139,11 +139,18 @@ func newScopeFixture(t *testing.T) *scopeFixture {
 	f := &scopeFixture{d: d, assets: assets, task: task.ID, other: other.ID,
 		root: fmt.Sprintf("fj%d.invalid", stamp), out: fmt.Sprintf("fjout%d.invalid", stamp), marker: fmt.Sprintf("fjmk%d", stamp),
 		inScope: map[int64]bool{}, tagged: map[int64]bool{}, services: map[int64]bool{}, all: map[int64]bool{}, byDomain: map[string]int64{}}
-	if err := assets.upsertTaskScope(TaskScope{TaskID: task.ID, Kind: "root_domain", Domain: f.root}); err != nil {
+	// "manual": the scope is the operator's, the only way a root domain admits assets the
+	// task did not insert itself (an 'auto' row, the default here, is exact-asset only).
+	if err := assets.upsertTaskScope(TaskScope{TaskID: task.ID, Kind: "root_domain", Domain: f.root, Source: "manual"}); err != nil {
 		t.Fatal(err)
 	}
 	// The other task scopes O, so its rows are "another task's assets".
-	if err := assets.upsertTaskScope(TaskScope{TaskID: other.ID, Kind: "root_domain", Domain: f.out}); err != nil {
+	if err := assets.upsertTaskScope(TaskScope{TaskID: other.ID, Kind: "root_domain", Domain: f.out, Source: "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	// Negative case: the task also holds an 'auto' row for O, as an agent records it. It
+	// must not bring any asset under O into the scoped reads, for any DSL shape.
+	if err := assets.upsertTaskScope(TaskScope{TaskID: task.ID, Kind: "root_domain", Domain: f.out}); err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range []struct {
