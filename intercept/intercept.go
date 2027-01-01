@@ -546,12 +546,21 @@ func judgeActionLabel(action string) string {
 // Returns (Decision, true) for the first matching enabled rule, or
 // (Decision{}, false) if no rule matches.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
+	return i.MatchCall([]string{toolName}, [][]byte{input})
+}
+
+// MatchCall is Match for one call that can be read in more than one way: every name the call answers to (a custom
+// tool's own key and the built-in tool its operation equals) and every rendering of its input (the JSON the tool
+// receives, and the decoded text of its structured fields, see HTTPCallText). A rule matches when it matches any
+// name (target tool_name) or any rendering (target tool_input); rules are tried in priority order and the first
+// match decides, exactly as Match does. With no name or no rendering nothing can match.
+func (i *Interceptor) MatchCall(toolNames []string, inputs [][]byte) (Decision, bool) {
 	rules, err := i.rules()
 	if err != nil || len(rules) == 0 {
 		return Decision{}, false
 	}
 	for _, r := range rules {
-		if ruleMatches(r, toolName, input) {
+		if ruleMatchesCall(r, toolNames, inputs) {
 			msg := r.Message
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name)
@@ -569,6 +578,24 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 		}
 	}
 	return Decision{}, false
+}
+
+func ruleMatchesCall(r compiledRule, toolNames []string, inputs [][]byte) bool {
+	switch r.MatchTarget {
+	case "tool_name":
+		for _, n := range toolNames {
+			if ruleMatches(r, n, nil) {
+				return true
+			}
+		}
+	case "tool_input":
+		for _, in := range inputs {
+			if ruleMatches(r, "", in) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {

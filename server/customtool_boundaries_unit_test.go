@@ -33,17 +33,23 @@ type stubPolicy struct {
 	askOK    bool
 
 	matched, judged, logged, asked []string
+	seenInputs                     []string // every rendering the rules were matched against
 }
 
 func (p *stubPolicy) Ready() error              { return p.readyErr }
 func (p *stubPolicy) IsToolEnabled(string) bool { return p.enabled }
-func (p *stubPolicy) Match(tool string, input []byte) (intercept.Decision, bool) {
+func (p *stubPolicy) MatchCall(tools []string, inputs [][]byte) (intercept.Decision, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.matched = append(p.matched, tool+" "+string(input))
+	p.matched = append(p.matched, tools[0]+" "+string(inputs[0]))
+	for _, in := range inputs {
+		p.seenInputs = append(p.seenInputs, string(in))
+	}
 	for sub, action := range p.rules {
-		if strings.Contains(string(input), sub) {
-			return intercept.Decision{Action: action, Message: "stub rule " + sub}, true
+		for _, in := range inputs {
+			if strings.Contains(string(in), sub) {
+				return intercept.Decision{Action: action, Message: "stub rule " + sub}, true
+			}
 		}
 	}
 	return intercept.Decision{}, false

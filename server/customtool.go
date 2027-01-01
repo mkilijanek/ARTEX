@@ -341,6 +341,10 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 				return actool.Errorf("the call carries a parameter the tool's schema does not declare; nothing was run"), nil
 			}
 		}
+		// The intercept rules judge the operation as it will run, for every custom tool call (#889).
+		if refusal := s.gateCustomCall(ctx, key, kind, execRaw, params); refusal != "" {
+			return actool.Errorf(refusal), nil
+		}
 		switch kind {
 		case "command":
 			return s.runCommandTool(ctx, execRaw, params, tc)
@@ -638,15 +642,21 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		}
 		if proxyStr == "" {
 			tr.Proxy = nil
+			// The call is direct: the environment proxy is not consulted, so the guard must not treat the request
+			// as proxied (its IP-based rules are enforceable on a direct, pinned dial).
+			guard = agent.NewTargetGuard("", false)
+			tr.DialContext = guard.DialContext
 		}
 		tr.DialContext = agent.SandboxScopeDialContext("http tool", sbPolicy, tr.DialContext)
 	}
 	// Direct dials are pinned to the checked IPs per request. Through a proxy only the
 	// proxy address is dialled. The tool's own proxy is resolved, checked and pinned like a
 	// destination (NewCheckedProxyTargetGuard, GHSA-269j / GHSA-9v26); the recording and
-	// environment proxies are ARTEX's own. The proxy resolves the TARGET name itself, so on
-	// the leg behind any proxy the target's IP pin and IP-only allow rules are name-only
-	// (residual, see #889).
+	// environment proxies are ARTEX's own. The proxy resolves the TARGET name itself, so the
+	// target's IP pin does not apply behind any proxy: a name that only an IP/CIDR allow rule
+	// admits is refused (TARGET_PROXY_IP_SCOPE), and a task-bound run outside required mode
+	// checks its own proxy against the task scope. The block rules, the denylist and the scope's
+	// address filter are judged on the local resolution only behind a proxy (residual, see #889).
 	tr.DisableKeepAlives = true
 
 	reqCtx, err := guard.Check(runCtx, target)

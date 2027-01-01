@@ -98,6 +98,24 @@ All notable changes to this project are documented in this file. The format is b
   under `/tmp`. B19 also runs the new live regression `TestDockerWorkerTmpRootKeepsTaskFiles`.
 
 
+### Security: custom tool boundaries, follow-ups (Refs #889, Refs #559)
+
+- **Behind a proxy an IP-based rule is refused, not treated as name-only (GHSA-9v26).** A proxy (recording, global,
+  environment or a tool's own) resolves the destination name itself, so the address a rule judged is not the address
+  reached. WebFetch and `http` custom tools, and every redirect hop, now refuse a name that only an IP/CIDR allow
+  rule admits, with `TARGET_PROXY_IP_SCOPE`. Domain and url rules, the task scope's domains and literal addresses
+  keep working. The recording proxy does not pin the address either (go-mitmproxy dials by name), so it is treated
+  the same. Block rules, the built-in denylist and the scope's address filter are still judged on the local
+  resolution only behind a proxy.
+- A task-bound run outside `ARTEX_SANDBOX=required` checks a custom tool's own proxy against its task scope (refusal
+  `TASK_SCOPE_DENIED`), as required mode does through the sandbox dialer.
+- Intercept rules see the structured operation of an `http` custom tool: method, url, headers and body are matched as
+  decoded text too, so the built-in DELETE rule matches `"method":"DELETE"` and a newline or quote in a body no
+  longer escapes a rule.
+- Every custom tool call is now judged by the intercept rules on the operation it will run (the rendering the test
+  endpoint checks), whether or not its key is on the intercept-enabled list. An unreadable rule set refuses the call.
+  The record under the tool's key holds no stored header, body or url credential.
+
 ### Security: task scope and task rules in every sandbox mode, for tasks and retests; remote MCP disabled for them (Refs #794, Refs #805, Refs #559)
 
 - **Behaviour change for `ARTEX_SANDBOX=off`** (with or without the administrator LAB mode). A task's authorised scope

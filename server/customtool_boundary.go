@@ -281,7 +281,7 @@ func restoreMaskedHTTPExec(incoming, stored json.RawMessage) (json.RawMessage, e
 type testToolPolicy interface {
 	Ready() error
 	IsToolEnabled(name string) bool
-	Match(toolName string, input []byte) (intercept.Decision, bool)
+	MatchCall(toolNames []string, inputs [][]byte) (intercept.Decision, bool)
 	Judge(ctx context.Context, tool string, arguments json.RawMessage) (intercept.Decision, bool)
 	Log(ctx context.Context, convID int64, dec intercept.Decision, toolName string, input []byte, status string)
 	HandleAsk(ctx context.Context, convID int64, dec intercept.Decision, toolName string, input []byte) bool
@@ -305,22 +305,44 @@ func encodeNoHTML(v any) json.RawMessage {
 	return bytes.TrimSpace(buf.Bytes())
 }
 
-// testToolCall names the built-in tool a test run is equivalent to and builds, from exactly what the run will send,
-// the input the rules match (match) and the input the audit, the approval and the AI judge see (audit: no header
-// values, no url or proxy userinfo). command renders as runCommandTool does, http as runHTTPTool does.
-func testToolCall(kind string, execRaw json.RawMessage, params map[string]any) (tool string, match, audit json.RawMessage) {
+// customOp is one custom tool operation as the intercept rules see it, rendered from exactly what the run sends.
+type customOp struct {
+	tool  string          // the built-in tool the operation equals: Bash, WebFetch
+	match json.RawMessage // the JSON the rules match (no HTML escaping); the first rendering
+	text  []byte          // the decoded text of an http operation's fields, a second rendering; nil for other kinds
+	// audit is what the test endpoint records, approves and gives the judge: no header values, no url or proxy
+	// userinfo. Its record is administrator-only (custom_tool_test).
+	audit json.RawMessage
+	// agentAudit is what an agent's call records under the tool's own key, which an analyst may read: the http form
+	// without a stored body too (a stored body is a credential, GHSA-8wjf), and for a command or a script the call's
+	// parameters, as the call's own record already holds them, never the rendered template.
+	agentAudit json.RawMessage
+}
+
+// inputs returns the renderings the rules are matched against.
+func (o customOp) inputs() [][]byte {
+	in := [][]byte{o.match}
+	if len(o.text) > 0 {
+		in = append(in, o.text)
+	}
+	return in
+}
+
+// buildCustomOp names the built-in tool a custom tool call is equivalent to and builds, from exactly what the run
+// will send, the inputs the rules match. command renders as runCommandTool does, http as runHTTPTool does.
+func buildCustomOp(kind string, execRaw json.RawMessage, params map[string]any) customOp {
 	switch kind {
 	case "command":
 		var spec commandExec
 		_ = json.Unmarshal(execRaw, &spec)
 		in := encodeNoHTML(map[string]any{"command": renderTemplate(spec.Command, params, shellQuote)})
-		return "Bash", in, in
+		return customOp{tool: "Bash", match: in, audit: in, agentAudit: encodeNoHTML(params)}
 	case "script":
 		// The interpreter runs on the panel like a Bash command; the parameters reach it on stdin.
 		var spec scriptExec
 		_ = json.Unmarshal(execRaw, &spec)
 		in := encodeNoHTML(map[string]any{"code": spec.Code, "params": params})
-		return "Bash", in, in
+		return customOp{tool: "Bash", match: in, audit: in, agentAudit: encodeNoHTML(params)}
 	case "http":
 		var spec httpExec
 		_ = json.Unmarshal(execRaw, &spec)
@@ -329,19 +351,25 @@ func testToolCall(kind string, execRaw json.RawMessage, params map[string]any) (
 			method = "GET"
 		}
 		p := placeholderSafeParams(params)
-		call := map[string]any{"method": method, "url": renderTemplate(spec.URL, p, identity)}
-		masked := map[string]any{"method": method, "url": maskURLQuery(maskURLUserinfo(renderTemplate(spec.URL, p, identity)))}
+		rendered := renderTemplate(spec.URL, p, identity)
+		call := map[string]any{"method": method, "url": rendered}
+		masked := map[string]any{"method": method, "url": maskURLQuery(maskURLUserinfo(rendered))}
+		var headers map[string]string
 		if len(spec.Headers) > 0 {
 			h, mh := map[string]string{}, map[string]string{}
 			for k, v := range spec.Headers {
 				h[k] = renderTemplate(v, p, identity)
 				mh[k] = maskedSecret
 			}
+			headers = h
 			call["headers"], masked["headers"] = h, mh
 		}
+		var body string
+		agentMasked := map[string]any{}
 		if spec.Body != "" {
-			call["body"] = renderTemplate(spec.Body, p, identity)
-			masked["body"] = call["body"]
+			body = renderTemplate(spec.Body, p, identity)
+			call["body"] = body
+			masked["body"] = body
 		}
 		if pr := strings.TrimSpace(spec.Proxy); pr != "" {
 			call["proxy"], masked["proxy"] = pr, maskURLUserinfo(pr)
@@ -349,9 +377,18 @@ func testToolCall(kind string, execRaw json.RawMessage, params map[string]any) (
 		if spec.UseRecordingProxy {
 			call["use_recording_proxy"], masked["use_recording_proxy"] = true, true
 		}
-		return "WebFetch", encodeNoHTML(call), encodeNoHTML(masked)
+		for k, v := range masked {
+			agentMasked[k] = v
+		}
+		if spec.Body != "" {
+			agentMasked["body"] = maskedSecret
+		}
+		return customOp{
+			tool: "WebFetch", match: encodeNoHTML(call), audit: encodeNoHTML(masked), agentAudit: encodeNoHTML(agentMasked),
+			text: intercept.HTTPCallText(method, rendered, headers, body),
+		}
 	}
-	return "", nil, nil
+	return customOp{}
 }
 
 // testToolAuditName is the tool name a test run is recorded and approved under. The rules match under the built-in
@@ -375,7 +412,8 @@ var errTestPolicyUnavailable = errors.New("the intercept rules are unavailable; 
 // (conversation 0: it shows on the approvals page) and is refused without one. Every outcome is recorded under
 // testToolAuditName with the masked input.
 func (s *Server) gateTestTool(ctx context.Context, kind string, execRaw json.RawMessage, params map[string]any) (string, error) {
-	tool, match, audit := testToolCall(kind, execRaw, params)
+	op := buildCustomOp(kind, execRaw, params)
+	tool, match, audit := op.tool, op.match, op.audit
 	if tool == "" {
 		return "", nil // shell and unknown kinds run nothing; the caller rejects them
 	}
@@ -388,7 +426,7 @@ func (s *Server) gateTestTool(ctx context.Context, kind string, execRaw json.Raw
 		return "", errTestPolicyUnavailable
 	}
 	ctx = intercept.WithCall(ctx, testToolAuditName, audit)
-	dec, matched := pol.Match(tool, match)
+	dec, matched := pol.MatchCall([]string{tool}, op.inputs())
 	if !matched && pol.IsToolEnabled(tool) {
 		dec, matched = pol.Judge(ctx, tool, audit)
 	}
@@ -416,4 +454,62 @@ func (s *Server) gateTestTool(ctx context.Context, kind string, execRaw json.Raw
 	}
 	pol.Log(ctx, convID, dec, testToolAuditName, audit, "denied")
 	return testRefusal("unknown intercept decision"), nil
+}
+
+// ---------- intercept rules on an agent's custom tool call ----------
+
+// callRefusal frames an intercept refusal of an agent's custom tool call like guard.systemBlockMessage does.
+func callRefusal(reason string) string {
+	return "[ARTEX platform control, not target defense] This call was intercepted by the platform. " +
+		"Reason: " + reason + ". This operation is forbidden."
+}
+
+// errCallPolicyUnavailable: the intercept rules could not be read, so the custom tool call does not run.
+var errCallPolicyUnavailable = errors.New("the intercept rules are unavailable; nothing was run")
+
+// gateCustomCall evaluates the intercept rules on the operation a custom tool call is about to run, rendered as the
+// run renders it (buildCustomOp, the rendering the test endpoint checks), for EVERY custom tool call: the
+// intercept-enabled list decides only whether the guard also judges the call's parameters and whether the AI judge
+// sees it (guard.applyIntercept), and the rendered operation is checked whatever the list says. The rules are the
+// ones every tool call goes through, tried in priority order on the tool's own key and on the built-in tool the
+// operation equals (Bash, WebFetch); the first match decides, so an allow rule keeps the meaning it has: it lets the
+// call through, and is not recorded for a tool the list does not name. deny refuses the call, ask waits for an
+// approval and refuses without one. It returns the refusal text, or "" to run. Rules that cannot be read refuse the
+// call (fail closed); a server without an interceptor has no rules to apply, as for every other tool.
+func (s *Server) gateCustomCall(ctx context.Context, key, kind string, execRaw json.RawMessage, params map[string]any) string {
+	pol := testToolPolicyOf(s)
+	if pol == nil {
+		return ""
+	}
+	op := buildCustomOp(kind, execRaw, params)
+	if op.tool == "" || op.match == nil {
+		return ""
+	}
+	if err := pol.Ready(); err != nil {
+		log.Printf("[customtool] call refused: intercept rules unavailable")
+		return callRefusal(errCallPolicyUnavailable.Error())
+	}
+	dec, matched := pol.MatchCall([]string{key, op.tool}, op.inputs())
+	if !matched {
+		return ""
+	}
+	ctx = intercept.WithCall(ctx, key, op.agentAudit)
+	convID := intercept.ConvIDFromContext(ctx)
+	switch dec.Action {
+	case "allow":
+		return ""
+	case "deny":
+		pol.Log(ctx, convID, dec, key, op.agentAudit, "denied")
+		return callRefusal(dec.Message)
+	case "ask":
+		if ctx.Err() != nil {
+			return callRefusal("work cancelled; platform safety controls blocked execution")
+		}
+		if !pol.HandleAsk(ctx, convID, dec, key, op.agentAudit) {
+			return callRefusal("manual approval not granted (user rejected or approval timed out)")
+		}
+		return ""
+	}
+	pol.Log(ctx, convID, dec, key, op.agentAudit, "denied")
+	return callRefusal("unknown intercept decision")
 }

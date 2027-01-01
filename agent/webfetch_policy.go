@@ -32,8 +32,12 @@ import (
 // path and the denylist, block rules and allow rules run on the result. The pin
 // applies to DIRECT dials only: when a proxy connects to the destination, the proxy
 // resolves the name itself, so a rebinding answer there, or a name only a remote
-// proxy can resolve, is not covered (see TargetUnresolved). The decision codes
-// below are what the model and the operator see.
+// proxy can resolve, is not covered (see TargetUnresolved). That makes every IP-based
+// rule name-only behind a proxy, so the IP/CIDR allow rules are not trusted there: a name
+// only they admit is refused (TargetProxyIPScope); domain and url rules, the task scope's
+// domains and literal addresses keep working. The block rules, the denylist and the scope's
+// address filter are still judged on the local resolution only, behind a proxy (residual, #889). The decision
+// codes below are what the model and the operator see.
 
 // Decision codes. EgressBlocked and EgressNotAllowed come from db.EvaluateEgress.
 const (
@@ -52,6 +56,10 @@ const (
 	// TaskScopeDenied: outside ARTEX_SANDBOX=required mode, the authorised scope of the task the run is bound to
 	// (task_scope, #794) does not include the destination or a redirect hop. The reason is fixed.
 	TaskScopeDenied = "TASK_SCOPE_DENIED"
+	// TargetProxyIPScope: the request goes through a proxy (per-tool, recording, global or environment) and the only
+	// thing that admits the destination name is an IP-based rule: an IP/CIDR allow rule. A proxy resolves the name itself, so the address the rule judged is not the address
+	// that is reached; the call is refused instead of being treated as name-only (#889, GHSA-9v26). The reason is fixed.
+	TargetProxyIPScope = "TARGET_PROXY_IP_SCOPE"
 )
 
 // ErrPolicyRefused matches every *TargetError with errors.Is: a refusal by the egress target
@@ -63,6 +71,7 @@ const (
 	reasonSandboxScope    = "the task's sandbox egress scope does not allow this destination"
 	reasonTaskScope       = "the destination is outside the task's authorised scope (task_scope), which applies with ARTEX_SANDBOX=off too"
 	reasonSandboxMismatch = "the sandbox resolved the destination to an address the egress policy did not check for that name"
+	reasonProxyIPScope    = "the request goes through a proxy that resolves the destination name itself, so an IP-based allow rule or scope cannot be enforced for it; use a domain or url rule, a literal address, or no proxy"
 )
 
 const maxRedirectHops = 10 // net/http's default cap, re-implemented in CheckRedirect
@@ -571,12 +580,31 @@ func (g *TargetGuard) checkProxy(ctx context.Context, st *fetchState) error {
 	if d := db.EvaluateEgress(st.block, nil, &url.URL{Scheme: pu.Scheme, Host: net.JoinHostPort(host, portStr)}, ips); !d.Allowed {
 		return st.refuse(0, d.Code, d.Reason)
 	}
+	// The task's authorised scope applies to the proxy as it does in required mode, where the sandbox dialer resolves
+	// and checks the proxy address against the scope: a task-bound run outside required mode may reach only a proxy
+	// that its task_scope admits, and dials only the addresses the scope admits (an unreadable scope admits nothing).
+	st.loadScope(ctx)
+	if st.scope != nil {
+		pin, err := st.scope.AllowedAddrs(host, ips)
+		if err != nil {
+			return st.refuse(0, TaskScopeDenied, reasonTaskScope)
+		}
+		ips = pin
+	}
 	st.mu.Lock()
 	if _, done := st.checked[g.proxyKey]; !done { // the target itself on that key passed the stricter check
 		st.checked[g.proxyKey] = ips
 	}
 	st.mu.Unlock()
 	return nil
+}
+
+// loadScope resolves, once per fetch, the authorised scope a task-bound run obeys outside required mode (#794).
+func (st *fetchState) loadScope(ctx context.Context) {
+	if !st.scopeLoaded {
+		st.scope, _ = offModeScope(ctx)
+		st.scopeLoaded = true
+	}
 }
 
 func (st *fetchState) refuse(hop int, code, reason string) error {
@@ -728,6 +756,15 @@ func (g *TargetGuard) checkURL(ctx context.Context, st *fetchState, u *url.URL, 
 	if !d.Allowed {
 		return st.refuse(hop, d.Code, d.Reason)
 	}
+	_, notLiteral := netip.ParseAddr(host)
+	// A name that goes through a proxy is resolved again by the proxy: the address a rule judged is not the address
+	// reached, so an IP-based rule is name-only there. A literal is sent as is and stays enforceable. What only an
+	// IP/CIDR allow rule admits is refused (#889, GHSA-9v26). Domain and url rules, and the scope's domains, are
+	// name-based and keep working. The block rules and the denylist ran above, unchanged.
+	viaProxy := (g.hasProxy || envKey != "") && notLiteral != nil // a name, not a literal address
+	if viaProxy && d.AllowedIPs != nil {
+		return st.refuse(hop, TargetProxyIPScope, reasonProxyIPScope)
+	}
 	if d.AllowedIPs != nil {
 		// Allowed by IP/CIDR rules only: dial just the addresses those rules name.
 		var pin []netip.Addr
@@ -744,10 +781,7 @@ func (g *TargetGuard) checkURL(ctx context.Context, st *fetchState, u *url.URL, 
 	// The task's authorised scope, cumulative with the rules (#794): outside required mode a task-bound run reaches only
 	// a destination in its task_scope, and dials only the resolved addresses the scope admits (the same decision the
 	// required mode's sandbox policy makes; it applies there through the sandbox layers instead).
-	if !st.scopeLoaded {
-		st.scope, _ = offModeScope(ctx)
-		st.scopeLoaded = true
-	}
+	st.loadScope(ctx)
 	if st.scope != nil {
 		pin, err := st.scope.AllowedAddrs(host, ips)
 		if err != nil {
@@ -814,8 +848,9 @@ func (g *TargetGuard) CheckRedirect(req *http.Request, via []*http.Request) erro
 // the name (direct dials only). An address that was not checked is refused, except the
 // configured proxy and the environment proxy of the request being served, which are
 // dialled as given. Through ANY proxy (recording, per-tool, global, environment) only
-// the proxy address is dialled: the proxy re-resolves the name, so DNS rebinding and
-// IP-based allow rules are not enforced on that leg (residual).
+// the proxy address is dialled: the proxy re-resolves the name, so DNS rebinding is not
+// covered on that leg (residual for the block rules, the denylist and the scope's address
+// filter). An allow rule that only an IP can satisfy was refused in checkURL before any dial.
 func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (conn net.Conn, err error) {
 	// The transport dials on its own goroutine, where a panic would end the process.
 	defer func() {
