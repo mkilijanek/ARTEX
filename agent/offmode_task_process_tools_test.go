@@ -8,6 +8,8 @@ import (
 	"github.com/mkilijanek/Norma/agentcore"
 	"github.com/mkilijanek/Norma/permission"
 	actool "github.com/mkilijanek/Norma/tool"
+
+	"github.com/mkilijanek/artex/guard"
 )
 
 // #940 reintroduction guard. With ARTEX_SANDBOX=off the per-task group (taskToolEnv) only reaches Bash started with the
@@ -45,6 +47,9 @@ func TestOffModeTaskBoundSessionHoldsNoProcessTool(t *testing.T) {
 // offeredTools builds a session as a run of ctx gets it and returns the tool names its model is offered.
 func offeredTools(t *testing.T, ctx context.Context, tools []actool.CoreTool) []string {
 	t.Helper()
+	// Every run gets an intercept guard: a session without one holds no process tool at all (#968), and then neither
+	// the control nor the task-bound check would say anything about the task scope.
+	ctx = WithSessionGuard(ctx, guard.New().Hooks())
 	rec := &toolListRecorder{}
 	s, closeFn, err := newSession(ctx, agentcore.Options{Provider: rec, Tools: tools, NonStreaming: true, MaxTurns: 1, PermissionMode: permission.ModeBypass},
 		SessionInfo{Kind: "worker", ID: "w"})
