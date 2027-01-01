@@ -17,6 +17,7 @@ import (
 //   - Backspace removes the last character typed in the same call, and Ctrl-U kills
 //     the text typed in the same call (nothing else is followed: with nothing of this
 //     call on the line they would edit text the call does not contain);
+//   - Ctrl-C discards the line, so a line submitted after it is the empty line;
 //   - every other control byte or escape sequence (Tab completion, cursor keys,
 //     history recall, Ctrl-V/X/R/..., Esc, Alt-keys, bytes that are not UTF-8) makes
 //     the line unknowable: the call is refused when it types text as well, and when
@@ -191,6 +192,11 @@ func (t Terminal) Command() (string, error) {
 			} else {
 				editing = true // it would edit text this call does not contain
 			}
+		case r == 0x03:
+			// Ctrl-C discards the line: whatever editing came before, the line is empty and
+			// known again (the text typed before it is still matched, never dropped).
+			cur = cur[:0]
+			editing = false
 		case r == 0x15:
 			if len(cur) > 0 {
 				cur = cur[:0]
