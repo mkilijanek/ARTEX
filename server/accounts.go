@@ -71,6 +71,10 @@ type userClaims struct {
 // issueToken signs a 7-day HS256 session token for u.
 func (s *Server) issueToken(u *db.User) (string, error) {
 	id, tv := u.ID, u.TokenVersion
+	key, err := s.sessionKey()
+	if err != nil {
+		return "", err
+	}
 	now := time.Now()
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, userClaims{
 		UID: &id, TV: &tv,
@@ -79,7 +83,7 @@ func (s *Server) issueToken(u *db.User) (string, error) {
 			ExpiresAt: jwt.NewNumericDate(now.Add(jwtTTL)),
 			IssuedAt:  jwt.NewNumericDate(now),
 		},
-	}).SignedString(s.jwtKey)
+	}).SignedString(key)
 }
 
 // parseToken verifies the signature (HS256 only), the expiry and the shape of a session token as issueToken makes it
@@ -128,7 +132,13 @@ func (s *Server) authenticate(ctx context.Context, tok string) (*Principal, *aut
 	if tok == "" {
 		return nil, failUnauthorized
 	}
-	c, ok := parseToken(tok, s.jwtKey)
+	key, err := s.sessionKey()
+	if err != nil {
+		// The database half of the signing key cannot be read: nothing is verified (Q-WVW6 variant E).
+		logSessionKeyUnavailable(err)
+		return nil, failUnavailable
+	}
+	c, ok := parseToken(tok, key)
 	if !ok {
 		return nil, failTokenInvalid
 	}

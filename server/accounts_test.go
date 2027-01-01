@@ -371,10 +371,14 @@ func TestRoleComesFromTheRowNotTheToken(t *testing.T) {
 	g := newAcctRig(t)
 	id, _, _ := g.analystSession("gina")
 	u := g.userRow(id)
+	sk, err := g.s.sessionKey() // signed with the real (derived) key, so only the claims are what is forged
+	if err != nil {
+		t.Fatal(err)
+	}
 	forged, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub": u.Username, "uid": u.ID, "tv": u.TokenVersion, "role": "admin", "roles": []string{"admin"}, "admin": true,
 		"exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(),
-	}).SignedString(g.s.jwtKey)
+	}).SignedString(sk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,10 +427,14 @@ func TestLegacyAndMalformedTokens(t *testing.T) {
 		t.Fatalf("the administrator token is refused: %d", w.Code)
 	}
 	id, _, _ := g.analystSession("hank")
+	sk, err := g.s.sessionKey() // the real key: these tokens are refused for their claims, not for a wrong signature
+	if err != nil {
+		t.Fatal(err)
+	}
 	sign := func(c jwt.MapClaims) string {
 		c["iat"] = time.Now().Unix()
 		c["exp"] = time.Now().Add(time.Hour).Unix()
-		tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString(g.s.jwtKey)
+		tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString(sk)
 		if err != nil {
 			t.Fatal(err)
 		}

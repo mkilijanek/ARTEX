@@ -40,7 +40,27 @@ func signJWT(key []byte) (string, error) {
 			u = row
 		}
 	}
-	return (&Server{jwtKey: key}).issueToken(u)
+	s := &Server{jwtKey: key, secretSrc: fixedTestSecret}
+	if tokenDB != nil {
+		s = &Server{m: &Manager{pg: tokenDB}, jwtKey: key} // the same database secret as a server on testDSN
+	}
+	return s.issueToken(u)
+}
+
+// fixedTestSecret stands in for the database half of the session key in a test whose server has no database.
+func fixedTestSecret() ([]byte, error) { return []byte("test-database-secret-0123456789abcdef"), nil }
+
+// noDBServer is a server without a database whose session key is derived from key and fixedTestSecret.
+func noDBServer(key []byte) *Server { return &Server{jwtKey: key, secretSrc: fixedTestSecret} }
+
+// testSessionKey is the effective signing key of noDBServer(key).
+func testSessionKey(t *testing.T, key []byte) []byte {
+	t.Helper()
+	k, err := noDBServer(key).sessionKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
 }
 
 // signAdminJWT issues, with issueToken, a session token for the administrator row of s's own database.

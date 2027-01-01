@@ -36,9 +36,6 @@ const relayUser = "artex-relay"
 // for https://. An error fails the request; it never falls back to a direct connection.
 func (t *Traffic) recorderUpstream(*http.Request) (*url.URL, error) {
 	u := t.upstream.Load()
-	if u == blockedUpstream {
-		return nil, ErrUnusableUpstream
-	}
 	if u == nil || !strings.EqualFold(u.Scheme, "https") {
 		return u, nil
 	}

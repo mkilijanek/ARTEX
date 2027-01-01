@@ -68,6 +68,10 @@ type Forwarder struct {
 	// proxyTLS is the base TLS configuration for an https:// egress proxy: nil means the
 	// system roots. Only tests set it; there is no option that turns verification off.
 	proxyTLS *tls.Config
+	// direct, when set, replaces the upstream for CONNECT: only the recorder's
+	// guard leg sets it (upstream_guard.go), with a dial that checks every
+	// address. The tools' forwarder never has a direct route.
+	direct func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	mu           sync.Mutex
 	noUpstreamAt time.Time // when the missing upstream was last logged
@@ -422,6 +426,9 @@ func (f *Forwarder) tunnel(client, up net.Conn, pending []byte) {
 
 // dial opens a connection to target (host:port) through the current global proxy.
 func (f *Forwarder) dial(ctx context.Context, target string) (net.Conn, error) {
+	if f.direct != nil {
+		return f.direct(ctx, "tcp", target)
+	}
 	u, err := f.requireUpstream()
 	if err != nil {
 		return nil, err

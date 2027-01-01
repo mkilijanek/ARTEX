@@ -50,7 +50,9 @@ type Server struct {
 	sandboxMode   string
 
 	skillDir string // root directory for skill subdirectories
-	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key (config.BaseDir(), not dataDir)
+	jwtKey   []byte // the FILE half of the session key, from keyDir/jwt.key (config.BaseDir(), not dataDir). Never used to sign on its own: see sessionKey (Q-WVW6 variant E).
+	// secretSrc replaces the database read of the other half in tests only; New never sets it.
+	secretSrc func() ([]byte, error)
 
 	// the provider config main read from the environment once, before the secrets were removed
 	envLLM   agent.Config
