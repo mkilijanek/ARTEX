@@ -329,18 +329,23 @@ proxy's handling of target certificates, are unchanged.
   global proxy secrets and proxy tokens given as a user name.
 - **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
   saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
+  Otherwise the server still starts, logs an error, and refuses every request that depends on the proxy: captured
+  traffic, WebFetch, custom tools and tool egress through the forwarder. Nothing is sent directly and the value is
+  never dialled. The settings page shows the error; enter a valid value or clear the field. Before this release such a
+  value was ignored with capture on (targets were dialled directly).
   A bare `host:port` is refused too: `192.0.2.7:3128` must be written `http://192.0.2.7:3128` (or with `https://` or
   `socks5://`, whichever the proxy speaks); the server does not guess the scheme. The settings API never saved a value
-  without a scheme, so one can only come from a direct database edit or a restore.
-  Otherwise the server still starts, logs an error, and refuses every request
-  that depends on the proxy: captured traffic, WebFetch, custom tools and tool egress through the forwarder. Nothing
-  is sent directly and the value is never dialled. The settings page shows the error; enter a valid value or clear the
-  field. Before this release such a value was ignored with capture on (targets were dialled directly). Saving an LLM
-  profile or the LLM settings with a new proxy of that shape is refused; a value already stored is never changed
-  by saving the form back, and one without a usable scheme and host blocks saving that profile until it is corrected.
+  without a scheme, so one can only come from a direct database edit or a restore. With capture off, custom tools used
+  such a value with `http://` in front of it.
+  Saving an LLM profile or the LLM settings with a new proxy the global setting would refuse is refused; a value
+  already stored is never changed by saving the form back, and one without a usable scheme and host blocks saving that
+  profile until it is corrected.
   The same refusal applies when the setting cannot be **read** at startup (a database error): it is never taken as
   unset. The form shows `__masked__` with the same error, saving it back writes nothing, and the stored value is used
   again after a restart that can read it, or replaced when a new value is entered.
+  The web-search proxy follows the same rule: when it cannot be read or used, the search backends that use it are
+  disabled (the DeepSeek backend uses the LLM profile's route instead), the settings page shows the error, and saving
+  the shown value back writes nothing.
 - **No goal is marked met without a person** *(#967; #966, GHSA-592j-hmmj-89jw)*. Observed tool output is not
   trustworthy evidence on its own, so no automatic path sets a goal to `met`: every `prove_goal` call, with a fact or
   with a finding, waits for approval on the approvals page (tool `prove_goal`; a rejection, a timeout of 30 minutes, a

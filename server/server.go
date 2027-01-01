@@ -3921,14 +3921,13 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settingsPayload() map[string]any {
-	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
+	on, backend, braveKey, tavilyKey, _ := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // when off, still echo a sane default to the UI
 	}
 	shownProxy := traffic.MaskProxyUserinfo(s.m.GlobalProxy())
-	shownSearch := traffic.MaskProxyUserinfo(proxy)
 	payload := map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3937,7 +3936,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":       backend,
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         shownSearch,                 // dedicated egress proxy (http/https/socks5), empty = direct
+		"web_search_proxy":         s.shownWebSearchProxy(),     // dedicated egress proxy (http/https/socks5), empty = direct; credentials masked
+		"web_search_proxy_error":   s.m.WebSearchProxyError(),   // why searches through it are disabled, or ""
 		"global_proxy":             shownProxy,                  // global egress proxy (http/https/socks5) for server-side target traffic, not sandboxed task commands; empty = direct; credentials masked (GHSA-vh6w)
 		"global_proxy_error":       s.m.GlobalProxyError(),      // why requests through the global proxy are refused, or ""
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
@@ -3970,6 +3970,12 @@ func (s *Server) settingsPayload() map[string]any {
 		payload[k] = v
 	}
 	return payload
+}
+
+// shownWebSearchProxy is the web_search_proxy value GET /api/settings returns.
+func (s *Server) shownWebSearchProxy() string {
+	_, _, _, _, proxy := s.m.WebSearch()
+	return traffic.MaskProxyUserinfo(proxy) // credentials masked (GHSA-vh6w)
 }
 
 // notifyPublicBaseURL reads the external address used in push backlinks.
@@ -4246,8 +4252,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			req.WebSearchProxy = &p
-			// An unreadable stored value sent back as its placeholder stays as it is (web search stays disabled).
-			if p != "" && p == strings.TrimSpace(storedSearchProxy) && !traffic.ReadableProxyURL(p) {
+			// An unusable stored value sent back as shown stays as it is (web search stays disabled).
+			if p != "" && p == strings.TrimSpace(storedSearchProxy) && s.m.WebSearchProxyError() != "" {
 				req.WebSearchProxy = nil
 			}
 		}

@@ -483,7 +483,10 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingTavilyKey); ok {
 		m.tavilyKey = v
 	}
-	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
+	if v, ok, err := readWebSearchProxySetting(pg); err != nil {
+		log.Printf("[proxy] ERROR: reading the stored web search proxy failed: %v", err)
+		m.webSearchProxy = unreadWebSearchProxy
+	} else if ok {
 		m.webSearchProxy = v
 	}
 	// Global egress proxy (default: direct). When capture is on, feed it to the
@@ -518,6 +521,13 @@ const unreadGlobalProxy = "unread-global-proxy-setting"
 
 // readGlobalProxySetting reads the stored global proxy at startup; tests replace it to fail the read.
 var readGlobalProxySetting = func(pg *pgdb.DB) (string, bool, error) { return pg.GetSetting(settingGlobalProxy) }
+
+// unreadWebSearchProxy stands in for a stored web search proxy that could not be read, as
+// unreadGlobalProxy does for the global one.
+const unreadWebSearchProxy = "unread-web-search-proxy-setting"
+
+// readWebSearchProxySetting reads the stored web search proxy at startup; tests replace it to fail the read.
+var readWebSearchProxySetting = func(pg *pgdb.DB) (string, bool, error) { return pg.GetSetting(settingWebSearchProxy) }
 
 // TrafficEnabled reports whether traffic capture is on (default off). When off,
 // no proxy/traffic tools/prompt are injected into agents (nothing is recorded).
@@ -619,6 +629,15 @@ func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, proxy stri
 		backend = defaultWebSearchBackend
 	}
 	return m.webSearchOn, backend, m.braveKey, m.tavilyKey, m.webSearchProxy
+}
+
+// WebSearchProxyError says why the stored web search proxy cannot be used, or "".
+func (m *Manager) WebSearchProxyError() string {
+	_, _, _, _, proxy := m.WebSearch()
+	if p := strings.TrimSpace(proxy); p == "" || validWebSearchProxy(p) {
+		return ""
+	}
+	return "the stored web search proxy is unusable: search backends that use it are disabled until it is corrected or cleared in the settings"
 }
 
 // WebSearchOpts returns the config as the agent-package struct the server pushes
