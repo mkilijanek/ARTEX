@@ -431,18 +431,14 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
-			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
-				if taskID <= 0 {
-					return false, errors.New("archived traffic staging log is missing the task ID")
-				}
-				task, taskErr := pg.GetTask(taskID)
-				if taskErr != nil {
-					return false, taskErr
-				}
-				// Archived/permanently deleted tasks are hidden from GetTask. A
-				// restored task is visible and needs the staged traffic put back.
-				return task == nil, nil
+			err = tr.RecoverHostDeleteStages(func(archiveID, taskID int64) (bool, error) {
+				return trafficArchiveCommitted(pg, archiveID, taskID)
 			})
+			if traffic.OnlyRejectedStages(err) {
+				// Refused journals are left in place with their files; nothing was replayed from them.
+				log.Printf("[traffic] start-up recovery refused delete-staging journals: %v", err)
+				err = nil
+			}
 			if err != nil {
 				_ = tr.Close()
 				_ = pg.Close()

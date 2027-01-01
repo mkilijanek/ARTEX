@@ -386,7 +386,7 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if !wsAllowed(w, r, rel, false) {
+	if !wsAllowed(w, r, rel, false) || !wsWritable(w, rel) {
 		return
 	}
 	root, err := s.wsRoot()
@@ -434,7 +434,7 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if !wsAllowed(w, r, rel, false) {
+	if !wsAllowed(w, r, rel, false) || !wsWritable(w, rel) {
 		return
 	}
 	root, err := s.wsRoot()
@@ -461,7 +461,7 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if !wsAllowed(w, r, rel, false) {
+	if !wsAllowed(w, r, rel, false) || !wsWritable(w, rel) {
 		return
 	}
 	if p := principalOf(r); !p.IsAdmin() && wsTopLevel(rel) == rel {
@@ -540,7 +540,7 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if !wsAllowed(w, r, dirRel, false) {
+	if !wsAllowed(w, r, dirRel, false) || !wsWritable(w, dirRel) {
 		return
 	}
 	root, err := s.wsRoot()
@@ -568,6 +568,11 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	if len(files) == 0 {
 		writeErr(w, 400, "missing upload file (form field file)")
 		return
+	}
+	for _, hdr := range files { // a file name must not create an internal entry either (an upload "archives" into the root)
+		if !wsWritable(w, filepath.Join(dirRel, filepath.Base(hdr.Filename))) {
+			return
+		}
 	}
 	saved := 0
 	for _, hdr := range files {
@@ -656,6 +661,10 @@ func wsAllowed(w http.ResponseWriter, r *http.Request, rel string, allowRoot boo
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "This directory is not available", "code": "workspace_restricted"})
 		return false
 	}
+	if wsInternal(rel) {
+		wsRefuseInternal(w) // server state, not even for the administrator (see workspace_internal.go)
+		return false
+	}
 	if principalOf(r).IsAdmin() {
 		return true
 	}
@@ -669,7 +678,7 @@ func wsAllowed(w http.ResponseWriter, r *http.Request, rel string, allowRoot boo
 // wsVisible reports whether an entry of a listing may be shown: everything for the administrator; for an analyst, at
 // the root only the allowed directories (a file or a closed directory at the root is omitted).
 func wsVisible(r *http.Request, dirRel, name string, isDir bool) bool {
-	if wsTopLevel(dirRel) == "" && wsIsServerSecretDir(name) {
+	if (wsTopLevel(dirRel) == "" && wsIsServerSecretDir(name)) || wsInternal(filepath.Join(dirRel, name)) {
 		return false
 	}
 	if principalOf(r).IsAdmin() || wsTopLevel(dirRel) != "" {
