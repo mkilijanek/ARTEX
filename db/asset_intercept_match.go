@@ -3,8 +3,13 @@ package db
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
+
+	"github.com/mkilijanek/artex/ipembed"
+	"github.com/mkilijanek/artex/sandbox/ipmatch"
 )
 
 // Matching/enforcement layer for asset interception rules. asset_intercept.go only
@@ -45,7 +50,7 @@ func (r AssetInterceptRule) Reason() string {
 
 // matchOne checks whether a single enabled rule matches the given domain/IP/URL
 // candidates, and returns the concrete matched value.
-func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) {
+func matchOne(r AssetInterceptRule, domains, ips, urls []string, block bool) (string, bool) {
 	p := strings.TrimSpace(r.Pattern)
 	if p == "" {
 		return "", false
@@ -77,9 +82,19 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "fuzzy_ip":
+		// Parsed addresses, not substrings (GHSA-5m26): "::1" is every spelling of ::1
+		// and not 2001:db8::1. A block rule also tests every reading a resolver or
+		// tool may give the text (inet_aton forms) and every embedded IPv4 form;
+		// an allow rule only the address itself.
+		f, ok := ipmatch.ParseFuzzy(p)
+		if !ok {
+			return "", false
+		}
 		for _, ip := range ips {
-			if ip != "" && strings.Contains(ip, p) {
-				return ip, true
+			for _, a := range candidateAddrs(ip, block) {
+				if f.Match(a) {
+					return ip, true
+				}
 			}
 		}
 	case "fuzzy_url":
@@ -111,11 +126,49 @@ func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []s
 		if !r.Enabled {
 			continue
 		}
-		if v, ok := matchOne(r, domains, ips, urls); ok {
+		if v, ok := matchOne(r, domains, ips, urls, true); ok {
 			return r, v, true
 		}
 	}
 	return AssetInterceptRule{}, "", false
+}
+
+// matchAllowRules is MatchAssetInterceptRules for allow rules: an address is
+// compared in its own reading only, so an alternative spelling cannot widen an
+// allow rule.
+func matchAllowRules(rules []AssetInterceptRule, domains, ips, urls []string) bool {
+	for _, r := range rules {
+		if r.Enabled {
+			if _, ok := matchOne(r, domains, ips, urls, false); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// candidateAddrs returns the addresses an IP candidate as written may stand for:
+// its loose parse (brackets, zone, v4-mapped, decimal leading zeros) and, for a
+// block check, its inet_aton reading (octal/hex/short forms, what a resolver
+// dials) and every embedded IPv4 form.
+func candidateAddrs(s string, block bool) []netip.Addr {
+	var out []netip.Addr
+	if a, ok := ipmatch.ParseAddrLoose(s); ok {
+		out = append(out, a)
+	}
+	if !block {
+		return out
+	}
+	if c, ok := CanonicalEgressHost(strings.Trim(strings.TrimSpace(s), "[]")); ok {
+		if a, err := netip.ParseAddr(c); err == nil && !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	var forms []netip.Addr
+	for _, a := range out {
+		forms = append(forms, ipembed.Forms(a)...)
+	}
+	return forms
 }
 
 // interceptCandidates extracts a persisted asset's domain/IP/URL candidates for
@@ -195,7 +248,7 @@ func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
 	if hasEnabledRule(allowRules) {
-		if _, _, ok := MatchAssetInterceptRules(allowRules, domains, ips, urls); !ok {
+		if !matchAllowRules(allowRules, domains, ips, urls) {
 			return AssetGateDecision{Allowed: false, Reason: "Not in the task's allowed (whitelist) scope; testing is not permitted"}
 		}
 	}
