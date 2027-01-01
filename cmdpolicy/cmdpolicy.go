@@ -467,6 +467,7 @@ type lexer struct {
 	piped  bool // the command being read follows a |
 	b      *budget
 	docErr error // a heredoc body could not be decoded
+	arrays []int // parens depth of the open array literals name=( ... ) being read
 	// amemo memoizes arithVar per variable (0 unknown, 1 in progress, 2 safe, 3 tainted);
 	// it is dropped whenever a variable changes.
 	amemo   map[string]int8
@@ -505,8 +506,14 @@ func (l *lexer) endCmd(sep string) {
 		// and those of a conditional command or inside a block may not happen at all.
 		c.certain = l.kwNest == 0 && l.parens == 0 && !c.cond && sep != "|" && sep != "&"
 		l.cmds = append(l.cmds, c)
+		if len(l.arrays) > 0 {
+			l.checkArrayKeys(c)
+		}
 		l.checkEval(c)
 		l.applyAssignments(c)
+	}
+	if n := len(l.arrays); n > 0 && sep == ")" && l.arrays[n-1] == l.parens {
+		l.arrays = l.arrays[:n-1] // the array literal ended
 	}
 	l.cond = sep == "&&" || sep == "||" || sep == "|"
 	l.cur = simpleCmd{cond: l.cond}
@@ -1236,6 +1243,18 @@ func (l *lexer) braced(inner string, quoted bool, text string) (word, error) {
 	// subscript evaluated as arithmetic: the same rule as for a name position.
 	if err := l.subscriptRefs(inner); err != nil {
 		return nil, err
+	}
+	// ${!x}: the VALUE of x is taken as a variable name, subscript included.
+	if strings.HasPrefix(inner, "!") && isName(inner[1:]) {
+		if v := l.vars[inner[1:]]; v != nil {
+			bad := v.wild
+			for _, val := range v.vals {
+				bad = bad || !nameRe.MatchString(val)
+			}
+			if bad {
+				return nil, incomplete("${!%s} takes the value of %s as a variable name, and a subscript in it is evaluated as arithmetic", trunc(inner[1:]), trunc(inner[1:]))
+			}
+		}
 	}
 	// ${!name} names a variable: a subscripted name is evaluated as arithmetic.
 	if strings.HasPrefix(inner, "!") {
@@ -2668,6 +2687,22 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 		// fc -s re-runs an earlier line with a substitution, fc -e runs an edited one:
 		// the text that runs is not in this command.
 		r.fail(incomplete("fc re-runs earlier command lines"))
+	case base == "trap":
+		// trap [-p] ACTION SIGNAL...: the action is a command string that runs later in
+		// this shell; decode it as a script (an empty action or - is not one).
+		var ops []string
+		for _, a := range args {
+			if t, _, dyn := wordInfo(a); !dyn && (t == "-p" || t == "-l" || t == "--") {
+				continue
+			} else if dyn {
+				r.fail(incomplete("a trap action is only known at run time"))
+			} else {
+				ops = append(ops, t)
+			}
+		}
+		if len(ops) >= 2 && ops[0] != "" && ops[0] != "-" {
+			r.script(ops[0], depth+1)
+		}
 	case base == "compgen" || base == "complete" || base == "mapfile" || base == "readarray":
 		// -C runs a command (on a completion, or every N lines read).
 		for _, a := range args {
@@ -3761,6 +3796,14 @@ func (l *lexer) checkEval(c simpleCmd) {
 		}
 		break
 	}
+	prog0 := ""
+	if p < len(c.words) && !hasAlts(c.words[p]) && !hasDyn(c.words[p]) {
+		prog0 = plain(c.words[p])
+	}
+	if why := l.specialArith(c.words, p, prog0); why != "" {
+		refuse(why)
+		return
+	}
 	if p >= len(c.words) || hasAlts(c.words[p]) || hasDyn(c.words[p]) {
 		return
 	}
@@ -3933,6 +3976,7 @@ func (l *lexer) arrayAssign() {
 	}
 	if name := string(l.src[j+1 : e]); isName(name) {
 		l.assign(name, []string{string(Wild)}, false)
+		l.arrays = append(l.arrays, l.parens) // the words up to ) may be [key]=value
 	}
 }
 
@@ -3974,7 +4018,7 @@ func (l *lexer) runsChildShell(words []word) bool {
 		if i := strings.LastIndexByte(t, '/'); i >= 0 {
 			t = t[i+1:]
 		}
-		if shells[t] || t == "eval" {
+		if shells[t] || t == "eval" || t == "trap" {
 			return true
 		}
 	}
@@ -4178,4 +4222,81 @@ func (l *lexer) subscriptRefs(inner string) error {
 		i = end
 	}
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Array literals and variables whose assignment evaluates arithmetic
+
+// checkArrayKeys applies the subscript rule to the key of every [key]=value word of
+// an array literal name=( ... ): bash evaluates the key as arithmetic.
+func (l *lexer) checkArrayKeys(c simpleCmd) {
+	for _, w := range c.words {
+		if len(w) > MaxVarLen {
+			continue
+		}
+		for _, t := range l.wordTexts(w) {
+			if !strings.HasPrefix(t, "[") {
+				continue
+			}
+			depth, k := 0, -1
+			for i, r := range t {
+				if r == '[' {
+					depth++
+				} else if r == ']' {
+					if depth--; depth == 0 {
+						k = i
+						break
+					}
+				}
+			}
+			if k < 0 || !(strings.HasPrefix(t[k+1:], "=") || strings.HasPrefix(t[k+1:], "+=")) {
+				continue
+			}
+			if !literalSubscript(t[1:k]) && l.docErr == nil {
+				l.docErr = incomplete("a key of an array literal is evaluated as arithmetic and is not an integer literal")
+				return
+			}
+		}
+	}
+}
+
+// specialArith are variables whose assignment bash evaluates as arithmetic (run in
+// bash 5.2: OPTIND=$x, RANDOM=$x, declare SECONDS=$x, HISTCMD=$x, and through read,
+// printf -v, mapfile and for).
+var specialArith = map[string]bool{"OPTIND": true, "RANDOM": true, "SECONDS": true, "HISTCMD": true}
+
+var decimalRe = regexp.MustCompile(`^[0-9]+$`)
+
+// specialArith refuses an assignment of a value that is not an integer literal (or an
+// integer-valued expansion) to one of those variables, and their use as a name
+// operand (read RANDOM, printf -v OPTIND, for RANDOM in ...), other than declaring
+// them (local OPTIND).
+func (l *lexer) specialArith(words []word, p int, prog string) string {
+	const why = " assigns to a variable whose assignment bash evaluates as arithmetic"
+	for i, w := range words {
+		if len(w) > MaxVarLen {
+			continue
+		}
+		if name, val, ok := assignment(w); ok && specialArith[strings.TrimSuffix(name, "+")] {
+			if strings.HasSuffix(name, "+") || !(allNumeric(val) || (!hasDyn(val) && !hasAlts(val) && decimalRe.MatchString(plain(val)))) {
+				return name + why + " (a value that is not an integer literal)"
+			}
+			continue
+		}
+		for _, t := range l.wordTexts(w) {
+			name, val, has := strings.Cut(t, "=")
+			name = strings.TrimSuffix(name, "+")
+			if !specialArith[name] {
+				continue
+			}
+			switch {
+			case has && decimalRe.MatchString(val) && !strings.HasSuffix(strings.SplitN(t, "=", 2)[0], "+"):
+			case !has && i > p && (prog == "declare" || prog == "typeset" || prog == "local" || prog == "export" || prog == "readonly" || prog == "unset"):
+			case i < p:
+			default:
+				return name + why
+			}
+		}
+	}
+	return ""
 }

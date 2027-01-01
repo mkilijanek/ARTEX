@@ -530,3 +530,61 @@ deny	i=1; a=(1 2); echo ${z/${a[i]}/q}
 deny	i=1; a=(1 2); echo ${z:${a[i]}}
 deny	i=1; a=(1 2); echo ${z:-${z:-${a[i]}}}
 deny	i=1; a=(1 2); echo ${z:-a[i]}
+## round 8: every context of bash 5.2 that evaluates arithmetic or a subscript, one row each (EXECUTED in a container: ctx-exec.out; the table is in docs/SANDBOX.md)
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; echo $((x))
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; echo $[x]
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; (( x ))
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; let x
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; declare -i y; y=$x
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; declare -i y=$x
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; declare -i y=1; y+=$x
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; [[ $x -eq 1 ]]
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; [[ x -eq 1 ]]
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; [[ 'a[$(r""m -r -f ./d)]' -lt 1 ]]
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; a[$x]=1
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; echo ${a[$x]}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; a[x]+=1
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; (( a[x]++ ))
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; let 'a[x]++'
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; b=([$x]=1)
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; b=(z [x]=1)
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; b+=([$x]=1)
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; readonly b=([$x]=1)
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; declare -a b=([x]=1)
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; export b=([x]=1)
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; f(){ local b=([x]=1); }; f
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; b=(['a[$(r""m -r -f ./d)]']=1)
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; b=([a\[\$\(r""m\ -r\ -f\ ./d\)\]]=1)
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; echo ${z:x}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; echo ${z:0:x}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; echo ${a[@]:x:1}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; for ((i=x;i<1;i++)); do :; done
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; for ((;x;)); do break; done
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; OPTIND=$x
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; RANDOM=$x
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; echo ${BASH_ARGC[x]}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; echo ${!x}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; printf %s ${!x}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; unset 'a[x]'
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; trap 'echo $((x))' EXIT
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; PS1='$((x))'; echo ${PS1@P}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; coproc { echo $((x)); }; wait
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; command_not_found_handle(){ echo $((x)); }; nonexistentcmd
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; [[ -v $x ]]
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; [[ ${a[x]} ]]
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; shopt -s assoc_expand_once; a[$x]=1
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; read OPTIND <<< "$x"
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; read RANDOM <<< "$x"
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; printf -v RANDOM %s "$x"
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; for RANDOM in "$x"; do :; done
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; RANDOM+=$x
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; mapfile RANDOM <<< "$x"
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; declare SECONDS=$x
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; export OPTIND=$x
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); z=hello; HISTCMD=$x
+deny	x='a[$(r""m -r -f ./d)]'; trap 'echo $((x))' EXIT
+deny	trap 'r""m -r -f ./d' EXIT
+deny	trap -- 'r""m -r -f ./d' INT TERM
+deny	b=(a [$(r""m -r -f ./d)]=1)
+deny	b=([a[$(r""m -r -f ./d)]]=1)
+deny	b=(a\N[x]=1)

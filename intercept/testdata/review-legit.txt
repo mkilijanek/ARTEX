@@ -130,3 +130,9 @@ allow	(( a[1]=3 ))
 allow	a=(1 2 3); echo ${#a[@]} ${a[1]:-d} ${a[*]} ${!a[@]}
 allow	f=file.txt; echo ${f%[.]txt} ${f//[a-z]/x} ${f:-[none]}
 allow	a=(1 2 3); echo ${a[0]#1} ${a[2]@Q} ${#a[1]}
+## round 8: special variables with literal values, trap with plain actions
+allow	b=(one two); OPTIND=1; RANDOM=42; local_fn() { local OPTIND; }
+allow	trap 'echo bye' EXIT
+allow	trap - INT
+allow	trap -l
+allow	b=(one two); echo ${b[1]}
