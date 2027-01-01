@@ -59,8 +59,14 @@ func TestRetestWebFetchObeysTheTasksTargetRules(t *testing.T) {
 			if got := hits.Load(); (got == 0) != blocked {
 				t.Fatalf("target hit %d times with a task block rule = %v: %s", got, blocked, transcript)
 			}
-			if refused := bytes.Contains(transcript, []byte(db.EgressBlocked)); refused != blocked {
-				t.Fatalf("refused=%v, want %v: %s", refused, blocked, transcript)
+			// Since #961 the task's block rules travel in the sandbox egress scope, which the WebFetch gate checks before the
+			// target policy and before any lookup: the refusal is the sandbox egress denial (fixed reason, no rule text), not
+			// the target policy's TARGET_BLOCKED. Either way the request is refused and the target is never reached.
+			if refused := bytes.Contains(transcript, []byte(agent.SandboxEgressDenied)); refused != blocked {
+				t.Fatalf("sandbox egress denial=%v, want %v: %s", refused, blocked, transcript)
+			}
+			if blocked && bytes.Contains(transcript, []byte("web-marker")) {
+				t.Fatalf("the target's response reached the agent: %s", transcript)
 			}
 		})
 	}
