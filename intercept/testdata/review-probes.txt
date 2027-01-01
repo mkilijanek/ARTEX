@@ -655,4 +655,4 @@ deny	x='a[$(r""m -r -f ./d)]'; {test,-v} "$x"
 deny	x='a[$(r""m -r -f ./d)]'; ! {let,} x
 deny	x='a[$(r""m -r -f ./d)]'; declare {-i,w}; w=$x
 deny	x='a[$(r""m -r -f ./d)]'; typeset {-i,w}; w=$x
-deny	touch 'a[$(r""m -r -f d)]' -v; [ * ]
+deny	touch -- 'a[$(r""m -r -f d)]' -v; [ -[v] a* ]
