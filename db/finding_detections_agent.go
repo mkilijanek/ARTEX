@@ -184,3 +184,8 @@ func (d *DB) DetectionOtherTraffic(ctx context.Context, findingID int64) ([]Dete
 	}
 	return out, rows.Err()
 }
+
+// DetectionConversationPredicate is a SQL predicate that is true when the conversation aliased cv is the
+// conversation of a detection run. The server's scope binding uses it (it must not name the detection tables:
+// TestDetectionTablesAreNamedOnlyByTheirDatabaseLayer), so the table name stays in this layer.
+const DetectionConversationPredicate = `EXISTS (SELECT 1 FROM finding_detections d WHERE d.conversation_id = cv.id)`

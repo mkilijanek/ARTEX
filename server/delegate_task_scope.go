@@ -208,7 +208,7 @@ WITH c AS (
   WHERE cv.id = $1
     -- Retest and detection conversations open with a message of their own; a retest acts for its finding's task.
     AND NOT EXISTS (SELECT 1 FROM finding_retests r WHERE r.conversation_id = cv.id)
-    AND NOT EXISTS (SELECT 1 FROM finding_detections d WHERE d.conversation_id = cv.id)
+    AND NOT `+db.DetectionConversationPredicate+`
 ), e AS (
   SELECT id,
          COALESCE(
