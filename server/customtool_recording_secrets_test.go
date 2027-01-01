@@ -192,3 +192,49 @@ func TestHTTPToolStoredTaskCredentialsAreNotRecorded(t *testing.T) {
 		t.Fatalf("nothing was recorded: %q", all)
 	}
 }
+
+// The transport is built before the call is marked. If capture is switched off in between, the
+// transport still aims at the recorder; the call must not be sent unmarked (negative), while a
+// call through the operator's own proxy, or with capture on, is fine.
+func TestMarkRecordedCallNeverSendsUnprotectedToTheRecorder(t *testing.T) {
+	tr := recordingTraffic(t)
+	m := &Manager{traffic: tr, trafficOn: true}
+	s := &Server{m: m}
+	spec := httpExec{UseRecordingProxy: true}
+	transport, proxyStr, recording := s.httpProxyTransportTask(spec, 5)
+	if transport == nil || !recording || !m.isRecorderProxy(proxyStr) {
+		t.Fatalf("setup: transport=%v recording=%v proxy=%s", transport, recording, traffic.RedactProxyAddr(proxyStr))
+	}
+	// Capture off between the two reads: refused.
+	m.trafficOn = false
+	if end, err := s.markRecordedCall(5, transport, proxyStr, traffic.ToolCall{Secrets: []string{"s3cret-value-123"}}); err == nil {
+		end()
+		t.Fatal("a call aimed at the recorder was allowed without a mark")
+	}
+	// Capture on: marked, and the transport now carries the call marker.
+	m.trafficOn = true
+	end, err := s.markRecordedCall(5, transport, proxyStr, traffic.ToolCall{Secrets: []string{"s3cret-value-123"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end()
+	req, _ := http.NewRequest("GET", "http://target.example/", nil)
+	pu, err := transport.Proxy(req)
+	if err != nil || pu == nil || pu.User == nil {
+		t.Fatalf("the transport does not carry the call marker: %v %v", pu, err)
+	}
+	if p, _ := pu.User.Password(); strings.Count(p, ".") != 2 {
+		t.Fatalf("not a call marker: %d parts", strings.Count(p, ".")+1)
+	}
+	// The operator's global proxy with capture off records nothing: allowed, unmarked.
+	off := &Server{m: &Manager{traffic: tr, trafficOn: false, globalProxy: "http://proxy.example:3128"}}
+	tr2, proxy2, rec2 := off.httpProxyTransportTask(spec, 5)
+	if tr2 == nil || !rec2 || off.m.isRecorderProxy(proxy2) {
+		t.Fatalf("global proxy setup: %v %v %s", tr2, rec2, proxy2)
+	}
+	if end2, err := off.markRecordedCall(5, tr2, proxy2, traffic.ToolCall{}); err != nil {
+		t.Fatalf("a call through the global proxy was refused: %v", err)
+	} else {
+		end2()
+	}
+}
