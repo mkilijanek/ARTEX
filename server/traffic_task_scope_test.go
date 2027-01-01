@@ -92,7 +92,7 @@ func TestHTTPToolRecordingProxyAttributesTheTask(t *testing.T) {
 		path string
 		task int64
 	}{{"/task5", 5}, {"/none", 0}} {
-		transport, proxyStr := s.httpProxyTransportTask(httpExec{UseRecordingProxy: true}, c.task)
+		transport, proxyStr, _ := s.httpProxyTransportTask(httpExec{UseRecordingProxy: true}, c.task)
 		if transport == nil {
 			t.Fatal("no transport")
 		}
@@ -139,7 +139,7 @@ func TestHTTPToolRecordingProxyAttributesTheTask(t *testing.T) {
 	}
 
 	off := &Server{m: &Manager{traffic: tr, trafficOn: false}}
-	if _, proxyStr := off.httpProxyTransportTask(httpExec{UseRecordingProxy: true}, 5); strings.Contains(proxyStr, traffic.TaskProxyUser) {
+	if _, proxyStr, _ := off.httpProxyTransportTask(httpExec{UseRecordingProxy: true}, 5); strings.Contains(proxyStr, traffic.TaskProxyUser) {
 		t.Errorf("capture off: the marker leaked into %q", traffic.RedactProxyAddr(proxyStr))
 	}
 }
