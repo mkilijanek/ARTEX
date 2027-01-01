@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# verify-register-rc.sh: the "verify on the RC image" reachability checks of register rows P11–P17 (panel) and
-# W3–W7 (worker) in docs/release/v0.9.0m-residual-risk.md, run offline against given image refs.
+# verify-register-rc.sh: the "verify on the RC image" reachability checks of register rows P11–P17 and P19 (panel)
+# and W3–W7 (worker) in docs/release/v0.9.0m-residual-risk.md, run offline against given image refs.
 #
 # Usage:
 #   scripts/release/verify-register-rc.sh --panel <ref> --worker <ref> [--out <dir>] [--no-strace] [--pg-image <ref>]
@@ -37,6 +37,8 @@
 #             (--network container:<pg>), so both see only that namespace's loopback; the DSN uses a synthetic
 #             password. The panel check waits up to 120 s for :8787 to listen. If it never listens, an observed
 #             D-Bus process or socket is still FAIL; a clean result is then NOT_RUN.
+#   chrome    (panel) every Chromium build under $PLAYWRIGHT_BROWSERS_PATH (/opt/ms-playwright): chrome and
+#             chrome-headless-shell, each run once with --version as the image's default user
 #   probe     (panel, INFO only) in that running panel, one headless Chromium page on about:blank through the
 #             image's global Playwright module; reports any dbus-daemon or AT-SPI bus process that appears and the
 #             process chain that started it. It never changes a row verdict
@@ -53,6 +55,8 @@
 #            linker is FAIL). Linkage only: "no shipped component runs target-supplied SQL" stays a review item
 #   P15–P17  panel liblmdb: named absent; reverse dependencies and direct-linker owners within {bind9-libs}; no
 #            *.mdb file; dig/host/nslookup open no LMDB file
+#   P19      panel Chromium (GHSA-79rr-g767-49f9): at least one chrome and one chrome-headless-shell, and every
+#            one of them reports a version >= 157.0.8103.50 (CHROME_MIN); an unreadable version is FAIL
 #   W3, W4, W5–W7   as P11, P14, P15–P17 for the worker, with the sets {bind9-libs}, {libpython3.11-stdlib},
 #            {bind9-libs}
 # A row is NOT_RUN when any of its checks is NOT_RUN, FAIL when any is FAIL, PASS otherwise.
@@ -145,6 +149,26 @@ dbus_check() {
   echo "$inner (${up:-startup unknown})"
 }
 
+# P19: the first Chromium build with the fix of GHSA-79rr-g767-49f9
+CHROME_MIN=157.0.8103.50
+# version_ge a b: a >= b for dotted numeric versions
+version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | head -1)" = "$2" ]; }
+
+chrome_check() { # role -> "STATUS reason" from $OUT/<role>.chrome.txt (lines: CHROME <kind> <path> <version|->)
+  local f="$OUT/$1.chrome.txt" kind path ver n=0 bad="" ok="" k
+  grep -q '^CHROME-SCAN-DONE' "$f" 2>/dev/null || { echo "NOT_RUN the Chromium version scan did not finish"; return; }
+  while read -r _ kind path ver; do
+    n=$((n + 1))
+    if [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_ge "$ver" "$CHROME_MIN"; then ok="$ok $kind=$ver"
+    else bad="$bad $path:${ver:--}"; fi
+  done < <(grep '^CHROME ' "$f")
+  for k in chrome chrome-headless-shell; do
+    grep -q "^CHROME $k " "$f" || bad="$bad $k:absent"
+  done
+  if [ -n "$bad" ]; then echo "FAIL Chromium below $CHROME_MIN, unreadable or absent:$bad"
+  else echo "PASS $n Chromium binaries >= $CHROME_MIN:$ok"; fi
+}
+
 P_XML="bind9-libs shared-mime-info libllvm15"
 # P14: the panel's Python 3.12 comes from the python:3.12-slim base under /usr/local, without a dpkg owner
 P14_PINNED="/usr/local/lib/python3.12/lib-dynload/_sqlite3.cpython-312-x86_64-linux-gnu.so"
@@ -160,8 +184,9 @@ if [ "$PANEL_OK" = 1 ]; then
   row P14 panel "${a[@]}" "NOTE linkage only; \"no shipped component runs target-supplied SQL\" is a review item, not machine-checked"
   mapfile -t a < <(lib_rows panel liblmdb0 liblmdb.so.0 "bind9-libs")
   row P15–P17 panel "$(chk "$pf" named)" "${a[@]}" "$(chk "$pf" mdb)" "$(dns_check panel lmdb)"
-elif [ -n "$PANEL" ]; then for id in P11 P12–P13 P14 P15–P17; do row "$id" panel "NOT_RUN image $PANEL not present"; done
-else for id in P11 P12–P13 P14 P15–P17; do row "$id" panel "NOT_RUN not requested (no --panel)"; done; fi
+  row P19 panel "$(chrome_check panel)"
+elif [ -n "$PANEL" ]; then for id in P11 P12–P13 P14 P15–P17 P19; do row "$id" panel "NOT_RUN image $PANEL not present"; done
+else for id in P11 P12–P13 P14 P15–P17 P19; do row "$id" panel "NOT_RUN not requested (no --panel)"; done; fi
 if [ "$WORKER_OK" = 1 ]; then
   wf="$OUT/worker.static.txt"
   mapfile -t a < <(lib_rows worker libxml2 libxml2.so.2 "bind9-libs")
@@ -526,6 +551,18 @@ const bus = (x) => /dbus|at-spi/i.test(x.comm) || /dbus-daemon|at-spi-bus-launch
 })();
 JS
 
+cat >"$SCR/chrome.sh" <<'SH'
+# P19: the version of every Chromium build of the image, as the default user. A binary that does not answer
+# gets "-" (FAIL in chrome_check); CHROME-SCAN-DONE marks a finished scan.
+b="${PLAYWRIGHT_BROWSERS_PATH:-/opt/ms-playwright}"
+for p in "$b"/chromium-*/chrome-linux*/chrome "$b"/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell; do
+  [ -f "$p" ] || continue
+  v="$(timeout -k 5 30 "$p" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+  echo "CHROME $(basename "$p") $p ${v:--}"
+done
+echo "CHROME-SCAN-DONE $b"
+SH
+
 cat >"$SCR/dbus.sh" <<'SH'
 #!/bin/sh
 # in-container (docker exec into the image started with its default entrypoint): D-Bus presence
@@ -566,6 +603,10 @@ check_image() { # role ref
   grep -E '^(LINK|COPY|ELF-)' "$ev.static.txt" >"$ev.links.txt" || true
   docker run --rm --network none --pull never -v "$SCR:/mnt/v:ro" --entrypoint sh "$ref" /mnt/v/static.sh dns "$DNS_PORT" \
     >"$ev.dns.txt" 2>&1 || echo "dns run exit $?" >>"$ev.dns.txt"
+  if [ "$role" = panel ]; then
+    docker run --rm --network none --pull never -v "$SCR:/mnt/v:ro" --entrypoint sh "$ref" /mnt/v/chrome.sh \
+      >"$ev.chrome.txt" 2>&1 || echo "chrome run exit $?" >>"$ev.chrome.txt"
+  fi
 
   # default entrypoint and command, no mount; poll every 2 s, up to 60 times (120 s), for the panel's :8787
   # listener (0x2253); the worker counts as started once it has run for 10 s

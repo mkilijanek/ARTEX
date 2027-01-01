@@ -357,6 +357,8 @@ approvals, `TargetGuard` for Core HTTP) and gives up the ones that do. Behavior 
 stdio MCP, interactive shell, unconfined file tools, local script tools) must stay behind the mode check. "The model
 refused" is not isolation in any mode: a refusal is model output, which is untrusted by section 1.3.
 
+**LAB residual, open for the owner (not accepted by this document).** LAB does not isolate tools from the server's secrets or privileges. Tools running in LAB can read the Compose secrets that are present in the environment of PID 1 / `start.sh`; tools running as root are not contained, so LAB is not a protection against tools running as root. This paragraph applies to LAB only and does not change the secure mode or `required`. Passing secrets as files instead of environment variables is a separate follow-up after v0.9.0m (#981).
+
 ## 7. Non-goals
 
 - Protection against a hypervisor, kernel or CPU side-channel vulnerability. Kata reduces the class; it does not remove it. Nothing in this ADR measures that reduction (no KVM run, no escape test).

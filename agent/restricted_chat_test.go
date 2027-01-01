@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"github.com/mkilijanek/artex/guard"
 	"iter"
 	"slices"
 	"sort"
@@ -116,7 +117,9 @@ func TestRestrictedProfileToolListIsExactlyTheAllowList(t *testing.T) {
 	// Positive control: an ordinary chat key in the same harness gets the shell, the file tools and WebFetch, and the
 	// visibility hook's tools.
 	ord := &toolListRecorder{}
-	if _, err := NewChatAgent(ord, "fixture", t.TempDir(), nil, 100000).Chat(t.Context(), "assistant", "conv-ordinary", "hello", 2, 0, false, nil); err != nil {
+	ordinary := NewChatAgent(ord, "fixture", t.TempDir(), nil, 100000)
+	ordinary.SetGuard(guard.New()) // as server.go does for every conversation (#842)
+	if _, err := ordinary.Chat(t.Context(), "assistant", "conv-ordinary", "hello", 2, 0, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	have := ord.first(t)
