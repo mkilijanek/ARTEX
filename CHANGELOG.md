@@ -13,7 +13,8 @@ All notable changes to this project are documented in this file. The format is b
   environment proxies are dialled as before. If the interfaces cannot be read, every fetch is refused
   (`TARGET_POLICY_UNAVAILABLE`). There is no setting, variable or API that turns it off. Tests name the one listener
   they use (`agent.AllowLocalForTest`, exact address and port, effective only in a test binary); a guard test fails if
-  production code references it. The LLM endpoint guard does not use this list: a model server on loopback or the LAN
+  production code references it. The typed proxy of the web-search Test button is checked against the same list. The
+  LLM endpoint guard does not use this list: a model server on loopback or the LAN
   (such as a local Ollama) stays allowed on every port that is not ARTEX's own.
 - **Docker host gateways.** Before it creates a task's egress proxy the runner lists the Docker networks and adds the
   gateway address of each (the host's own address on that bridge, where published ports and host services answer) to

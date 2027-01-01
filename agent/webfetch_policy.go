@@ -416,7 +416,8 @@ func buildDenylist(ctx context.Context, cp ControlPlane, ri RunInfo) (*denylist,
 
 // ---------- panel never-list ----------
 
-// panelDenylist is what a panel tool (WebFetch, the custom http tool) is checked against: the
+// panelDenylist is what a panel tool (WebFetch, the custom http tool) and ControlPlaneDenied (the
+// web-search Test proxy) are checked against: the
 // control-plane denylist plus the panel's never-list, every port of loopback, the panel's own
 // interface subnets and the sandbox never-list (GHSA-x658-jhf8-jxvx). It is a type of its own
 // so that the LLM endpoint guard, which must reach a loopback or LAN model server, cannot
