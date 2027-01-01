@@ -176,7 +176,9 @@ func TestPauseOffModeEndsTheTasksEscapedToolProcesses(t *testing.T) {
 
 	e := NewEngine(nil)
 	e.SetSandbox(nil, sandbox.ModeOff, "")
-	e.Pause("101", agent.AbortPausedByUser)
+	if got := e.Pause("101", agent.AbortPausedByUser); got.State != StopConfirmed {
+		t.Errorf("Pause reported %+v after the group scan found nothing left, want confirmed", got)
+	}
 
 	if bad := waitSleepers(t, a, false, 10*time.Second); len(bad) > 0 {
 		t.Errorf("processes of the paused task are still running after Pause: sleep %v", bad)
@@ -239,3 +241,26 @@ func TestToolCannotDropItsTaskGroup(t *testing.T) {
 		t.Fatalf("output %q, want the task group kept and setgroups refused", out)
 	}
 }
+
+// The Pause/spawn race (#940): a task process that keeps forking escapers while Pause runs. The kill signals in rounds
+// until a scan finds none, so the forker and every sleeper it made are gone when Pause returns confirmed, and no
+// process survives to show up later.
+func TestPauseOffModeEndsAProcessThatKeepsForking(t *testing.T) {
+	iso := realChainIsolation(t)
+	q := " </dev/null >/dev/null 2>&1"
+	spawnTool(t, iso, "303", "setsid bash -c 'n=0; while [ $n -lt 400 ]; do setsid sleep "+strconv.Itoa(34000)+q+" & n=$((n+1)); sleep 0.01; done'"+q+" &")
+	time.Sleep(300 * time.Millisecond) // the forker is mid-loop
+	e := NewEngine(nil)
+	e.SetSandbox(nil, sandbox.ModeOff, "")
+	got := e.Pause("303", agent.AbortPausedByUser)
+	if got.State != StopConfirmed {
+		t.Fatalf("Pause reported %+v for a forking task", got)
+	}
+	time.Sleep(500 * time.Millisecond) // a survivor of the last scan would have forked more by now
+	if bad := waitSleepers(t, []int{34000}, false, 5*time.Second); len(bad) > 0 {
+		t.Errorf("sleepers of the forking task survive Pause")
+	}
+}
+
+// Processes that cannot be ended are reported, never hidden: a task process in uninterruptible state cannot be
+// simulated in a container, so the report path is driven by a killer that leaves the processes (see TestToolStopStates).

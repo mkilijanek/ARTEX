@@ -192,19 +192,20 @@ func (e *Engine) SetSandbox(client SandboxClient, mode, dataDir string) {
 	e.sandboxDataDir = dataDir
 }
 
-func (e *Engine) killSandboxTask(taskID string) {
+func (e *Engine) killSandboxTask(taskID string) ToolStop {
 	if e.sandboxMode == sandbox.ModeOff {
-		e.killOffModeTask(taskID) // #940: no runner sandbox to kill; end the task's escaped tool processes
-		return
+		return e.killOffModeTask(taskID) // #940: no runner sandbox to kill; end the task's escaped tool processes
 	}
+	na := ToolStop{State: StopNotApplicable}
 	if e.sandboxClient == nil || e.sandboxMode != sandbox.ModeRequired {
-		return
+		return na
 	}
 	kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := e.sandboxClient.Kill(kctx, taskID); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
 		log.Printf("[sandbox] kill task %s: %v", taskID, err)
 	}
+	return na // the runner ends the worker container; the required mode's guarantees are unchanged and claim nothing here
 }
 
 func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Context {
@@ -220,10 +221,13 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Con
 
 // Pause stops a task: marks it paused AND cancels any in-flight planner/worker run
 // for it (a long worker.Execute would otherwise keep going until it finishes).
-func (e *Engine) Pause(taskID string, cause error) {
+//
+// It returns what is known about the processes the task's tools left running (ToolStop); callers that report the
+// pause to a person or an API pass it on and never present a StopNotConfirmed or StopBestEffort stop as complete.
+func (e *Engine) Pause(taskID string, cause error) ToolStop {
 	e.paused.Store(taskID, true)
 	e.cancelExec(taskID, cause)
-	e.killSandboxTask(taskID)
+	return e.killSandboxTask(taskID)
 }
 
 // BeginDelete installs an execution barrier before task data/files are removed.

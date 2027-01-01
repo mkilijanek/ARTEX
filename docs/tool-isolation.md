@@ -108,9 +108,31 @@ processes are not touched. A failure (for example an unreadable `/proc`) or proc
 logged (`[sandbox] off mode: end the tool processes of task ...`) and recorded on the task's activity. With
 `ARTEX_SANDBOX=required` the runner ends the task's worker container instead.
 
-Not marked, and so ended only by the kill points above: MCP stdio servers and custom script tools (their root stage
-starts with the server's environment, not the task's), and a process a task's tool hands work to over IPC (another
-task's or an MCP server's process).
+What a task-bound run may start with `ARTEX_SANDBOX=off`: since #794 a run bound to a task (its worker, planner and
+main agent, and every finding retest) is **not offered any tool that starts a process on the server**: Bash, the
+interactive shell, the SDK's background tools (Monitor, TaskOutput, TaskStop, TaskList), command and script custom
+tools and stdio MCP servers are withheld at session assembly and refused again per call. Such a run therefore starts
+no process at all outside `ARTEX_SANDBOX=required`, so the group above is defence in depth: it covers the day that
+restriction is relaxed, and `TestOffModeTaskBoundSessionHoldsNoProcessTool` fails if a process tool is offered to a
+task-bound run again. MCP stdio servers and custom script tools are not given the group (their root stage starts with
+the server's environment, not the task's) and must not be given to a task-bound run without adding it.
+
+**What Pause, Stop and delete report.** The outcome is in the log (`[sandbox] off mode: tool processes of task ...`),
+in the task's activity, and in the pause response of the API (`tool_stop.state`, `tool_stop.detail`):
+
+| state | meaning |
+|---|---|
+| `confirmed` | tool isolation is on and a scan by the task's group, after the kill rounds, found nothing left |
+| `not_confirmed` | processes may still run: some were left after the last round, the scan or the helper failed or timed out, or check C13 failed (groups not mapped). The task is still paused; the activity row is an error |
+| `best_effort` | tool isolation is off (LAB): marked processes were ended, but a process with a cleared environment is not found, so this is never `confirmed` |
+| `not_applicable` | `ARTEX_SANDBOX=required`: the runner ends the worker container; nothing is claimed here |
+
+Pause never reports `confirmed` for a stop it could not verify.
+
+**Rootless engines and `userns-remap` (check C13).** The task groups (gid 1000000000-2999999999) are not mapped there.
+A tagged tool shell then fails at `setpriv` and never runs without its group (fail closed); the isolation status shows
+`degraded` with reason C13, and Pause and Stop report `not_confirmed` with that reason. Run the container without a
+user namespace remap (the shipped Compose file does) to get `confirmed`.
 
 With tool isolation off (`unavailable` or `disabled`; tools then run only in administrator sessions of the LAB mode),
 tools run as the server user and carry no group. Pause and Stop are then **best effort**: they end the server user's

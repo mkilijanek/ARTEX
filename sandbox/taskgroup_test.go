@@ -314,14 +314,17 @@ func TestActivateUnmappedTaskGroupsDegrade(t *testing.T) {
 	if v := iso.View(); v.Status != Degraded || !iso.On() || !strings.Contains(v.Reason, "C13") {
 		t.Fatalf("view %+v, want degraded by C13 with isolation on", v)
 	}
+	if !iso.TaskGroupsUnmapped() {
+		t.Fatal("C13 failed but TaskGroupsUnmapped is false: a stop would be reported as confirmed")
+	}
 	// a mapped namespace passes
 	e = newActEnv(t)
 	if iso, err = Activate(t.Context(), e.cfg); err != nil {
 		t.Fatal(err)
 	}
 	iso.CheckTaskGroups()
-	if v := iso.View(); v.Status != Enforced {
-		t.Fatalf("mapped: view %+v, want enforced", v)
+	if v := iso.View(); v.Status != Enforced || iso.TaskGroupsUnmapped() {
+		t.Fatalf("mapped: view %+v unmapped=%v, want enforced", v, iso.TaskGroupsUnmapped())
 	}
 }
 

@@ -224,7 +224,7 @@ func taskGroupsMapped(procRoot string) (CheckResult, bool) {
 	if err == nil && gidRangeMapped(data, TaskGIDBase, RetestGIDBase+TaskGIDSpan) {
 		return CheckResult{}, false
 	}
-	return CheckResult{ID: "C13", Detail: "the per-task groups (gid 1000000000-2999999999) are not mapped in this user namespace: tool shells of tasks cannot start, and Pause could not find their processes", Degrades: true}, true
+	return CheckResult{ID: "C13", Detail: "the per-task groups (gid 1000000000-2999999999) are not mapped in this user namespace: a task's tool shell cannot start here (setpriv refuses the group; it never runs without it), and a stop of a task's tool processes cannot be confirmed", Degrades: true}, true
 }
 
 // gidRangeMapped reports whether [lo, hi) is covered by the inside ranges of a uid_map/gid_map text.

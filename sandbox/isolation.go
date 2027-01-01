@@ -54,7 +54,10 @@ type Isolation struct {
 	lab    bool // EnvAdminLab=1, read once at activation (deployment.go)
 	leases *Leases
 	killer Killer
-	logf   func(string, ...any)
+	// groupsUnmapped is set by CheckTaskGroups (C13): the task groups cannot exist in this user namespace, so a stop
+	// by group can never be confirmed (#940).
+	groupsUnmapped atomic.Bool
+	logf           func(string, ...any)
 
 	permsIn   PermsInput
 	permsSeen string // the problems of the last pass, to log a change only
@@ -824,7 +827,12 @@ func (i *Isolation) CheckTaskGroups() {
 		return
 	}
 	if c, bad := taskGroupsMapped(i.layout.ProcRoot); bad {
+		i.groupsUnmapped.Store(true)
 		i.setCheck(c)
 		i.logf("[isolation] %s: %s", c.ID, c.Detail)
 	}
 }
+
+// TaskGroupsUnmapped reports that check C13 failed: the task groups cannot be mapped here, so no stop of a task's
+// tool processes by group can be confirmed (#940).
+func (i *Isolation) TaskGroupsUnmapped() bool { return i != nil && i.groupsUnmapped.Load() }

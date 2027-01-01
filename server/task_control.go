@@ -19,6 +19,10 @@ type taskControlResult struct {
 	Paused bool   `json:"paused"`
 	Queued bool   `json:"queued"`
 	Status string `json:"status"`
+	// ToolStop is set for a pause: whether the processes the task's tools left running were confirmed ended (#940).
+	// Paused is true either way (the task will not continue); a state other than confirmed or not_applicable means
+	// processes may still run.
+	ToolStop *ToolStop `json:"tool_stop,omitempty"`
 }
 
 type intentControlResult struct {
@@ -122,7 +126,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if pauseCause == nil {
 			pauseCause = agent.AbortPausedByUser
 		}
-		s.engine.Pause(t.ID, pauseCause)
+		stop := s.engine.Pause(t.ID, pauseCause)
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
 			if !wasEnginePaused && !wasQueued {
 				s.engine.Resume(t)
@@ -133,7 +137,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		// after the persistent pause commits, so a failed control request is fully
 		// compensated and does not lose an otherwise valid conversation turn.
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
-		out.Paused, out.Status = true, "paused"
+		out.Paused, out.Status, out.ToolStop = true, "paused", &stop
 		go s.reconcileConcurrency()
 	case "resume":
 		queued, err := s.admitPausedTask(t)
