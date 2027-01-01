@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"mime"
 	"net/url"
 	"strings"
 	"time"
@@ -24,6 +25,10 @@ type ExternalExchange struct {
 	RequestBody     string            `json:"requestBody"`
 	ResponseHeaders map[string]string `json:"responseHeaders"`
 	ResponseBody    string            `json:"responseBody"`
+
+	// reqLen and respLen are the sizes of the bodies as captured, set by RedactExternal when it
+	// replaces a body: the stored exchange keeps its real sizes (metadata) whatever is stored.
+	reqLen, respLen int
 }
 
 // RecordExternalForTask is RecordExternal attributed to taskID, so the
@@ -70,11 +75,96 @@ func RedactExternal(e ExternalExchange, secrets ...string) ExternalExchange {
 		return out
 	}
 	e.URL = scrubWith(e.URL, "ARTEX-REDACTED") // stays a parseable URL
+	e.URL = redactExternalURL(e.URL)
 	e.RequestHeaders = headers(e.RequestHeaders)
 	e.ResponseHeaders = headers(e.ResponseHeaders)
 	e.RequestBody = scrub(e.RequestBody)
 	e.ResponseBody = scrub(e.ResponseBody)
+
+	// Bodies (#915): a browser tab submits the operator's own logins and third parties'. The
+	// request body keeps its password-like form fields and JSON keys out of the store and the
+	// index; one that cannot be redacted with certainty (another content type, multipart,
+	// binary, cut by the extension, invalid or ambiguous JSON) is not stored, only its
+	// metadata is. A response body is redacted the same way when it is a form or JSON
+	// document; any other response (HTML, scripts, plain text) is stored as captured.
+	if e.RequestBody != "" {
+		e.reqLen = len(e.RequestBody)
+		e.RequestBody = redactExternalBody(e.RequestBody, headerValue(e.RequestHeaders, "content-type"), true)
+	}
+	if e.ResponseBody != "" {
+		e.respLen = len(e.ResponseBody)
+		e.ResponseBody = redactExternalBody(e.ResponseBody, headerValue(e.ResponseHeaders, "content-type"), false)
+	}
 	return e
+}
+
+// extensionTruncated marks a body the extension or the ingest cut short.
+var extensionTruncated = []string{"[truncated by extension]", "[truncated by ingest]"}
+
+func bodyTruncated(body string) bool {
+	for _, m := range extensionTruncated {
+		if strings.HasSuffix(strings.TrimSpace(body), m) {
+			return true
+		}
+	}
+	return false
+}
+
+// headerValue is the value of a header whatever the case of its name.
+func headerValue(h map[string]string, name string) string {
+	for k, v := range h {
+		if strings.EqualFold(strings.TrimSpace(k), name) {
+			return v
+		}
+	}
+	return ""
+}
+
+// redactExternalURL removes userinfo and credential-named query values from a captured URL. A
+// query that cannot be read with certainty is dropped.
+func redactExternalURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw // recordExternal refuses an unparseable URL
+	}
+	if u.User != nil {
+		u.User = url.User("REDACTED")
+	}
+	u.Fragment, u.RawFragment = "", ""
+	if u.RawQuery != "" {
+		q, ok := RedactForm(u.RawQuery)
+		if !ok {
+			q = ""
+		}
+		u.RawQuery = q
+	}
+	return u.String()
+}
+
+// redactExternalBody returns the body to store. request bodies that are not a form or JSON
+// document are never stored; response bodies that are not are kept.
+func redactExternalBody(body, contentType string, request bool) string {
+	if !bodyTruncated(body) {
+		if out, ok := RedactBody([]byte(body), contentType); ok {
+			return string(out)
+		}
+	}
+	if !request {
+		mt, _, err := mime.ParseMediaType(contentType)
+		structured := err == nil && (mt == "application/json" || strings.HasSuffix(mt, "+json") || mt == "application/x-www-form-urlencoded")
+		if !structured && !bodyTruncated(body) {
+			return body
+		}
+	}
+	return bodyNotStored
+}
+
+// sizeOr is the captured size of a body RedactExternal replaced, else its length.
+func sizeOr(captured int, body string) int {
+	if captured > 0 {
+		return captured
+	}
+	return len(body)
 }
 
 // RecordExternal stores an externally captured exchange through the same
@@ -103,7 +193,7 @@ func (t *Traffic) recordExternal(e ExternalExchange, taskID int64) error {
 	host := u.Hostname()
 	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, u.RequestURI(), "HTTP/1.1", headerLines(toHeaderMap(singleLineHeaders(e.RequestHeaders)))))
 	respHead := sanitizeResponseHead(fmt.Sprintf("HTTP %d\n%s", status, headerLines(toHeaderMap(e.ResponseHeaders))))
-	respCT := e.ResponseHeaders["content-type"]
+	respCT := headerValue(e.ResponseHeaders, "content-type")
 
 	if t.dropForMaintenance() {
 		return errors.New("traffic store maintenance in progress: this exchange was not recorded")
@@ -112,12 +202,12 @@ func (t *Traffic) recordExternal(e ExternalExchange, taskID int64) error {
 	defer t.wmu.Unlock()
 
 	// Bodies are spilled before the transaction opens, matching record().
-	reqB := t.spill([]byte(e.RequestBody), e.RequestHeaders["content-type"])
+	reqB := t.spill([]byte(e.RequestBody), headerValue(e.RequestHeaders, "content-type"))
 	respB := t.spill([]byte(e.ResponseBody), respCT)
 
 	now := exchangeClock()
 
-	if err := t.insertExchange(now, taskID, host, method, db.TemplatePath(u.EscapedPath()), u.String(), status, respCT, len(e.RequestBody), len(e.ResponseBody), reqHead, reqB, respHead, respB); err != nil {
+	if err := t.insertExchange(now, taskID, host, method, db.TemplatePath(u.EscapedPath()), u.String(), status, respCT, sizeOr(e.reqLen, e.RequestBody), sizeOr(e.respLen, e.ResponseBody), reqHead, reqB, respHead, respB); err != nil {
 		log.Printf("[traffic] failed to ingest %s: %v", u.String(), err)
 		return err
 	}

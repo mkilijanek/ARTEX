@@ -445,7 +445,16 @@ proxy's handling of target certificates, are unchanged.
   - keeps only exchanges whose host is in the task's scope (`task_scope`, by name or CIDR) and never ARTEX's own
     origin; the rest is counted as `rejected`. A task without scope rows accepts nothing;
   - replaces `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` values, and the caller's own ARTEX
-    token wherever it appears, with `[REDACTED by ARTEX ingest]`. Password fields in form bodies are not redacted.
+    token wherever it appears, with `[REDACTED by ARTEX ingest]`;
+  - removes password-like fields before anything is stored or indexed (#915): URL userinfo; the value of every
+    query parameter, form field and JSON key whose name is a credential name (the list the chat bridge masking uses:
+    password, passwd, token, secret, api key, authorization, ...), in the URL and in request bodies, and in response
+    bodies that are a form or a JSON document. A **request** body that cannot be redacted with certainty (another
+    content type or none, multipart, binary, cut short by the extension, invalid or ambiguous JSON, a form with `;`
+    separators) is not stored: the exchange keeps its metadata (method, host, path, status, sizes, content type) and
+    the body reads `[body not stored by ARTEX: ...]`. Other **response** bodies (HTML, scripts, plain text) are stored
+    as captured, so a page that shows a secret is still stored. Rows stored before the upgrade are not rewritten (no
+    migration).
   The extension itself captures only the tab's host at Start (with subdomains) and the hosts listed in its popup.
 
 ## Other fixes in scope

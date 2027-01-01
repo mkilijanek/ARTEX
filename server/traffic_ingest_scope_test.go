@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/traffic"
 )
 
@@ -116,7 +117,7 @@ func TestTrafficIngestKeepsOnlyTheTaskScopeAndRedacts(t *testing.T) {
 	search := func(task int64) string {
 		for _, tool := range tr.Tools() {
 			if tool.Name() == "traffic_search" {
-				res, err := tool.Call(traffic.WithTaskScope(context.Background(), task), []byte(`{"host":"api.example.com"}`), nil)
+				res, err := tool.Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: task}), []byte(`{"host":"api.example.com"}`), nil)
 				if err != nil {
 					t.Fatal(err)
 				}
