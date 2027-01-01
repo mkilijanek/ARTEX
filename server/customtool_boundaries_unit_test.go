@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -313,6 +314,7 @@ func TestCustomHTTPToolProxyShapes(t *testing.T) {
 	lab := newCredLab(t, "127.0.0.2:0", false)
 	res := newCredResolver(map[string][]string{"meta.test": {"169.254.169.254"}, "iface.test": {"10.77.0.5"}, "blocked.test": {"127.0.0.9"}})
 	ctl := "47123"
+	agent.AllowLocalForTest(t, netip.MustParseAddrPort("127.0.0.9:3128")) // a block rule, not the never-list, must be what refuses it
 	setCredPolicy(t, credStaticRules([]db.AssetInterceptRule{credRule("exact_ip", "127.0.0.9")}, nil), ctl, res)
 	cases := []struct{ name, proxy, code string }{
 		{"metadata address literal", "http://169.254.169.254:80", agent.TargetControlPlane},

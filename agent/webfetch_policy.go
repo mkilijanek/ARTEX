@@ -87,6 +87,11 @@ type ControlPlane struct {
 	DBCaptured     bool
 	Resolver       func(ctx context.Context, host string) ([]netip.Addr, error)
 	InterfaceAddrs func() ([]netip.Addr, error)
+	// InterfacePrefixes returns the subnet of every address on the panel's interfaces (nil:
+	// sandbox.InterfacePrefixes). Those subnets (they hold the panel's gateways) and loopback
+	// are never dialled by a panel tool, whatever the scope (GHSA-x658-jhf8-jxvx). An error
+	// refuses every destination.
+	InterfacePrefixes func() ([]netip.Prefix, error)
 
 	// RunnerEndpoints are the sandbox runner's API endpoints (ARTEX_RUNNER_URL), denied
 	// like the database: by name and by address on their port (GHSA-x658-jhf8-jxvx).
@@ -174,6 +179,28 @@ type denylist struct {
 	local   []netip.Addr               // interface addresses
 	pairs   map[netip.AddrPort]bool    // listener literals and each database host's addresses on its own port
 	dbNames map[string]map[uint16]bool // normalised database host name -> its port(s)
+	// never: the panel's loopback and interface subnets (with their gateways), checked on every
+	// port and in every mode; base: the sandbox never-list (unspecified, link-local, metadata).
+	never, base []netip.Prefix
+}
+
+// neverHit reports whether addr:port is on the panel never-list. Only the loopback and
+// interface part can be exempted, and only by an exact address and port a test injected
+// (localAllowedForTest, false outside test binaries); the base list never is.
+func (d *denylist) neverHit(addr netip.Addr, port uint16) bool {
+	for _, f := range db.EgressIPForms(addr) {
+		for _, p := range d.base {
+			if p.Contains(f) {
+				return true
+			}
+		}
+		for _, p := range d.never {
+			if p.Contains(f) && !(f == addr.Unmap() && localAllowedForTest(f, port)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *denylist) isLocal(ip netip.Addr) bool {
@@ -190,7 +217,7 @@ func (d *denylist) isLocal(ip netip.Addr) bool {
 
 // check reports whether ip:port is denied, testing every embedded-IPv4 form.
 func (d *denylist) check(ip netip.Addr, port uint16) bool {
-	if ipembed.IsMetadata(ip) {
+	if ipembed.IsMetadata(ip) || d.neverHit(ip, port) {
 		return true
 	}
 	for _, f := range db.EgressIPForms(ip) {
@@ -358,6 +385,17 @@ func buildDenylist(ctx context.Context, cp ControlPlane, ri RunInfo) (*denylist,
 	for _, a := range local {
 		d.local = append(d.local, a.WithZone("").Unmap())
 	}
+	// The never-list of panel tools (GHSA-x658-jhf8-jxvx): unreadable interfaces refuse everything.
+	prefixes := cp.InterfacePrefixes
+	if prefixes == nil {
+		prefixes = sandbox.InterfacePrefixes
+	}
+	subnets, err := prefixes()
+	if err != nil {
+		return nil, fmt.Errorf("enumerate local subnets: %w", err)
+	}
+	d.never = append(sandbox.ProxyNeverPrefixes(), subnets...)
+	d.base = sandbox.NeverPrefixes()
 	for _, addr := range []string{cp.ListenAddr, cp.RecordingProxyAddr} {
 		host, port, ok := splitHostPortLoose(addr)
 		if !ok {

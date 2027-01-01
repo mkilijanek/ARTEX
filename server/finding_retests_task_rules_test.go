@@ -29,6 +29,7 @@ func TestRetestWebFetchObeysTheTasksTargetRules(t *testing.T) {
 				_, _ = w.Write([]byte("web-marker"))
 			}))
 			t.Cleanup(web.Close)
+			agent.AllowLocalURLForTest(t, web.URL)
 			if _, err := s.m.pg.Exec(`INSERT INTO task_scope(task_id,kind,net,source) VALUES($1,'ip','127.0.0.1','manual')`, taskID); err != nil {
 				t.Fatal(err)
 			}

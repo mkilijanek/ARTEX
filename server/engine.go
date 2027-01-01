@@ -211,7 +211,16 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Con
 	if e.m != nil {
 		pg = e.m.pg
 	}
-	return agent.WithSandboxRunInfo(ctx, taskSandboxRunInfo(pg, e.sandboxDataDir, taskID))
+	info := taskSandboxRunInfo(pg, e.sandboxDataDir, taskID)
+	dataDir := e.sandboxDataDir
+	// The scope (and with it every block rule) is read again for each exec and each panel-side
+	// check: a rule added while a round or an intent runs binds its next request. The snapshot
+	// above is only what the context starts with.
+	info.Rescope = func(context.Context) ([]string, []string, error) {
+		cur := taskSandboxRunInfo(pg, dataDir, taskID)
+		return cur.ScopeDomains, cur.ScopeCIDRs, cur.ScopeErr
+	}
+	return agent.WithSandboxRunInfo(ctx, info)
 }
 
 // Pause stops a task: marks it paused AND cancels any in-flight planner/worker run

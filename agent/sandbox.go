@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/sandbox"
@@ -72,6 +74,54 @@ type SandboxRunInfo struct {
 	// context was built (a finding retest, #774). An error refuses the call (fail
 	// closed); release is called once the runner call is over.
 	Admit func(ctx context.Context) (release func(), err error)
+	// Rescope, when set, re-reads the task's egress scope (its allow scope and every operator block
+	// rule). Every sandbox exec and every panel-side check calls it, so a rule added or removed while
+	// a planning round or a worker intent runs binds the next request, not the next intent. The
+	// lists above are only what the context was built with; once Rescope is set they are never used.
+	// An error refuses the call (fail closed): a stale snapshot is never the fallback.
+	Rescope func(ctx context.Context) (domains, cidrs []string, err error)
+	// ScopeStamp orders the scope reads of one task (set by current, sent to the runner).
+	ScopeStamp int64
+}
+
+// scopeReadLocks serialise the scope read and the stamp of one task, so stamps follow read order.
+var scopeReadLocks sync.Map // task id -> *sync.Mutex
+
+var lastScopeStamp atomic.Int64
+
+// nextScopeStamp returns a strictly increasing stamp, restart-safe by starting at the wall clock.
+func nextScopeStamp() int64 {
+	for {
+		prev := lastScopeStamp.Load()
+		n := time.Now().UnixNano()
+		if n <= prev {
+			n = prev + 1
+		}
+		if lastScopeStamp.CompareAndSwap(prev, n) {
+			return n
+		}
+	}
+}
+
+// current returns info with its scope read now (Rescope), or unchanged when it has no Rescope. A
+// failed read clears the lists and sets ScopeErr, which refuses the call.
+func (info SandboxRunInfo) current(ctx context.Context) SandboxRunInfo {
+	if info.Rescope == nil {
+		return info
+	}
+	mu, _ := scopeReadLocks.LoadOrStore(info.TaskID, &sync.Mutex{})
+	l := mu.(*sync.Mutex)
+	l.Lock()
+	defer l.Unlock()
+	d, c, err := info.Rescope(ctx)
+	info.ScopeStamp = nextScopeStamp()
+	if err != nil {
+		info.ScopeDomains, info.ScopeCIDRs = nil, nil
+		info.ScopeErr = fmt.Errorf("re-read the egress scope: %w", err)
+		return info
+	}
+	info.ScopeDomains, info.ScopeCIDRs, info.ScopeErr = d, c, nil
+	return info
 }
 
 type sandboxCtxKey struct{}
@@ -114,6 +164,7 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	if !ok || info.TaskID == "" {
 		return sandbox.ExecResponse{}, fmt.Errorf("%w: missing task sandbox context (no local fallback)", sandbox.ErrRunnerUnavailable)
 	}
+	info = info.current(ctx)
 	if info.ScopeErr != nil {
 		return sandbox.ExecResponse{}, fmt.Errorf("sandbox exec refused, egress scope unresolved: %w", info.ScopeErr)
 	}
@@ -138,6 +189,7 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		Env:          sandbox.FilterPanelEnv(env),
 		ScopeDomains: info.ScopeDomains,
 		ScopeCIDRs:   info.ScopeCIDRs,
+		ScopeStamp:   info.ScopeStamp,
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	// A dead caller context (tool timeout, cancel, pause) is a per-call failure, not
@@ -248,6 +300,7 @@ func formatSandboxExecResult(resp sandbox.ExecResponse, tc *actool.ToolContext) 
 // allows no host.
 func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 	info, _ := SandboxRunInfoFromContext(ctx)
+	info = info.current(ctx)
 	admitted := true
 	if info.Admit != nil {
 		release, err := info.Admit(ctx)

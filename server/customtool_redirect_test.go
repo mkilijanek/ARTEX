@@ -194,6 +194,7 @@ func newCredLabOn(t *testing.T, ln net.Listener, useTLS bool) *credLab {
 	}
 	t.Cleanup(srv.Close)
 	lab.srv = srv
+	agent.AllowLocalURLForTest(t, srv.URL) // the lab is on loopback, which the never-list refuses for every other port
 	_, lab.port, _ = net.SplitHostPort(srv.Listener.Addr().String())
 	return lab
 }
@@ -263,6 +264,7 @@ func newCredProxy(t *testing.T) *credProxy {
 		fmt.Fprint(w, "PROXIED")
 	}))
 	t.Cleanup(p.srv.Close)
+	agent.AllowLocalURLForTest(t, p.srv.URL)
 	return p
 }
 

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,6 +43,11 @@ type taskContainers struct {
 	proxyID   string
 	netName   string
 	scopeHash string
+	// scopeStamp, scopeDomains and scopeCIDRs are the read the running proxy was created from
+	// (guarded by cleanupMu): a request that carries an older read cannot replace it.
+	scopeStamp   int64
+	scopeDomains []string
+	scopeCIDRs   []string
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -594,7 +600,7 @@ func (b *DockerBackend) mayStart(ctx context.Context, tc *taskContainers, stops 
 	return ctx.Err()
 }
 
-func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stops int, scopeDomains, scopeCIDRs []string) (*taskContainers, error) {
+func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stops int, scopeDomains, scopeCIDRs []string, scopeStamp int64) (*taskContainers, error) {
 	taskID := tc.taskID
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
@@ -607,6 +613,13 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 	proxyName := "artex-egress-" + taskID
 	workerName := "artex-worker-" + taskID
 	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
+	// A request that read the scope before the read the running proxy was created from must not bring
+	// the older rules back (a rule added meanwhile would stop binding): it runs behind the newer proxy.
+	if scopeStamp > 0 && tc.proxyID != "" && tc.scopeStamp > scopeStamp && tc.scopeHash != sh {
+		log.Printf("[runner] task %s: a scope read older than the proxy's (%d < %d) is not applied", taskID, scopeStamp, tc.scopeStamp)
+		scopeDomains, scopeCIDRs, scopeStamp = tc.scopeDomains, tc.scopeCIDRs, tc.scopeStamp
+		sh = tc.scopeHash
+	}
 
 	if tc.scopeHash == sh {
 		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
@@ -648,14 +661,25 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 
 	// Recreate proxy if missing or scope changed.
 	if tc.proxyID == "" || tc.scopeHash != sh {
-		b.removeContainer(ctx, proxyName)
+		// A proxy that cannot be removed keeps serving the old rules: the exec fails instead.
+		if err := b.removeContainer(ctx, proxyName); err != nil {
+			return nil, fmt.Errorf("replace the egress proxy of task %s: %w", taskID, err)
+		}
+		tc.proxyID = ""
+		// The host's own address on every Docker network is never reachable through the proxy,
+		// whatever the scope (hostgw.go). Unreadable: no proxy, so no egress.
+		hostDeny, err := b.hostGatewayEntries(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("egress proxy of task %s not started, the docker host's addresses are unknown: %w", taskID, err)
+		}
+		proxyCIDRs := append(slices.Clone(scopeCIDRs), hostDeny...)
 		proxySpec := map[string]any{
 			"Image": b.cfg.ProxyImage,
 			"User":  fmt.Sprintf("%d:%d", ProxyUID, ProxyGID),
 			"Env": []string{
 				"ARTEX_TASK_ID=" + taskID,
 				"ARTEX_SCOPE_DOMAINS=" + strings.Join(scopeDomains, ","),
-				"ARTEX_SCOPE_CIDRS=" + strings.Join(scopeCIDRs, ","),
+				"ARTEX_SCOPE_CIDRS=" + strings.Join(proxyCIDRs, ","),
 				fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
 				fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
 				"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
@@ -690,6 +714,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 		}
 		tc.proxyID = pid
 		tc.scopeHash = sh
+		tc.scopeStamp, tc.scopeDomains, tc.scopeCIDRs = scopeStamp, append([]string(nil), scopeDomains...), append([]string(nil), scopeCIDRs...)
 	}
 
 	// A worker adopted by Recover may be stopped (runner or host restart): start it, and
@@ -798,7 +823,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 
 func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops int, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
-	tc, err := b.ensureTask(ctx, tc, stops, req.ScopeDomains, req.ScopeCIDRs)
+	tc, err := b.ensureTask(ctx, tc, stops, req.ScopeDomains, req.ScopeCIDRs, req.ScopeStamp)
 	if err != nil {
 		return ExecResponse{}, err
 	}

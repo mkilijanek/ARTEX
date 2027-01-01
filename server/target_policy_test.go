@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -83,6 +84,9 @@ func TestTargetPolicyLoaderComposesGlobalAndTaskRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	for _, h := range []string{"127.0.0.9", "127.0.0.10", "127.0.0.11", "127.0.0.12"} {
+		agent.AllowLocalForTest(t, netip.MustParseAddrPort(h+":9")) // the rules, not the never-list, are under test
+	}
 	check := func(taskID int64, host string) string {
 		t.Helper()
 		ri := agent.RunInfo{TaskID: taskID, ExplorationID: 1}

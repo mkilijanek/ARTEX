@@ -60,6 +60,8 @@ func (d *raceDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		op += " " + part[2]
 	}
 	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/networks": // the list of networks (the host gateways the proxy never reaches)
+		_, _ = w.Write([]byte("[]"))
 	case op == "GET networks":
 		_ = json.NewEncoder(w).Encode(map[string]any{"Internal": true, "Labels": map[string]string{
 			LabelManagedBy: ManagedByRunner, LabelTask: strings.TrimPrefix(id, DefaultTaskNetPrefix)}})

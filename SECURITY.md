@@ -242,8 +242,14 @@ These are not fixed, and the destination checks above do not cover them:
   that an enabled task allow rule matches. Those hosts are targets, so a broad allow
   rule (a fuzzy domain or a CIDR) shares the headers with many of them. Through a
   proxy, an IP or CIDR match holds only at check time.
-- **Lab targets on loopback and private networks.** Loopback and private
-  destinations other than ARTEX's own three ports are allowed by design.
+- **Lab targets on loopback and private networks.** Private destinations other than ARTEX's
+  own ports are allowed by design. Loopback and the subnets of the panel's own interfaces
+  (which hold its gateways) are not: WebFetch and the custom http tools refuse them in every
+  mode and under any scope or allow rule (GHSA-x658-jhf8-jxvx). There is no setting that
+  turns this off. A task that must test a service beside the panel runs its commands in the
+  sandbox (`ARTEX_SANDBOX=required`), where the scope decides. The gateways of Docker networks
+  the panel is not on (for example `docker0`) and the host's LAN addresses are not on the
+  panel's list; see the follow-up notes in the changelog.
 - **Model behaviour.** The regression tests prove the structure and the policy on
   real code paths with scripted model responses. They do not prove that a model
   ignores injected instructions.

@@ -77,6 +77,11 @@ type ExecRequest struct {
 	Env          map[string]string `json:"env,omitempty"`
 	ScopeDomains []string          `json:"scope_domains,omitempty"`
 	ScopeCIDRs   []string          `json:"scope_cidrs,omitempty"`
+	// ScopeStamp orders the reads of the task's scope: the panel stamps each read, in read order, and
+	// the runner never replaces a proxy that carries a newer read with an older one (a request
+	// that read the rules before a change can reach the runner after one that read them after it).
+	// 0 (an older panel) is always applied, as before.
+	ScopeStamp int64 `json:"scope_stamp,omitempty"`
 }
 
 // ExecResponse is the response body for POST /v1/tasks/{id}/exec.
