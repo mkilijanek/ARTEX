@@ -7,6 +7,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	acperm "github.com/mkilijanek/Norma/permission"
 	actool "github.com/mkilijanek/Norma/tool"
@@ -156,7 +157,7 @@ type ToolSet struct {
 	ownerNode int64
 	GoalMet   bool
 	Reason    string
-	writes    WriteCounts
+	writes    atomicWriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -243,10 +244,31 @@ func (w WriteCounts) String() string {
 	return fmt.Sprintf("facts=%d assets=%d findings=%d", w.Facts, w.Assets, w.Findings)
 }
 
+// atomicWriteCounts is the race-free backing for ToolSet.writes. ToolSet can be
+// shared by concurrent tool calls (e.g. the server's shared ToolSet), so all
+// increments go through sync/atomic Int64s.
+type atomicWriteCounts struct {
+	Facts    atomic.Int64
+	Assets   atomic.Int64
+	Findings atomic.Int64
+}
+
+func (a *atomicWriteCounts) addFacts(n int64)    { a.Facts.Add(n) }
+func (a *atomicWriteCounts) addAssets(n int64)   { a.Assets.Add(n) }
+func (a *atomicWriteCounts) addFindings(n int64) { a.Findings.Add(n) }
+
+func (a *atomicWriteCounts) snapshot() WriteCounts {
+	return WriteCounts{
+		Facts:    int(a.Facts.Load()),
+		Assets:   int(a.Assets.Load()),
+		Findings: int(a.Findings.Load()),
+	}
+}
+
 // Writes reports what this run wrote back, split by node kind (so the engine can
 // tell "explored but persisted nothing" apart from a completed intent, and log an
 // honest breakdown instead of calling assets/findings "facts").
-func (t *ToolSet) Writes() WriteCounts { return t.writes }
+func (t *ToolSet) Writes() WriteCounts { return t.writes.snapshot() }
 
 func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 	return &ToolSet{ts: ts, worker: worker}
@@ -1458,7 +1480,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		} else if t.notify != nil {
 			t.notify()
 		}
-		t.writes.Findings++
+		t.writes.addFindings(1)
 		// Keep the first line's node-ID contract for existing reporter triggers.
 		for i := range recorded.Traffic.Bindings {
 			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
@@ -1566,7 +1588,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
 	}
-	t.writes.Facts++
+	t.writes.addFacts(1)
 	return id, nil
 }
 
