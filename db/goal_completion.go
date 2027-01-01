@@ -2,10 +2,13 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -29,6 +32,10 @@ const (
 	GoalReasonEvidenceNotVisible = "evidence_not_visible"
 	GoalReasonEvidenceKind       = "evidence_kind"
 	GoalReasonEvidenceIneligible = "evidence_ineligible"
+	// GoalReasonValidationRequired: the evidence was observed, but only as content a target
+	// returned (one observation); it needs a second, independent observation or the
+	// operator's approval before it can complete a goal (#966).
+	GoalReasonValidationRequired = "validation_required"
 	GoalReasonGoalsOpen          = "goals_open"
 	GoalReasonNoGoals            = "no_goals"
 )
@@ -37,6 +44,9 @@ const (
 type GoalProofError struct {
 	Code   string
 	Detail string
+	// Review is set with GoalReasonValidationRequired: what the operator would be asked
+	// to approve, and the digest that binds an approval to exactly that content.
+	Review *ProofReview
 }
 
 func (e *GoalProofError) Error() string {
@@ -194,6 +204,73 @@ func jsonStringForms(line string) []string {
 	return forms
 }
 
+// Origins of an observation (#966). "target" is content a tool fetched from outside
+// ARTEX (a shell command, a fetch, an HTTP custom tool, a browser, an MCP server, any
+// tool not listed below): the target can have planted it. "artex" is ARTEX's own state
+// read back by a tool that reports nothing from a target.
+const (
+	OriginTarget = "target"
+	OriginARTEX  = "artex"
+)
+
+// artexDerivedTools is the allowlist of tools whose output is ARTEX's own state. Every
+// other tool, including one this list has never heard of, is target-derived: the
+// classification fails closed.
+var artexDerivedTools = map[string]bool{
+	"list_goals": true,
+}
+
+// ObservationOrigin classifies the tool that produced a recorded result.
+func ObservationOrigin(tool string) string {
+	if artexDerivedTools[strings.ToLower(strings.TrimSpace(tool))] {
+		return OriginARTEX
+	}
+	return OriginTarget
+}
+
+// Validation says what let an evidence pass.
+const (
+	ValidationARTEX       = "artex_state"              // an observation of ARTEX's own state
+	ValidationIndependent = "independent_observations" // two observations by different tools or intents
+	ValidationApproval    = "operator_approval"        // the operator approved exactly this evidence
+)
+
+// EvidenceObservation is one recorded tool result that quotes the fact's evidence.
+type EvidenceObservation struct {
+	ActivityID int64  `json:"activity_id"`
+	IntentID   int64  `json:"intent_id"`
+	Tool       string `json:"tool"`
+	Origin     string `json:"origin"`
+}
+
+// ProofReview is the server-derived provenance of a fact's evidence: read from the
+// recorded activity rows, never from anything the model wrote on the fact.
+type ProofReview struct {
+	EvidenceID   int64                 `json:"evidence_id"`
+	Observations []EvidenceObservation `json:"observations"`
+	// Digest binds an approval to this goal, this fact content and these observations.
+	Digest string `json:"digest"`
+}
+
+// validated reports how the observations validate the evidence, or "" when they do not:
+// an ARTEX-derived observation, or two observations that differ in tool or in intent.
+func (r ProofReview) validated() string {
+	keys := map[string]bool{}
+	for _, o := range r.Observations {
+		if o.Origin == OriginARTEX {
+			return ValidationARTEX
+		}
+		keys[fmt.Sprintf("%s\x00%d", strings.ToLower(strings.TrimSpace(o.Tool)), o.IntentID)] = true
+	}
+	if len(keys) >= 2 {
+		return ValidationIndependent
+	}
+	return ""
+}
+
+// maxObservations bounds how many matching results one evidence line is collected from.
+const maxObservations = 50
+
 // factEvidenceBinding is the server-side provenance check of a fact used as goal
 // evidence (#842, GHSA-592j-hmmj-89jw class). The declared source and confidence are
 // the model's words; this ties them to what the platform recorded:
@@ -206,9 +283,10 @@ func jsonStringForms(line string) []string {
 //     a heredoc, a file it wrote) is not an observation when it comes back. Inputs after
 //     the result (the record_fact call quoting it, prove_goal) are not considered.
 //
-// It returns "" when bound, else a reason. It reads only recorded rows; the model's
-// reason string never reaches it.
-func factEvidenceBinding(ctx context.Context, tx *sql.Tx, expID, factID int64, payload json.RawMessage) (string, error) {
+// It returns "" when bound, else a reason, and every such observation with its tool,
+// intent and origin (#966). It reads only recorded rows; the model's reason string never
+// reaches it.
+func factEvidenceBinding(ctx context.Context, tx *sql.Tx, expID, factID int64, payload json.RawMessage) (string, []EvidenceObservation, error) {
 	var p struct {
 		Evidence string `json:"evidence"`
 		Detail   string `json:"detail"`
@@ -216,61 +294,107 @@ func factEvidenceBinding(ctx context.Context, tx *sql.Tx, expID, factID int64, p
 	_ = json.Unmarshal(payload, &p)
 	lines := factEvidenceLines(p.Evidence, p.Detail)
 	if len(lines) == 0 {
-		return fmt.Sprintf("fact has no evidence line of at least %d characters quoting recorded tool output", minBoundEvidenceRunes), nil
+		return fmt.Sprintf("fact has no evidence line of at least %d characters quoting recorded tool output", minBoundEvidenceRunes), nil, nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT src_id FROM exploration_edges WHERE exploration_id=$1 AND dst_id=$2 AND rel=$3`,
 		expID, factID, RelYields)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var intents []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
-			return "", err
+			return "", nil, err
 		}
 		intents = append(intents, id)
 	}
 	if err := rows.Close(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if len(intents) == 0 {
-		return "fact is not linked to the intent that produced it, so its evidence cannot be tied to recorded tool output", nil
+		return "fact is not linked to the intent that produced it, so its evidence cannot be tied to recorded tool output", nil, nil
+	}
+	type result struct {
+		id, intent int64
+		tool       string
 	}
 	echoed := false
+	var obs []EvidenceObservation
+	seen := map[int64]bool{}
 	for _, line := range lines {
-		var actID int64
-		err := tx.QueryRowContext(ctx, `SELECT id FROM activity
+		rows, err := tx.QueryContext(ctx, `SELECT id, node_id, COALESCE(tool,'') FROM activity
 WHERE exploration_id=$1 AND node_id = ANY($2::bigint[]) AND kind='tool_result' AND NOT is_error
   AND strpos(COALESCE(detail,''), $3) > 0
-ORDER BY id LIMIT 1`, expID, intents, line).Scan(&actID)
-		if err == sql.ErrNoRows {
-			continue
-		}
+ORDER BY id LIMIT $4`, expID, intents, line, maxObservations)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		var inInput bool
-		for _, form := range jsonStringForms(line) {
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM activity
-WHERE exploration_id=$1 AND kind='tool_use' AND id < $3 AND strpos(COALESCE(detail,''), $2) > 0)`, expID, form, actID).Scan(&inInput); err != nil {
-				return "", err
+		var results []result
+		for rows.Next() {
+			var r result
+			if err := rows.Scan(&r.id, &r.intent, &r.tool); err != nil {
+				_ = rows.Close()
+				return "", nil, err
+			}
+			results = append(results, r)
+		}
+		if err := rows.Close(); err != nil {
+			return "", nil, err
+		}
+		for _, r := range results {
+			var inInput bool
+			for _, form := range jsonStringForms(line) {
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM activity
+WHERE exploration_id=$1 AND kind='tool_use' AND id < $3 AND strpos(COALESCE(detail,''), $2) > 0)`, expID, form, r.id).Scan(&inInput); err != nil {
+					return "", nil, err
+				}
+				if inInput {
+					break
+				}
 			}
 			if inInput {
-				break
+				echoed = true
+				continue
+			}
+			if !seen[r.id] {
+				seen[r.id] = true
+				obs = append(obs, EvidenceObservation{ActivityID: r.id, IntentID: r.intent, Tool: r.tool, Origin: ObservationOrigin(r.tool)})
 			}
 		}
-		if inInput {
-			echoed = true
-			continue
-		}
-		return "", nil
+	}
+	if len(obs) > 0 {
+		sort.Slice(obs, func(i, j int) bool { return obs[i].ActivityID < obs[j].ActivityID })
+		return "", obs, nil
 	}
 	if echoed {
-		return "the evidence quotes text that was written into a tool's input in this task; text the agent supplied is not an observation", nil
+		return "the evidence quotes text that was written into a tool's input in this task; text the agent supplied is not an observation", nil, nil
 	}
-	return "the evidence does not quote any line of the recorded tool output of the fact's intent", nil
+	return "the evidence does not quote any line of the recorded tool output of the fact's intent", nil, nil
+}
+
+// proofDigest binds an approval to the goal's text, the fact's content (and version) and
+// the observations the operator was shown.
+func proofDigest(goalID int64, goalPayload []byte, factID int64, factPayload []byte, version int, obs []EvidenceObservation) string {
+	b, _ := json.Marshal(struct {
+		Goal    int64                 `json:"goal"`
+		GoalP   json.RawMessage       `json:"goal_payload"`
+		Fact    int64                 `json:"fact"`
+		FactP   json.RawMessage       `json:"fact_payload"`
+		Version int                   `json:"version"`
+		Obs     []EvidenceObservation `json:"obs"`
+	}{goalID, json.RawMessage(goalPayload), factID, json.RawMessage(factPayload), version, obs})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// GoalProofOptions are the inputs of ProveGoalWith that are not the goal and evidence.
+type GoalProofOptions struct {
+	// ApprovedDigest is the ProofReview.Digest the operator approved. Evidence that is
+	// only target-derived and unvalidated passes when, and only when, the digest computed
+	// in the proof's own transaction equals it.
+	ApprovedDigest string
 }
 
 // ProveGoal validates goalID (a goal of this exploration) and evidenceID (a fact or
@@ -279,6 +403,16 @@ WHERE exploration_id=$1 AND kind='tool_use' AND id < $3 AND strpos(COALESCE(deta
 // both writes. The goal row is locked for the duration, so concurrent proofs of one
 // goal serialize and a retry is idempotent. Eligibility refusals are *GoalProofError.
 func (s *ExplorationStore) ProveGoal(ctx context.Context, goalID, evidenceID int64) (GoalProofResult, error) {
+	return s.ProveGoalWith(ctx, goalID, evidenceID, GoalProofOptions{})
+}
+
+// ProveGoalWith is ProveGoal with the operator's approval, if there is one. Evidence
+// whose only support is content a target returned completes a goal only through
+// independent validation (a second observation by a different tool or intent) or an
+// approval of exactly this goal, fact content and set of observations (#966,
+// GHSA-592j-hmmj-89jw): a refusal carries GoalReasonValidationRequired and the review to
+// show the operator.
+func (s *ExplorationStore) ProveGoalWith(ctx context.Context, goalID, evidenceID int64, opts GoalProofOptions) (GoalProofResult, error) {
 	var res GoalProofResult
 	sources, err := s.DirectSourceStores()
 	if err != nil {
@@ -296,8 +430,9 @@ func (s *ExplorationStore) ProveGoal(ctx context.Context, goalID, evidenceID int
 	defer tx.Rollback()
 
 	var goalState string
-	err = tx.QueryRowContext(ctx, `SELECT state FROM exploration_nodes
-WHERE id=$1 AND exploration_id=$2 AND kind=$3 FOR UPDATE`, goalID, s.expID, KindGoal).Scan(&goalState)
+	var goalPayload []byte
+	err = tx.QueryRowContext(ctx, `SELECT state, payload FROM exploration_nodes
+WHERE id=$1 AND exploration_id=$2 AND kind=$3 FOR UPDATE`, goalID, s.expID, KindGoal).Scan(&goalState, &goalPayload)
 	if err == sql.ErrNoRows {
 		return res, goalRefuse(GoalReasonGoalNotFound, "goal_id must be a goal node of this task")
 	}
@@ -308,8 +443,9 @@ WHERE id=$1 AND exploration_id=$2 AND kind=$3 FOR UPDATE`, goalID, s.expID, Kind
 	var evExp int64
 	var evKind, evState, evOrigin string
 	var evPayload []byte
-	err = tx.QueryRowContext(ctx, `SELECT exploration_id, kind, state, COALESCE(origin,''), payload
-FROM exploration_nodes WHERE id=$1 FOR SHARE`, evidenceID).Scan(&evExp, &evKind, &evState, &evOrigin, &evPayload)
+	var evVersion int
+	err = tx.QueryRowContext(ctx, `SELECT exploration_id, kind, state, COALESCE(origin,''), payload, content_version
+FROM exploration_nodes WHERE id=$1 FOR SHARE`, evidenceID).Scan(&evExp, &evKind, &evState, &evOrigin, &evPayload, &evVersion)
 	if err == sql.ErrNoRows {
 		return res, goalRefuse(GoalReasonEvidenceNotFound, "evidence_id does not exist")
 	}
@@ -336,14 +472,27 @@ FROM exploration_nodes WHERE id=$1 FOR SHARE`, evidenceID).Scan(&evExp, &evKind,
 	if why := EvidenceEligibility(evKind, evState, evOrigin, evPayload, findingStatus, hasRow); why != "" {
 		return res, goalRefuse(GoalReasonEvidenceIneligible, why)
 	}
+	var proof map[string]any
 	if evKind == KindFact {
-		why, err := factEvidenceBinding(ctx, tx, evExp, evidenceID, evPayload)
+		why, obs, err := factEvidenceBinding(ctx, tx, evExp, evidenceID, evPayload)
 		if err != nil {
 			return res, err
 		}
 		if why != "" {
 			return res, goalRefuse(GoalReasonEvidenceIneligible, why)
 		}
+		review := ProofReview{EvidenceID: evidenceID, Observations: obs,
+			Digest: proofDigest(goalID, goalPayload, evidenceID, evPayload, evVersion, obs)}
+		validation := review.validated()
+		if validation == "" {
+			if opts.ApprovedDigest == "" || opts.ApprovedDigest != review.Digest {
+				e := goalRefuse(GoalReasonValidationRequired, "the evidence is content the target returned and has one observation; it needs a second observation by a different tool or intent, or the operator's approval").(*GoalProofError)
+				e.Review = &review
+				return res, e
+			}
+			validation = ValidationApproval
+		}
+		proof = map[string]any{"evidence_id": evidenceID, "validation": validation, "observations": obs}
 	}
 
 	r, err := tx.ExecContext(ctx, `
@@ -356,8 +505,15 @@ ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, evidence
 		res.EdgeAdded = true
 	}
 	if goalState != "met" {
-		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET state='met', blocked_reason=NULL, content_version=content_version+1
-WHERE id=$1 AND exploration_id=$2 AND kind=$3`, goalID, s.expID, KindGoal); err != nil {
+		// The provenance of the evidence is stored with the goal it completed (JSON in the
+		// existing payload column, no schema change); only the server writes it.
+		pj := []byte("null")
+		if proof != nil {
+			pj, _ = json.Marshal(proof)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET state='met', blocked_reason=NULL, content_version=content_version+1,
+  payload = CASE WHEN $4::jsonb = 'null'::jsonb THEN payload ELSE payload || jsonb_build_object('proof', $4::jsonb) END
+WHERE id=$1 AND exploration_id=$2 AND kind=$3`, goalID, s.expID, KindGoal, string(pj)); err != nil {
 			return res, fmt.Errorf("mark goal met: %w", err)
 		}
 		res.StateChanged = true

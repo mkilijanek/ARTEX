@@ -232,6 +232,17 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 
 // AddGoal writes a goal node (state open).
 func (s *ExplorationStore) AddGoal(payload map[string]any, origin string) (int64, error) {
+	// "proof" is written only by ProveGoal (the provenance of the evidence that met the
+	// goal); a goal created with one would look proven.
+	if _, ok := payload["proof"]; ok {
+		cp := make(map[string]any, len(payload))
+		for k, v := range payload {
+			if k != "proof" {
+				cp[k] = v
+			}
+		}
+		payload = cp
+	}
 	return s.AddNode("goal", payload, 0, "open", origin, nil)
 }
 

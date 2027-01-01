@@ -306,6 +306,20 @@ proxy's handling of target certificates, are unchanged.
 
 ## Security changes (no action needed unless noted)
 
+- **Goal proofs need more than one look at target content** *(#967; #966, GHSA-592j-hmmj-89jw)*. `prove_goal` accepts a
+  fact only when its evidence quotes recorded tool output of the intent that yielded it (and not text the agent fed to a
+  tool), and content the target returned (`target_response`) never proves a goal. Content the target returned and one
+  tool result supports is **not trusted on its own** either: the proof is refused with `validation_required` unless the
+  same line was also observed by a *different tool or intent* (two tool results), or the operator approves exactly that
+  goal, fact content and set of observations on the approvals page (tool `prove_goal`, shown with the tool, intent and
+  origin of each observation; a rejection, a timeout of 30 minutes, a cancellation or a failure to record denies). Only
+  tools on a short allowlist (`list_goals`) read ARTEX's own state; every other tool, including an unknown one, is
+  treated as target-derived. The provenance of the evidence is stored in the completed goal's `payload.proof` (JSON; no
+  schema change and no migration); it is written by the server only. **Effect:** a planner that used to complete a goal
+  from one command's output now waits for an operator decision or for a second observation; goals that were already met
+  stay met. Two observations are still the same target answering twice: a target can plant one string for both (open
+  owner item on #966). Rollback to v0.8.9m restores the label-only check.
+
 - **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header

@@ -100,6 +100,8 @@ func boundTestFact(t *testing.T, store *db.ExplorationStore) int64 {
 	for _, a := range []db.Activity{
 		{NodeID: &intent, Worker: "worker-1", Kind: "tool_use", Tool: "bash", ToolUseID: "tu-1", Detail: `{"command":"curl -sI http://target.test/"}`},
 		{NodeID: &intent, Worker: "worker-1", Kind: "tool_result", Tool: "bash", ToolUseID: "tu-1", Detail: "HTTP/1.1 200 OK\n" + line + "\n"},
+		// A second observation by a different tool validates target-derived content (#966).
+		{NodeID: &intent, Worker: "worker-1", Kind: "tool_result", Tool: "WebFetch", ToolUseID: "tu-2", Detail: "<html>" + line + "</html>"},
 	} {
 		if _, err := store.AppendActivity(a); err != nil {
 			t.Fatal(err)

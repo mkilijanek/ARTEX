@@ -70,6 +70,13 @@ type factBinding struct {
 	errorResult   bool   // the tool_result is an error
 	evidence      string // evidence text to record instead of the bound line
 	resultOnOther bool   // the output is recorded on another intent
+	// single records ONE tool result (bash) instead of two observations by different tools
+	// (bash, WebFetch): the evidence is then content one target answer supports (#966).
+	single bool
+	// tool replaces the only tool of a single observation (for ARTEX-derived output).
+	tool string
+	// sameTool records the second observation with the first one's tool and intent.
+	sameTool bool
 }
 
 var boundFactSeq int
@@ -98,11 +105,25 @@ func boundFactWith(t *testing.T, ts *db.ExplorationStore, origin, source, confid
 	if b.evidence != "" {
 		evidence = b.evidence
 	}
-	for _, a := range []db.Activity{
-		{NodeID: &intent, Worker: origin, Kind: "tool_use", Tool: "bash", ToolUseID: tu, Detail: string(input)},
-		{NodeID: &resultNode, Worker: origin, Kind: "tool_result", Tool: "bash", ToolUseID: tu, IsError: b.errorResult,
+	tool1 := "bash"
+	if b.tool != "" {
+		tool1 = b.tool
+	}
+	acts := []db.Activity{
+		{NodeID: &intent, Worker: origin, Kind: "tool_use", Tool: tool1, ToolUseID: tu, Detail: string(input)},
+		{NodeID: &resultNode, Worker: origin, Kind: "tool_result", Tool: tool1, ToolUseID: tu, IsError: b.errorResult,
 			Detail: "HTTP/1.1 200 OK\n" + line + "\nContent-Length: 0\n"},
-	} {
+	}
+	if !b.single {
+		// A second observation of the same line by a different tool (#966).
+		tool2 := "WebFetch"
+		if b.sameTool {
+			tool2 = tool1
+		}
+		acts = append(acts, db.Activity{NodeID: &resultNode, Worker: origin, Kind: "tool_result", Tool: tool2, ToolUseID: tu + "-2", IsError: b.errorResult,
+			Detail: "<html>\n" + line + "\n</html>"})
+	}
+	for _, a := range acts {
 		if _, err := ts.AppendActivity(a); err != nil {
 			t.Fatal(err)
 		}

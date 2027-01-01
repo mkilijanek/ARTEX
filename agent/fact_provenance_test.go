@@ -254,6 +254,8 @@ func TestProveGoalUsesFactSource(t *testing.T) {
 			for _, a := range []db.Activity{
 				{NodeID: &intent, Worker: "worker-1", Kind: "tool_use", Tool: "bash", ToolUseID: "tu-" + src, Detail: `{"command":"curl -sI http://target.test/"}`},
 				{NodeID: &intent, Worker: "worker-1", Kind: "tool_result", Tool: "bash", ToolUseID: "tu-" + src, Detail: "HTTP/1.1 200 OK\n" + line + "\n"},
+				// A second observation by a different tool validates target-derived content (#966).
+				{NodeID: &intent, Worker: "worker-1", Kind: "tool_result", Tool: "WebFetch", ToolUseID: "tu2-" + src, Detail: "<html>" + line + "</html>"},
 			} {
 				if _, err := ts.AppendActivity(a); err != nil {
 					t.Fatal(err)
