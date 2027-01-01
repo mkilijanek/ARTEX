@@ -318,7 +318,7 @@ func (p *callProtection) leaks(s string) bool {
 func dropNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
 
 func hexValue(s string) (rune, bool) {
-	n, err := strconv.ParseUint(s, 16, 32)
+	n, err := strconv.ParseUint(s, 16, 16) // two or four digits: always a valid rune
 	return rune(n), err == nil
 }
 
