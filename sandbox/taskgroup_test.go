@@ -296,7 +296,7 @@ func TestGIDRangeMapped(t *testing.T) {
 	}
 }
 
-// C13: in off mode, a user namespace that does not map the task groups degrades the status.
+// C13: in off mode, a user namespace that does not map the task groups is reported in the status warnings.
 func TestActivateUnmappedTaskGroupsDegrade(t *testing.T) {
 	needRootForOwnership(t)
 	e := newActEnv(t)
@@ -311,8 +311,12 @@ func TestActivateUnmappedTaskGroupsDegrade(t *testing.T) {
 		t.Fatalf("activation alone (the required mode never calls C13): view %+v, want enforced", v)
 	}
 	iso.CheckTaskGroups()
-	if v := iso.View(); v.Status != Degraded || !iso.On() || !strings.Contains(v.Reason, "C13") {
-		t.Fatalf("view %+v, want degraded by C13 with isolation on", v)
+	// A warning, not a degradation: Degraded would refuse the tools of every session, task-less chats included.
+	if v := iso.View(); v.Status != Enforced || !iso.On() || !strings.Contains(strings.Join(v.Warnings, "|"), "C13") {
+		t.Fatalf("view %+v, want enforced with a C13 warning and isolation on", v)
+	}
+	if err := iso.Authorize(InitiatorAnalyst); err != nil {
+		t.Fatalf("C13 must not refuse the tools of sessions that carry no task group: %v", err)
 	}
 	if !iso.TaskGroupsUnmapped() {
 		t.Fatal("C13 failed but TaskGroupsUnmapped is false: a stop would be reported as confirmed")

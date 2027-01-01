@@ -219,12 +219,14 @@ func KillTaskRounds(scan func() ([]int, error), signal func(pid int, sig syscall
 // taskGroupsMapped is check C13: the task group ranges must be mapped in the container's user namespace, or every
 // tagged tool shell fails at setgroups (setpriv refuses; the tool call fails, it never runs untagged). Rootless
 // engines and userns-remap usually map only 0-65535. An unreadable map is a failure too: it proved nothing.
+// It is a warning of the status and does not degrade it: Degraded would refuse the tools of every session (Authorize),
+// where only a task's tagged shell is affected, and that one fails closed by itself (setpriv refuses the group).
 func taskGroupsMapped(procRoot string) (CheckResult, bool) {
 	data, err := os.ReadFile(filepath.Join(procRoot, "self", "gid_map"))
 	if err == nil && gidRangeMapped(data, TaskGIDBase, RetestGIDBase+TaskGIDSpan) {
 		return CheckResult{}, false
 	}
-	return CheckResult{ID: "C13", Detail: "the per-task groups (gid 1000000000-2999999999) are not mapped in this user namespace: a task's tool shell cannot start here (setpriv refuses the group; it never runs without it), and a stop of a task's tool processes cannot be confirmed", Degrades: true}, true
+	return CheckResult{ID: "C13", Detail: "the per-task groups (gid 1000000000-2999999999) are not mapped in this user namespace: a task's tool shell cannot start here (setpriv refuses the group; it never runs without it), and a stop of a task's tool processes cannot be confirmed", Degrades: false}, true
 }
 
 // gidRangeMapped reports whether [lo, hi) is covered by the inside ranges of a uid_map/gid_map text.

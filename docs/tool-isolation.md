@@ -130,8 +130,9 @@ in the task's activity, and in the pause response of the API (`tool_stop.state`,
 Pause never reports `confirmed` for a stop it could not verify.
 
 **Rootless engines and `userns-remap` (check C13).** The task groups (gid 1000000000-2999999999) are not mapped there.
-A tagged tool shell then fails at `setpriv` and never runs without its group (fail closed); the isolation status shows
-`degraded` with reason C13, and Pause and Stop report `not_confirmed` with that reason. Run the container without a
+A tagged tool shell then fails at `setpriv` and never runs without its group (fail closed); the isolation status carries a
+C13 warning (it does not degrade the status: that would refuse the tools of every session, not only the task shells),
+and Pause and Stop report `not_confirmed` with that reason. Run the container without a
 user namespace remap (the shipped Compose file does) to get `confirmed`.
 
 With tool isolation off (`unavailable` or `disabled`; tools then run only in administrator sessions of the LAB mode),
@@ -327,7 +328,7 @@ hold **execution-capable tools**. It is enforced in the server, not in the UI:
 | C10 | tool processes are still running after the kill at start, or a cleanup of tool processes failed | `degraded`; cleared automatically once none are left | the server kills again every few seconds while no session needs tools. If it persists, restart the container |
 | C11 | `fs.protected_hardlinks` or `fs.protected_symlinks` is not `1` on the host, or cannot be read | `degraded` | on the host: `sudo sysctl -w fs.protected_hardlinks=1 fs.protected_symlinks=1`, and persist both in `/etc/sysctl.d/`. Most distributions already set them |
 | C12 | only when `ARTEX_SIGNAL_API` is set. The Signal service socket is absent or not a socket (`not verified: socket absent`); the tool user can connect to it (`tool user can connect to <path>`); the tool user can list the directory that holds it (`tool user can list <dir>, which holds <path>`); or the probe proved nothing (`... could not be verified`; this includes a socket file that refuses the connection because nothing listens on it) | `degraded` | "socket absent" at start: the service had not opened its socket yet; it clears at the next C12 re-run once the socket exists (every 15 seconds for about an hour, see below). Any other C12: follow the incident runbook, [Incident: isolation check C12 appeared](../example-deployment/README.md#incident-isolation-check-c12-appeared). Mount the socket volume only under `/run/artex-private`, as `docker-compose.signal.yml` does |
-| C13 | only with `ARTEX_SANDBOX=off`. The per-task groups (gid 1000000000-2999999999) are not mapped in the container's user namespace (rootless engines and `userns-remap` usually map only 0-65535), or `/proc/self/gid_map` cannot be read | `degraded` | run the container without a user namespace remap, as the shipped Compose file does. While C13 fails, a task's tool shell cannot start (setpriv refuses the group); it never starts without the group |
+| C13 | only with `ARTEX_SANDBOX=off`. The per-task groups (gid 1000000000-2999999999) are not mapped in the container's user namespace (rootless engines and `userns-remap` usually map only 0-65535), or `/proc/self/gid_map` cannot be read | a warning in the isolation status (the status stays `enforced`) | run the container without a user namespace remap, as the shipped Compose file does. While C13 fails, a task's tool shell cannot start (setpriv refuses the group); it never starts without the group, and Pause and Stop report `not_confirmed` |
 
 C7-C9 are warnings when their probe ran and connected; the status stays `enforced` and the UI shows the yellow notice.
 When a probe cannot run (`python3`, `timeout` or `bash` missing) or gives no answer, the check degrades: it proved

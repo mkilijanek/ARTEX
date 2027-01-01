@@ -97,7 +97,9 @@ type Engine struct {
 	sandboxClient  SandboxClient
 	sandboxMode    string
 	sandboxDataDir string
-	debounce       time.Duration
+	// offIso is the isolation the off-mode kill asks (#940); nil means sandbox.Current(). Tests inject a fake.
+	offIso   offKillIsolation
+	debounce time.Duration
 
 	bc *Broadcaster // live activity pub/sub (SSE)
 
@@ -192,9 +194,9 @@ func (e *Engine) SetSandbox(client SandboxClient, mode, dataDir string) {
 	e.sandboxDataDir = dataDir
 }
 
-func (e *Engine) killSandboxTask(taskID string) ToolStop {
+func (e *Engine) killSandboxTask(taskID string, record bool) ToolStop {
 	if e.sandboxMode == sandbox.ModeOff {
-		return e.killOffModeTask(taskID) // #940: no runner sandbox to kill; end the task's escaped tool processes
+		return e.killOffModeTask(taskID, record) // #940: no runner sandbox to kill; end the task's escaped tool processes
 	}
 	na := ToolStop{State: StopNotApplicable}
 	if e.sandboxClient == nil || e.sandboxMode != sandbox.ModeRequired {
@@ -227,7 +229,7 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Con
 func (e *Engine) Pause(taskID string, cause error) ToolStop {
 	e.paused.Store(taskID, true)
 	e.cancelExec(taskID, cause)
-	return e.killSandboxTask(taskID)
+	return e.killSandboxTask(taskID, true)
 }
 
 // BeginDelete installs an execution barrier before task data/files are removed.
@@ -243,7 +245,7 @@ func (e *Engine) BeginDelete(taskID string) bool {
 	e.paused.Store(taskID, true)
 	e.deleteMu.Unlock()
 	e.cancelExec(taskID, agent.AbortTaskDeleted)
-	e.killSandboxTask(taskID)
+	e.killSandboxTask(taskID, false) // the task is about to be deleted: log only, no activity row for it
 	return true
 }
 
@@ -295,13 +297,16 @@ func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
 // StopTask permanently stops every long-lived goroutine and removes all Engine
 // state for a successfully deleted task. The delete barrier remains installed
 // until cleanup finishes, so no new task operation can race the teardown.
-func (e *Engine) StopTask(taskID string) {
+//
+// It returns the outcome of the per-task kill of tool processes (#940) for the delete response. The kill is logged
+// only: the task's data is already removed, so no activity is written for it.
+func (e *Engine) StopTask(taskID string) ToolStop {
 	e.deleteMu.Lock()
 	e.deleting.Store(taskID, true)
 	e.deleteMu.Unlock()
 
 	e.cancelExec(taskID, agent.AbortTaskDeleted)
-	e.killSandboxTask(taskID)
+	stop := e.killSandboxTask(taskID, false)
 	e.runtimeMu.Lock()
 	rt := e.runtimes[taskID]
 	if rt != nil {
@@ -341,6 +346,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
+	return stop
 }
 
 // cancelExec cancels a task's current per-task exec context (any in-flight

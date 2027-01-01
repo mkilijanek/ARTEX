@@ -48,11 +48,12 @@ type ToolStop struct {
 //     environment still holds the task's mark are ended; one started with a cleared environment survives. The
 //     outcome is never StopConfirmed.
 //
-// Every outcome is logged and recorded on the task's activity; a failure is an error row, never ignored.
-func (e *Engine) killOffModeTask(taskID string) ToolStop {
+// Every outcome is logged. With record (Pause) it is also recorded on the task's activity, a failure as an error row;
+// the delete paths log only, because the task's data is removed or about to be.
+func (e *Engine) killOffModeTask(taskID string, record bool) ToolStop {
 	out := e.offModeKill(taskID)
 	log.Printf("[sandbox] off mode: tool processes of task %s: %s %s", taskID, out.State, out.Detail)
-	if e.m != nil {
+	if record && e.m != nil {
 		if t, ok := e.m.Task(taskID); ok && t.Store != nil {
 			sum := "tool processes of this task ended; none left (ARTEX_SANDBOX=off)"
 			switch out.State {
@@ -76,6 +77,9 @@ type offKillIsolation interface {
 }
 
 func (e *Engine) offModeKill(taskID string) ToolStop {
+	if e.offIso != nil {
+		return offModeKillWith(e.offIso, taskID)
+	}
 	return offModeKillWith(sandbox.Current(), taskID)
 }
 
