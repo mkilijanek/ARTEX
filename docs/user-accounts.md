@@ -113,7 +113,10 @@ The roles separate the API. They do not make an analyst unable to run code:
    (`create_skill`, `update_skill_file`, `create_custom_tool`, `update_custom_tool`, `create_mcp`, `update_mcp`) stop at
    an approval that only the admin can decide; an analyst sees the item with its content redacted. Because sessions
    have no owner, an analyst can still post into a conversation an admin started, and a model's tool-call arguments
-   for these tools are visible in shared conversations.
+   for these tools are visible in shared conversations. Runs of the custom tool editor's test button are recorded
+   under `custom_tool_test` with the same treatment: the record (command, script or request, with stored
+   credentials masked) is shown to the admin only, an approval for it is decided by the admin only, and it is not
+   offered on a chat bridge.
 4. **Workspace** is limited for analysts to `tasks`, `sessions`, `spill`, `drafts` and `noa`; the admin sees the whole
    data directory.
 5. **LLM Recording and Tool Execution** are visible to analysts and show raw prompts and command lines (the recorder

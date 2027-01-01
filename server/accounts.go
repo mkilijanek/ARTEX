@@ -186,14 +186,15 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, tok
 	return p, true
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
+// extractToken reads the JWT from the Authorization: Bearer header or the ?token= query parameter (EventSource, which
+// cannot set a header). Both are put on the request by the caller. The artex_token cookie is NOT a credential: the
+// browser attaches it on its own, also to a request that a page of another origin on the same site sends (another port
+// of the host, a sibling subdomain; SameSite=Lax does not separate them), so accepting it let such a page change state
+// with the operator's session (GHSA-722v-v7rm-x93c). The panel sends the header on every API call; the cookie only
+// tells the web route guard that a session exists.
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
-	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
-		return c.Value
 	}
 	return r.URL.Query().Get("token")
 }
