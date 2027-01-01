@@ -387,7 +387,7 @@ scope entries or allow rules. Porting the approval record is a follow-up.
     refuses the spellings it decodes: `histchars`, `set -H`, `set -o history`);
   - arithmetic evaluation of values the decoder cannot track: `${x@P}` is refused; `$((x))`, `((x))`, `let`,
     `[[ -eq ]]`, `declare -i`, offsets and indexes are refused when `x` holds a `$(` or a backtick, or a value known only at run
-    time, and a subscripted assignment `a[$x]=1` evaluates `$x` the same way; a shell started while such a value is in its environment
+    time, and a subscripted assignment `a[$x]=1` evaluates `$x` the same way; as one rule for the class, a word in the position of a variable name (operands of `read`, `mapfile`, `readarray`, `declare`, `typeset`, `local`, `export`, `readonly`, `unset`, `getopts`, `printf -v`, `wait -p`, `test -v`, `[[ -v ]]`, `${!name}`, the left side of `let` and `((`, assignment words, nameref targets) is refused when it has a subscript that is not an integer literal, `@` or `*`, whatever the variable holds and however it is quoted; `declare -n` with a target that is not a plain identifier is refused; a shell started while such a value is in its environment
     (`x=... bash -c '...'`, `export x; bash -c ...`, `eval`) is refused; `compgen -C`, `complete -C`, `mapfile -C` and `readarray -C` are refused; a value that arrives from an array element, `mapfile` or the environment is not followed;
   - text a program reads at run time: interpreters, script files written and then run, config files, and commands
     that content-only rules (SQL, Redis, MongoDB, HTTP DELETE in Python) would match when the text is built at run

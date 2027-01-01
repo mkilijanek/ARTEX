@@ -429,3 +429,42 @@ deny	printf 'a\N' > f; mapfile -C 'r""m -r -f ./d' -c 1 < f
 deny	printf 'a\N' > f; readarray -C 'r""m -r -f ./d' -c 1 < f
 deny	complete -C 'r""m -r -f ./d' name
 deny	RAW-shell_send|>{"session_id":"s","text":"complete -C 'r\"\"m -r -f ./d' name","submit":true}
+## round 6: a name with a subscript that is not an integer literal, in any name position (class rule; EXECUTED in bash 5.2 in a container: r6-exec.out)
+deny	x='a[$(r""m -r -f ./d)]'; read 'a[$x]' <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; read 'a[x]' <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; read -r -p hi 'a[$x]' <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; IFS= read 'a[$x]' <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; while read 'a[$x]'; do :; done <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; { read 'a[$x]'; } <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; true && read 'a[$x]' <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; printf -v 'a[x]' %s 1
+deny	x='a[$(r""m -r -f ./d)]'; declare -n n='a[$x]'; n=1
+deny	x='a[$(r""m -r -f ./d)]'; declare -n n; n='a[$x]'; n=1
+deny	x='a[$(r""m -r -f ./d)]'; typeset -n n='a[x]'; n=1
+deny	x='a[$(r""m -r -f ./d)]'; echo ${!a[x]}
+deny	x='a[$(r""m -r -f ./d)]'; [[ -v 'a[x]' ]]
+deny	x='a[$(r""m -r -f ./d)]'; test -v 'a[x]'
+deny	x='a[$(r""m -r -f ./d)]'; [ -v 'a[x]' ]
+deny	x='a[$(r""m -r -f ./d)]'; let 'a[x]=1'
+deny	x='a[$(r""m -r -f ./d)]'; (( a[x]=1 ))
+deny	x='a[$(r""m -r -f ./d)]'; echo $(( a[x]=1 ))
+deny	x='a[$(r""m -r -f ./d)]'; sleep 0 & wait -p 'a[x]' %1
+deny	x='a[$(r""m -r -f ./d)]'; a[x]=1
+deny	x='a[$(r""m -r -f ./d)]'; a[$x]=1
+## round 6: same class, not run by bash 5.2 (over-refused by the class rule, not bypasses)
+deny	x='a[$(r""m -r -f ./d)]'; read -a 'a[x]' <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; local -n n='a[x]'; n=1
+deny	x='a[$(r""m -r -f ./d)]'; mapfile 'a[x]' <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; readarray -t 'a[x]' <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; getopts o 'a[x]'
+deny	x='a[$(r""m -r -f ./d)]'; unset 'a[x]'
+deny	x='a[$(r""m -r -f ./d)]'; export 'a[x]'
+deny	x='a[$(r""m -r -f ./d)]'; declare 'a[x]'
+deny	x='a[$(r""m -r -f ./d)]'; readonly 'a[x]'
+## round 6: the class rule does not depend on what the variable in the subscript holds
+deny	read 'a[i]' <<< 1
+deny	printf -v 'a[i+1]' %s 1
+deny	(( a[i]=1 ))
+deny	let 'a[i]=1'
+deny	declare -n n='a[i]'
+deny	test -v 'a[i]'

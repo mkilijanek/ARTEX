@@ -33,6 +33,7 @@ package cmdpolicy
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -440,6 +441,7 @@ type varVal struct {
 	unknown bool
 	wild    bool // some value is only known at run time (a command's output, read, ...)
 	integer bool // declare -i: assigned values are evaluated as arithmetic
+	nameref bool // declare -n: what is assigned names another variable
 }
 
 const (
@@ -1229,6 +1231,14 @@ func (l *lexer) braced(inner string, quoted bool, text string) (word, error) {
 			return nil, err
 		}
 	}
+	// ${!name} names a variable: a subscripted name is evaluated as arithmetic.
+	if strings.HasPrefix(inner, "!") {
+		if k := strings.IndexByte(inner, '['); k > 0 {
+			if e := strings.IndexByte(inner[k:], ']'); e < 0 || !nameRe.MatchString(inner[1:k+e+1]) {
+				return nil, incomplete("${!name[...]} evaluates a subscript that is not an integer literal")
+			}
+		}
+	}
 	// ${v:offset:length} and ${v[index]} evaluate their operands as arithmetic.
 	n := 0
 	for n < len(inner) && isNameRune(rune(inner[n]), n > 0) {
@@ -1609,7 +1619,7 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 	}
 	v := l.vars[name]
 	if certain || v == nil {
-		nv := &varVal{integer: v != nil && v.integer}
+		nv := &varVal{integer: v != nil && v.integer, nameref: v != nil && v.nameref}
 		if !certain {
 			nv.unknown = true // the value it had before: from the environment, or unset
 		}
@@ -3673,6 +3683,9 @@ func (l *lexer) arith(src []rune) error {
 	if err := l.scanSubstitutions(src); err != nil {
 		return err
 	}
+	if lhsSubscript(string(src)) {
+		return incomplete("an arithmetic expression assigns to a subscripted name whose subscript is not an integer literal")
+	}
 	if err := l.b.spend(len(src) * chSize); err != nil {
 		return err
 	}
@@ -3708,14 +3721,22 @@ func (l *lexer) checkEval(c simpleCmd) {
 	for p < len(c.words) {
 		// name[subscript]=value: the subscript is evaluated as arithmetic.
 		if sub, ok := l.subscriptAssign(c.words[p]); ok {
-			if l.arithText(sub) {
-				refuse("an array subscript in an assignment evaluates a value that may hold a command substitution")
+			if !literalSubscript(sub) || l.arithText(sub) {
+				refuse("an assignment to a subscripted name whose subscript is not an integer literal evaluates the subscript as arithmetic")
 				return
 			}
 			p++
 			continue
 		}
 		if name, val, ok := assignment(c.words[p]); ok {
+			if v := l.vars[strings.TrimSuffix(name, "+")]; v != nil && v.nameref {
+				for _, t := range l.wordTexts(val) {
+					if t != "" && !isName(t) {
+						refuse("an assignment to a nameref names a target that is not a plain identifier")
+						return
+					}
+				}
+			}
 			if v := l.vars[strings.TrimSuffix(name, "+")]; v != nil && v.integer {
 				for _, t := range l.wordTexts(val) {
 					if l.arithText(t) {
@@ -3779,6 +3800,10 @@ func (l *lexer) checkEval(c simpleCmd) {
 				integer = true
 			}
 		}
+	}
+	if why := l.nameOperands(prog, texts); why != "" {
+		refuse(why)
+		return
 	}
 	for _, t := range texts {
 		if i := strings.IndexByte(t, '['); i >= 0 && (strings.Contains(t[i:], "$(") || strings.Contains(t[i:], "`")) {
@@ -3967,4 +3992,136 @@ func (l *lexer) holdsCode(prefix []string) bool {
 		}
 	}
 	return false
+}
+
+// ---------------------------------------------------------------------------
+// Names with subscripts
+
+// A word in the position of a variable NAME (an operand of read, printf -v, declare,
+// a nameref target, ...) is evaluated by bash as name[subscript], and the subscript
+// is arithmetic: a[$(cmd)] and a[x] (x holding a[$(cmd)]) run cmd. One rule for the
+// class: a name with [ is refused unless its subscript is a decimal integer, @ or *.
+var nameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\[([0-9]+|@|\*)\])?$`)
+
+// lhsRe finds an assignment to a subscripted name inside an arithmetic expression.
+var lhsRe = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*\[([^\]]*)\]\s*(?:\*\*|<<|>>|[-+*/%&|^])?=(?:[^=]|$)`)
+
+// literalSubscript reports whether sub is a decimal integer, @ or *.
+func literalSubscript(sub string) bool {
+	return nameRe.MatchString("a[" + sub + "]")
+}
+
+// lhsSubscript reports whether the arithmetic expression assigns to name[sub] with a
+// sub that is not a literal.
+func lhsSubscript(expr string) bool {
+	if !strings.Contains(expr, "[") {
+		return false
+	}
+	for _, m := range lhsRe.FindAllStringSubmatch(expr, -1) {
+		if !literalSubscript(m[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func badName(t string) bool { return strings.Contains(t, "[") && !nameRe.MatchString(t) }
+
+// optionValues lists the options of builtins that take a value (as the next word when
+// they end a cluster, attached otherwise).
+var optionValues = map[string]string{
+	"read": "dnNptui", "mapfile": "dnOsuCc", "readarray": "dnOsuCc",
+}
+
+// nameOperands returns why a builtin's operands name a subscripted variable that
+// cannot be accepted, or "".
+func (l *lexer) nameOperands(prog string, texts []string) string {
+	const why = " names a variable with a subscript that is not an integer literal, and bash evaluates it as arithmetic"
+	// operands: the words that are not options (and not the values of options).
+	var operands []string
+	withVal := optionValues[prog]
+	for i := 0; i < len(texts); i++ {
+		t := texts[i]
+		if t == "--" {
+			operands = append(operands, texts[i+1:]...)
+			break
+		}
+		if len(t) > 1 && t[0] == '-' {
+			if k := strings.IndexAny(t[1:], withVal); withVal != "" && k >= 0 && k == len(t)-2 {
+				i++ // the value is the next word
+			}
+			continue
+		}
+		operands = append(operands, t)
+	}
+	switch prog {
+	case "read", "mapfile", "readarray":
+		for _, o := range operands {
+			if badName(o) {
+				return prog + why
+			}
+		}
+	case "printf":
+		for i, t := range texts {
+			n := ""
+			if t == "-v" && i+1 < len(texts) {
+				n = texts[i+1]
+			} else if strings.HasPrefix(t, "-v") && len(t) > 2 {
+				n = t[2:]
+			}
+			if badName(n) {
+				return "printf -v" + why
+			}
+		}
+	case "declare", "typeset", "local", "export", "readonly", "unset":
+		nameref := false
+		if prog == "declare" || prog == "typeset" || prog == "local" {
+			for _, t := range texts {
+				if len(t) > 1 && t[0] == '-' && t[1] != '-' && strings.Contains(t, "n") {
+					nameref = true
+				}
+			}
+		}
+		for _, o := range operands {
+			name, val, has := strings.Cut(o, "=")
+			if badName(name) {
+				return prog + why
+			}
+			if nameref {
+				if has && val != "" && !isName(val) {
+					return prog + " -n names a target that is not a plain identifier"
+				}
+				if isName(name) && len(l.vars) < MaxVars {
+					if v := l.vars[name]; v != nil {
+						v.nameref = true
+					} else {
+						l.vars[name] = &varVal{unknown: true, nameref: true}
+					}
+				}
+			}
+		}
+	case "getopts":
+		if len(operands) > 1 && badName(operands[1]) {
+			return "getopts" + why
+		}
+	case "wait":
+		for i, t := range texts {
+			if t == "-p" && i+1 < len(texts) && badName(texts[i+1]) {
+				return "wait -p" + why
+			}
+		}
+	case "test", "[", "[[":
+		for i, t := range texts {
+			if (t == "-v" || t == "-R") && i+1 < len(texts) && badName(texts[i+1]) {
+				return prog + " " + t + why
+			}
+		}
+	case "let":
+		for _, t := range texts {
+			if lhsSubscript(t) {
+				return "let assigns to a subscripted name whose subscript is not an integer literal"
+			}
+		}
+	}
+	return ""
 }

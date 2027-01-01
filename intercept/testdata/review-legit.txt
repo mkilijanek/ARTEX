@@ -116,3 +116,13 @@ allow	compgen -c | head -3
 allow	mapfile -t lines < f; echo ${#lines[@]}
 allow	env -S '-- ls -la'
 allow	x=5 bash -c 'echo $((x+1))'
+## round 6 (names with literal subscripts and prompts with brackets stay allowed)
+allow	read -p '[y/n] ' ans <<< y; echo $ans
+allow	read 'a[1]' <<< 1
+allow	printf -v 'a[2]' %s 1
+allow	declare -n n=arr; n=x
+allow	test -v HOME
+allow	echo ${!arr[@]}
+allow	getopts ab opt
+allow	i=1; let i=i+1
+allow	(( a[1]=3 ))
