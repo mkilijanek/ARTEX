@@ -618,6 +618,16 @@ server {
 }
 ```
 
+**The event streams carry the session token in the URL.** The panel opens `/api/logs/stream`, `/api/exploration/activity/stream` and `/api/side-questions/{id}/events` with `EventSource`, which cannot set a header, so the token travels as `?token=...` (only on `GET`/`HEAD` of these three paths; every other route needs the `Authorization: Bearer` header). ARTEX itself never logs the query and answers these requests with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, but **your proxy sees the URL**. The default nginx `combined` log format writes `$request`, which includes the query, so log the path only:
+
+```nginx
+# $uri is the path without the query string; do not use $request, $request_uri or $args here
+log_format artex '$remote_addr [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent';
+access_log /var/log/nginx/artex.access.log artex;
+```
+
+nginx's `error_log` also prints the full request line (with the query) when an upstream error occurs on a stream, and a cache or CDN in front must not cache these paths; restrict who can read those logs until the streams stop using a URL token (a short-lived, purpose-bound stream ticket is planned as a separate issue after v0.9.0m). Treat a token that reached a log as exposed: changing the password ends every session of the account.
+
 > Only when SSE needs a different origin from the page (e.g. a dedicated subdomain) should you set `NEXT_PUBLIC_SSE_BASE` **at build time** (this variable is baked into the static bundle during `next build`; setting it at container runtime has no effect).
 
 Behind a reverse proxy every client reaches ARTEX from the proxy's address, so they all share one login throttle
