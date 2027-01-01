@@ -17,7 +17,7 @@ registry=${ARTEX_RELEASE_REGISTRY:-ghcr.io/${repo%%/*}}
 key=${ARTEX_SIGNING_KEY:-$HOME/.ssh/id_ed25519}
 identity=${ARTEX_SIGNING_IDENTITY:-10347676+mkilijanek@users.noreply.github.com}
 signers=$(cd "$(dirname "$0")/.." && pwd)/release-signers
-images=(artex artex-runner artex-worker artex-egress-proxy)
+images=(artex artex-runner artex-worker artex-egress-proxy artex-signal)
 out=dist-sign
 mkdir -p "$out"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -44,6 +44,15 @@ stmt="$out/$tag.statement"
     echo "image: $registry/$i@$d"
   done
 } > "$stmt"
+
+# From v0.9.0m the owner signs the statement of the verified staged digests as the tag message before the release is
+# approved (scripts/release/release-statement.sh, docs/release/RELEASE-PROCESS.md). The published release must match it.
+msg=$(git cat-file tag "$tag" | sed '1,/^$/d' | sed '/^-----BEGIN SSH SIGNATURE-----$/,$d')
+if [ "$(head -n 1 <<< "$msg")" = "artex-release-statement v1" ]; then
+  diff -u <(sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' <<< "$msg") "$stmt" \
+    || { echo "sign-release: the published release differs from the statement signed in tag $tag" >&2; exit 1; }
+  echo "sign-release: the published release matches the statement signed in tag $tag"
+fi
 
 rm -f "$stmt.sig"
 ssh-keygen -Y sign -f "$key" -n artex-release "$stmt" >/dev/null
