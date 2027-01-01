@@ -210,6 +210,11 @@ func queryTokenAllowed(r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
+	// Only the canonical spelling: a path that the client percent-encoded (an encoded slash, an encoded letter) is
+	// not the route's path as written here, whatever ServeMux makes of it.
+	if r.URL.RawPath != "" && r.URL.EscapedPath() != r.URL.Path {
+		return false
+	}
 	switch p := r.URL.Path; p {
 	case "/api/logs/stream", "/api/exploration/activity/stream":
 		return true
@@ -219,7 +224,18 @@ func queryTokenAllowed(r *http.Request) bool {
 			return false
 		}
 		id, ok = strings.CutSuffix(id, "/events")
-		return ok && id != "" && !strings.Contains(id, "/")
+		// One real segment: not empty, not a dot segment (ServeMux would clean it and redirect, with the query).
+		return ok && id != "" && id != "." && id != ".." && !strings.Contains(id, "/")
+	}
+}
+
+// noteQueryToken marks the response of a request that carries a ?token= query parameter as not to be stored and not
+// to be referred from: whatever the route answers (the stream, a 401, a redirect), a cache or a later Referer must
+// not keep or pass on the URL. Handlers must not weaken these headers (the streams use no-store themselves).
+func noteQueryToken(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" && r.URL.Query().Has("token") {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
 }
 
@@ -228,6 +244,7 @@ func queryTokenAllowed(r *http.Request) bool {
 // registrar (router.classGate) checks the class.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noteQueryToken(w, r)
 		if isPublicRequest(r) {
 			h.ServeHTTP(w, r)
 			return
