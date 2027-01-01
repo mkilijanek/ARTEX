@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/mkilijanek/artex/proxysecret"
 )
 
 // Markers written in place of secrets and of whole payloads.
@@ -62,6 +64,7 @@ type SecretSources struct {
 	EnvAPIKey   string             // the environment LLM key
 	EnvProxy    string             // the environment LLM proxy URL; its userinfo password is scrubbed
 	LLMProxies  []string           // every non-empty llm_profiles.proxy; handled like EnvProxy, but an unparseable one is counted
+	Proxies     []string           // the stored web-search and global proxy URLs
 	Credentials []CredentialSecret // task_credentials of this task
 }
 
@@ -174,17 +177,23 @@ func (b *ScrubberBuilder) Build() (*Scrubber, error) {
 		add(k, markerLLMAPIKey, "")
 	}
 	add(b.src.EnvAPIKey, markerLLMAPIKey, "")
+	// A proxy's secret is its password, or the user name when there is none (a token). It is read
+	// from the text too, so a value url.Parse refuses or misreads is still covered.
 	addProxy := func(raw string) error {
-		u, err := url.Parse(raw)
-		if err != nil {
-			return errors.New("the URL cannot be parsed") // url.Parse's error quotes the URL and its credentials
-		}
-		if u.User != nil {
-			if pw, ok := u.User.Password(); ok {
-				add(pw, markerLLMProxyCredential, u.User.Username())
+		user, secrets := proxysecret.Secrets(raw)
+		for _, v := range secrets {
+			add(v, markerLLMProxyCredential, user)
+			if user == "" && len(v) >= minScrubLen {
+				add(base64.StdEncoding.EncodeToString([]byte(v+":")), markerLLMProxyCredential, "")
 			}
 		}
+		if _, err := url.Parse(raw); err != nil {
+			return errors.New("the URL cannot be parsed") // url.Parse's error quotes the URL and its credentials
+		}
 		return nil
+	}
+	for _, p := range b.src.Proxies {
+		_ = addProxy(p) // scrubbed as read from the text; only LLM profile proxies are counted
 	}
 	if b.src.EnvProxy != "" {
 		if err := addProxy(b.src.EnvProxy); err != nil {
