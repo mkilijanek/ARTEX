@@ -1514,6 +1514,13 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	s.cfgMu.Lock()
+	storedProxy := s.llmCfg.Proxy
+	s.cfgMu.Unlock()
+	if err := checkSavedProxy(req.Proxy, storedProxy); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	cfg := agent.ConfigFromEndpoint(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy, req.EndpointMode)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
@@ -3893,6 +3900,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
 		"web_search_proxy":         proxy,                       // dedicated egress proxy (http/https/socks5), empty = direct
 		"global_proxy":             shownProxy,                  // global egress proxy (http/https/socks5) for server-side target traffic, not sandboxed task commands; empty = direct; credentials masked (GHSA-vh6w)
+		"global_proxy_error":       s.m.GlobalProxyError(),      // why requests through the global proxy are refused, or ""
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
 		"workers":                  s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
 		"task_concurrency_enabled": concOn,                      // task concurrency cap switch (default off)
@@ -4177,8 +4185,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.GlobalProxy != nil {
 		// Validation failure (bad scheme/host) is a client error, not a 500.
 		raw, err := s.globalProxyToStore(*req.GlobalProxy) // the masked form sent back keeps the credentials (GHSA-vh6w)
-		// An unreadable stored value sent back as its placeholder stays as it is: nothing to validate or apply.
-		kept := raw != "" && raw == s.m.GlobalProxy() && !traffic.ReadableProxyURL(raw)
+		// An unusable stored value sent back as its placeholder stays as it is: nothing to validate or apply.
+		kept := raw == s.m.GlobalProxy() && s.m.GlobalProxyError() != ""
 		if err == nil && !kept {
 			err = s.m.SetGlobalProxy(raw)
 		}

@@ -20,7 +20,7 @@ func (s *Server) trafficProxyView(r *http.Request) (string, bool) {
 	if p := principalOf(r); p == nil || p.Role != db.RoleAdmin {
 		return "", false
 	}
-	return traffic.ProxyWithoutUserinfo(s.m.ProxyAddr())
+	return traffic.ProxyWithoutUserinfo(s.m.GlobalProxy())
 }
 
 // globalProxyToStore maps the global_proxy of PUT /api/settings to the value to store: GET
@@ -28,4 +28,15 @@ func (s *Server) trafficProxyView(r *http.Request) (string, bool) {
 // stored credentials.
 func (s *Server) globalProxyToStore(submitted string) (string, error) {
 	return traffic.UnmaskProxyURL(strings.TrimSpace(submitted), s.m.GlobalProxy())
+}
+
+// checkSavedProxy refuses to store an LLM proxy the global proxy setting would refuse. The value
+// already stored may stay: an unrelated edit does not have to repair it, and it is refused in use.
+func checkSavedProxy(proxy, stored string) error {
+	proxy = strings.TrimSpace(proxy)
+	if proxy == "" || proxy == strings.TrimSpace(stored) {
+		return nil
+	}
+	_, err := traffic.ValidateProxyURL(proxy) // fixed texts: they never quote the value
+	return err
 }
