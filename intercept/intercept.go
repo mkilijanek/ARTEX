@@ -260,6 +260,13 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 	return i.cached, nil
 }
 
+// Ready loads the rule set and reports whether it could be read. Match treats a rule set it cannot read as no
+// match; a caller that must fail closed (the custom tool test endpoint) checks Ready first.
+func (i *Interceptor) Ready() error {
+	_, err := i.rules()
+	return err
+}
+
 // IsToolEnabled returns true if the named tool is in the intercept-enabled set
 // (i.e. it should enter the rule-matching path). Uses the same double-check lock
 // pattern as rules().
