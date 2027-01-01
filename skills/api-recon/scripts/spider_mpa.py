@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "k=v; k2=v2"] [--max 200] [--depth 4] [--insecure]
+spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "k=v; k2=v2"] [--max 200] [--depth 4] [--cafile lab-ca.pem]
 
 Reference template — not a turnkey product. Adjust --exclude, cookie, depth/max and other same-domain policies for the target before running.
 
@@ -14,24 +14,21 @@ the same origin and extracts:
 
 Stdlib only. Same-origin, bounded, polite. Provide --cookie for an authed crawl.
 
-TLS certificates and host names are verified (the system store; SSL_CERT_FILE names another bundle), so the
---cookie session is only sent over a verified connection. --insecure turns verification off for a lab target with a
-self-signed certificate: anyone on the path can then read the session. It prints a warning.
+TLS certificates and host names are always verified (the system store; SSL_CERT_FILE names another bundle), so the
+--cookie session is only sent over a verified connection. For a lab target with its own CA or a self-signed
+certificate, pass that certificate with --cafile: it is trusted in addition to the system store, and the host name
+must still match the certificate. There is no way to turn verification off.
 """
 import sys, os, re, ssl, argparse, urllib.error, urllib.request, urllib.parse, time
 from html.parser import HTMLParser
 from collections import deque
 
-INSECURE_WARNING = ("[!] --insecure: TLS certificates and host names are NOT verified; anyone on the network path "
-                    "can read the --cookie session. Use it only for a lab target with a self-signed certificate.")
-
-
-def tls_context(insecure=False):
-    """The TLS context of the crawl: verified by default; certificate and host name checks off only for --insecure."""
+def tls_context(cafile=None):
+    """The TLS context of the crawl: certificates and host names are always verified; cafile adds trusted
+    certificates (a lab CA or a self-signed certificate) to the system store."""
     ctx = ssl.create_default_context()
-    if insecure:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+    if cafile:
+        ctx.load_verify_locations(cafile=cafile)
     return ctx
 UA = "Mozilla/5.0 (spa-api-recon spider)"
 _env_ua = os.environ.get("ARTEX_USER_AGENT")
@@ -69,8 +66,8 @@ class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
             return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-def build_opener(insecure=False):
-    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls_context(insecure)), SameOriginRedirects())
+def build_opener(cafile=None):
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls_context(cafile)), SameOriginRedirects())
 
 OPENER = build_opener()
 _tls_warned = set()
@@ -93,7 +90,7 @@ def fetch(url, cookie):
             if o not in _tls_warned:
                 _tls_warned.add(o)
                 print(f"[!] TLS certificate of {url} not verified ({e.reason.verify_message}); nothing was sent. "
-                      "For a lab target with a self-signed certificate pass --insecure.", file=sys.stderr)
+                      "For a lab target with its own CA or a self-signed certificate pass it with --cafile.", file=sys.stderr)
         return "", ""
     except Exception:
         return "", ""
@@ -134,13 +131,14 @@ def main():
     ap.add_argument("--cookie", default=""); ap.add_argument("--max", type=int, default=200)
     ap.add_argument("--depth", type=int, default=4); ap.add_argument("--delay", type=float, default=0.1)
     ap.add_argument("--include", default=""); ap.add_argument("--exclude", default="logout|signout|delete|remove|destroy")
-    ap.add_argument("--insecure", action="store_true",
-                    help="do not verify TLS certificates or host names (lab targets with self-signed certificates only)")
+    ap.add_argument("--cafile", default="",
+                    help="PEM file of a lab CA or self-signed certificate to trust in addition to the system store")
     args = ap.parse_args()
     global OPENER
-    OPENER = build_opener(args.insecure)
-    if args.insecure:
-        print(INSECURE_WARNING, file=sys.stderr)
+    try:
+        OPENER = build_opener(args.cafile or None)
+    except (OSError, ssl.SSLError) as e:
+        ap.error(f"--cafile {args.cafile}: cannot load certificates ({e})")
     base = args.base if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", args.base) else "https://" + args.base
     crawl_origin = http_origin(base)
     if crawl_origin is None:

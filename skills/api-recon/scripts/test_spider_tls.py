@@ -1,5 +1,6 @@
 """spider_mpa.py verifies TLS certificates and host names by default, so the --cookie session is never sent over a
-connection an on-path party could terminate; --insecure turns verification off for lab targets and warns (#842).
+connection an on-path party could terminate. There is no switch that turns verification off; --cafile trusts a lab CA or
+self-signed certificate in addition, with the host name still checked (#992).
 Loopback HTTPS servers with a throwaway CA made by the openssl CLI at test time; synthetic data only.
 
 Run: python3 -m unittest skills/api-recon/scripts/test_spider_tls.py
@@ -29,6 +30,8 @@ def make_pki(d):
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
             "-subj", "/CN=spider-test-ca", "-addext", "basicConstraints=critical,CA:TRUE",
             "-addext", "keyUsage=critical,keyCertSign,cRLSign", cwd=d)
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "self.key", "-out", "self.pem", "-days", "2",
+            "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", cwd=d)
     for name, san in (("good", "IP:127.0.0.1"), ("wrong", "DNS:other.test")):
         with open(os.path.join(d, name + ".ext"), "w") as fh:
             fh.write(f"subjectAltName={san}\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
@@ -80,7 +83,7 @@ class TLS(unittest.TestCase):
         err = self.crawl(base)
         self.assertEqual(rec.snapshot(), [], "a request (with the session cookie) went over an unverified connection")
         self.assertIn("not verified", err)
-        self.assertIn("--insecure", err)
+        self.assertIn("--cafile", err)
 
     def test_host_name_mismatch_gets_no_request(self):
         base, rec = self.serve("wrong")  # trusted CA, certificate for another name
@@ -94,21 +97,41 @@ class TLS(unittest.TestCase):
         self.assertIn("/", [p for p, _ in calls])
         self.assertIn("/page", [p for p, _ in calls])
         self.assertTrue(all(c == COOKIE for _, c in calls), calls)
-        self.assertNotIn("--insecure", err)
+        self.assertNotIn("not verified", err)
 
-    def test_insecure_is_explicit_and_warns(self):
+    def test_cafile_trusts_a_lab_ca_and_a_self_signed_certificate(self):
+        for leaf, cafile in (("good", "ca.pem"), ("self", "self.pem")):
+            with self.subTest(leaf=leaf):
+                base, rec = self.serve(leaf)
+                self.crawl(base, "--cafile", os.path.join(self.pki, cafile))
+                calls = rec.snapshot()
+                self.assertIn("/", [p for p, _ in calls])
+                self.assertTrue(all(c == COOKIE for _, c in calls), calls)
+
+    def test_cafile_keeps_the_host_name_check(self):
+        base, rec = self.serve("wrong")
+        self.crawl(base, "--cafile", os.path.join(self.pki, "ca.pem"))
+        self.assertEqual(rec.snapshot(), [], "--cafile turned the host-name check off")
+
+    def test_no_switch_turns_verification_off(self):
         base, rec = self.serve("good")
-        err = self.crawl(base, "--insecure")
-        self.assertIn("/", [p for p, _ in rec.snapshot()])
-        self.assertIn("NOT verified", err)
+        for flag in ("--insecure", "-k", "--no-verify"):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit):
+                self.crawl(base, flag)
+        self.assertEqual(rec.snapshot(), [])
+
+    def test_unreadable_cafile_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.crawl("https://127.0.0.1:1", "--cafile", os.path.join(self.pki, "missing.pem"))
 
     def test_context_table(self):
         mod = load()
-        for insecure, mode, hostname in ((False, ssl.CERT_REQUIRED, True), (True, ssl.CERT_NONE, False)):
-            with self.subTest(insecure=insecure):
-                ctx = mod.tls_context(insecure)
-                self.assertEqual(ctx.verify_mode, mode)
-                self.assertEqual(ctx.check_hostname, hostname)
+        for cafile in (None, os.path.join(self.pki, "ca.pem")):
+            with self.subTest(cafile=cafile):
+                ctx = mod.tls_context(cafile)
+                self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+                self.assertTrue(ctx.check_hostname)
+        self.assertNotIn("CERT_NONE", mod.__loader__.get_source(mod.__name__) or "")
         # the module-level opener (used before main parses the flags) verifies
         https = [h for h in mod.OPENER.handlers if isinstance(h, mod.urllib.request.HTTPSHandler)]
         self.assertEqual(len(https), 1)
