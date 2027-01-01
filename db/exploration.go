@@ -232,6 +232,16 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 
 // AddGoal writes a goal node (state open).
 func (s *ExplorationStore) AddGoal(payload map[string]any, origin string) (int64, error) {
+	// "proof" and "superseded_proofs" are written only by ProveGoal and UpdateGoalPayload
+	// (the provenance of the evidence that met the goal); a goal created with one would
+	// look proven.
+	cp := make(map[string]any, len(payload))
+	for k, v := range payload {
+		if k != "proof" && k != "superseded_proofs" {
+			cp[k] = v
+		}
+	}
+	payload = cp
 	return s.AddNode("goal", payload, 0, "open", origin, nil)
 }
 
@@ -279,13 +289,69 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 // UpdateGoalPayload rewrites a goal node's payload text (and optional vulnclass);
 // scoped to kind='goal' so it can never mutate an intent/fact by id. Returns an
 // error if no such goal exists in this exploration.
+//
+// A proof belongs to the text it was approved for. When the text changes, a met goal is
+// reopened, its proves edges are removed and the old text and proof move to
+// superseded_proofs. An unchanged text keeps state and proof.
 func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockTaskForGoalWrite(tx, s.expID); err != nil {
+		return err
+	}
+	var state string
+	var old []byte
+	err = tx.QueryRow(`SELECT state, payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal' FOR UPDATE`,
+		id, s.expID).Scan(&state, &old)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("goal does not exist")
+	}
+	if err != nil {
+		return err
+	}
+	var prev struct {
+		Proof      json.RawMessage   `json:"proof"`
+		Superseded []json.RawMessage `json:"superseded_proofs"`
+	}
+	_ = json.Unmarshal(old, &prev)
 	payload := map[string]any{"text": text}
 	if vulnclass != "" {
 		payload["vulnclass"] = vulnclass
 	}
-	raw, _ := json.Marshal(payload)
-	return s.goalWrite(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	changed := goalText(old) != text
+	reopen := changed && state == "met"
+	if !changed && prev.Proof != nil {
+		payload["proof"] = prev.Proof
+	}
+	if changed && (reopen || prev.Proof != nil) {
+		entry, err := json.Marshal(map[string]any{"text": goalText(old), "proof": prev.Proof})
+		if err != nil {
+			return err
+		}
+		prev.Superseded = append(prev.Superseded, entry)
+	}
+	if len(prev.Superseded) > 0 {
+		payload["superseded_proofs"] = prev.Superseded
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2`, string(raw), id); err != nil {
+		return err
+	}
+	if reopen {
+		if _, err := tx.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, content_version=content_version+1 WHERE id=$1`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM exploration_edges WHERE exploration_id=$1 AND dst_id=$2 AND rel=$3`, s.expID, id, RelProves); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // goalWrite runs one goal mutation inside the terminal-transition fence
