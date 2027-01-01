@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/sandbox"
+	"github.com/mkilijanek/artex/traffic"
 	"github.com/mkilijanek/artex/useragent"
 )
 
@@ -670,10 +672,21 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
-	if spec.UseRecordingProxy && proxyStr != "" {
-		// The tool's configured headers are operator secrets, not evidence: the
-		// recorder stores a marker in their place (GHSA-g4mw-cg56-22h8).
-		defer s.m.Traffic().ProtectRequestHeaders(recordedSecretHeaders(spec.Headers, req.Header))()
+	if spec.UseRecordingProxy && recording {
+		// The tool's configured headers, its URL userinfo and credential-named query values
+		// and body fields are operator secrets, not evidence: the recorder removes them from
+		// what it stores and indexes, and keeps only metadata of a body it cannot redact
+		// safely (GHSA-g4mw-cg56-22h8). The call is marked on its proxy connection, so its
+		// redirect hops are covered too. A call the recorder cannot mark is refused.
+		headers, secrets := recordedCallSecrets(spec.Headers, req.Header, target)
+		if addr, end, marked := s.m.BeginToolCall(taskID, traffic.ToolCall{Headers: headers, Secrets: secrets}); marked {
+			defer end()
+			pu, perr := url.Parse(addr)
+			if addr == "" || perr != nil || tr == nil {
+				return refuse(codeRecorderUnavailable, "the recording proxy could not protect this call's secrets", 0)
+			}
+			tr.Proxy = http.ProxyURL(pu)
+		}
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000), Transport: tr}
 	// net/http copies the ORIGINAL request's headers onto every hop, so the strip runs on
@@ -723,6 +736,9 @@ const (
 	codeOriginMismatch  = "ORIGIN_MISMATCH"
 	codeTemplatedOrigin = "TEMPLATED_ORIGIN_NOT_ALLOWED"
 	codeRedirectBody    = "REDIRECT_BODY_REFUSED"
+	// codeRecorderUnavailable: the recorder could not mark the call, so its secrets could not be
+	// kept out of the stored traffic; the request is not sent (fail closed).
+	codeRecorderUnavailable = "RECORDER_UNAVAILABLE"
 )
 
 // customHTTPRefusal is a refusal made by the tool itself during a redirect.
@@ -929,6 +945,31 @@ func (s *Server) httpProxyTransportTask(spec httpExec, taskID int64) (tr *http.T
 var nonSecretHeaders = map[string]bool{
 	"Accept": true, "Accept-Encoding": true, "Accept-Language": true, "Content-Type": true,
 	"Content-Length": true, "Host": true, "User-Agent": true,
+}
+
+// recordedCallSecrets returns what the recorder must keep out of what it stores for a
+// call: the protected header values, including the Authorization header net/http derives
+// from URL userinfo, and every secret value the request carries (configured header values
+// and the token after a scheme word, the userinfo password).
+func recordedCallSecrets(configured map[string]string, sent http.Header, target *url.URL) (headers map[string]string, secrets []string) {
+	headers = recordedSecretHeaders(configured, sent)
+	for _, v := range headers {
+		secrets = append(secrets, v)
+		if _, tok, ok := strings.Cut(v, " "); ok {
+			secrets = append(secrets, strings.TrimSpace(tok))
+		}
+	}
+	if target != nil && target.User != nil {
+		user := target.User.Username()
+		pass, _ := target.User.Password()
+		if pass != "" {
+			secrets = append(secrets, pass) // the name is not a secret; the userinfo is dropped from the stored URL anyway
+		}
+		if sent.Get("Authorization") == "" {
+			headers["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+		}
+	}
+	return headers, secrets
 }
 
 // recordedSecretHeaders returns the values, as sent, of the tool's configured

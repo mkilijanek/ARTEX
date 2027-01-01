@@ -212,6 +212,8 @@ type Traffic struct {
 	readScope atomic.Pointer[TaskScope]
 	// protected holds request header values never to be stored (redact.go).
 	protected protectedHeaders
+	// calls maps a custom-tool call id to its protection (BeginToolCall).
+	calls sync.Map
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
@@ -526,7 +528,7 @@ type sink struct {
 func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f.Request != nil && f.Request.Header != nil {
 		// The task is read before the strip removes Proxy-Authorization.
-		s.observed.Store(f.Id, observedFlow{header: observedHeaders(f.Request), task: s.t.flowTask(f)})
+		s.observed.Store(f.Id, observedFlow{header: observedHeaders(f.Request), mark: s.t.flowTask(f)})
 		go func() {
 			<-f.Done()
 			s.observed.Delete(f.Id)
@@ -539,16 +541,16 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 // headers and the task the request is recorded for (0 = none).
 type observedFlow struct {
 	header http.Header
-	task   int64
+	mark   mark
 }
 
 // takeObserved returns and forgets the observed headers and task of f.
-func (s *sink) takeObserved(f *mproxy.Flow) (http.Header, int64) {
+func (s *sink) takeObserved(f *mproxy.Flow) (http.Header, mark) {
 	if v, ok := s.observed.LoadAndDelete(f.Id); ok {
 		o := v.(observedFlow)
-		return o.header, o.task
+		return o.header, o.mark
 	}
-	return nil, 0
+	return nil, mark{}
 }
 
 // ClientDisconnected forgets the connection's task attribution.
@@ -562,8 +564,8 @@ func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
 	}
-	h, task := s.takeObserved(f)
-	s.t.recordObserved(f, h, task)
+	h, m := s.takeObserved(f)
+	s.t.recordMarked(f, h, m)
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -610,6 +612,13 @@ func (t *Traffic) record(f *mproxy.Flow) { t.recordObserved(f, nil, 0) }
 // Requestheaders hook ran, in which case f.Request.Header is used and filtered
 // the same way. taskID is the task the exchange is attributed to (0 = none).
 func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header, taskID int64) {
+	t.recordMarked(f, observed, mark{task: taskID})
+}
+
+// recordMarked is recordObserved for the task and custom-tool call a connection's
+// marker names (task_scope.go, redact.go).
+func (t *Traffic) recordMarked(f *mproxy.Flow, observed http.Header, m mark) {
+	taskID := m.task
 	if t.dropForMaintenance() {
 		return
 	}
@@ -619,21 +628,34 @@ func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header, taskID in
 	defer t.wmu.Unlock()
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
-	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	now := exchangeClock()
 
 	ct := f.Response.Header.Get("Content-Type")
-	url := f.Request.URL.String()
 	if observed == nil {
 		observed = observedHeaders(f.Request)
 	}
 	t.redactProtected(observed) // custom-tool secrets (ProtectRequestHeaders)
-	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request, observed)))
-	respHead := sanitizeResponseHead(fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header)))
+	// A custom-tool call's secrets are removed from what is stored and indexed, before any
+	// of it is written: the URL, the request line and headers, and the bodies (blob store
+	// and full-text index included). Nothing is decided after this point.
+	ru, reqBody, respBody := f.Request.URL, f.Request.Body, f.Response.Body
+	respHeaderText := headerLines(f.Response.Header)
+	if m.call != "" {
+		p := t.callProtection(m.call)
+		p.redactHeaders(observed)
+		ru = p.redactURL(ru)
+		reqBody = p.redactRequestBody(f.Request.Body, f.Request.Header.Get("Content-Type"))
+		respBody = p.scrubBytes(f.Response.Body)
+		respHeaderText = p.scrub(respHeaderText)
+	}
+	url := ru.String()
+	tmpl := db.TemplatePath(ru.EscapedPath())
+	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, ru.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request, observed)))
+	respHead := sanitizeResponseHead(fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, respHeaderText))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
-	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	respB := t.spill(f.Response.Body, ct)
+	reqB := t.spill(reqBody, f.Request.Header.Get("Content-Type"))
+	respB := t.spill(respBody, ct)
 
 	tx, err := t.db.Begin()
 	if err != nil {

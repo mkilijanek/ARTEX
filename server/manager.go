@@ -844,6 +844,20 @@ func (m *Manager) TaskProxyAddr(taskID int64) string {
 	return m.ProxyAddr()
 }
 
+// BeginToolCall registers a custom-tool call of taskID with the traffic recorder, which
+// then removes the call's secrets from what it stores and indexes (traffic.BeginToolCall).
+// marked is false when capture is off: nothing is recorded, so there is nothing to
+// protect. With marked true, addr is the proxy address the call must use; it is "" when
+// the recorder could not mark the call, which the caller must treat as a refusal.
+// addr holds a credential of this process and must not be logged or shown to a model.
+func (m *Manager) BeginToolCall(taskID int64, c traffic.ToolCall) (addr string, end func(), marked bool) {
+	if m.traffic != nil && m.TrafficEnabled() {
+		addr, end = m.traffic.BeginToolCall(taskID, c)
+		return addr, end, true
+	}
+	return "", func() {}, false
+}
+
 // trafficReadTask names the tasks an agent read of the traffic store acts for: the
 // caller task scope of the run (delegateCallerTasks: its own task, a retest's, or
 // the tasks recorded for a trigger-created conversation, on every turn of it).
