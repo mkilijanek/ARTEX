@@ -184,12 +184,17 @@ func idnaMapOnly(p string) (string, error) {
 //     scheme://canonical-host[:port]/path...; in urlsOwn an IP-literal host is only
 //     rewritten to its own reading, never to its inet_aton reading.
 //
-// domains are canonical host names. A host or IP field egress cannot read is listed in
-// bad (and, for an IP field, in badIP): the gate refuses it while any rule is enabled
-// (fail closed).
+// domains are canonical host names. A host or IP field egress cannot read, or reads
+// differently from a decimal reader ("010.0.0.1"), and a URL whose authority parsers
+// disagree on, is listed in bad (and, for an unreadable IP field, in badIP): the gate
+// refuses it while any rule is enabled (fail closed). An address written so that it
+// has no own reading ("10.1", "0x0a.0.0.1") is listed in noOwn: the gate refuses the
+// whole set while an allow rule is enabled, so no other candidate can carry it past.
+// In urlsOwn the text of a URL as written is kept only when its host is a name: an
+// address literal is judged by the address, never by its spelling.
 type gateCands struct {
 	domains, ipsAll, ipsOwn, urlsAll, urlsOwn []string
-	bad, badIP                                []string
+	bad, badIP, noOwn                         []string
 }
 
 func addrStrings(as []netip.Addr) []string {
@@ -220,6 +225,12 @@ func gateCandidates(domains, ips, urls []string) gateCands {
 		}
 		for _, s := range addrStrings(ownAddrs(h)) {
 			add(&g.ipsOwn, "io", s)
+		}
+		switch lit := literalText(h); {
+		case twoReadings(lit):
+			g.bad = append(g.bad, h)
+		case len(ownAddrs(lit)) == 0:
+			g.noOwn = append(g.noOwn, h)
 		}
 		return true
 	}
@@ -258,7 +269,6 @@ func gateCandidates(domains, ips, urls []string) gateCands {
 			continue
 		}
 		add(&g.urlsAll, "ua", u)
-		add(&g.urlsOwn, "uo", u)
 		add(&g.urlsAll, "ua", canonicalGateURL(u, false))
 		add(&g.urlsOwn, "uo", canonicalGateURL(u, true))
 		// The host is read the way a browser or a WHATWG parser reads it, not only the
@@ -271,6 +281,9 @@ func gateCandidates(domains, ips, urls []string) gateCands {
 			continue
 		}
 		host(h)
+		if len(candidateAddrs(h, true)) == 0 {
+			add(&g.urlsOwn, "uo", u)
+		}
 		for _, own := range []bool{false, true} {
 			if c, cok := gateURLHost(h, own); cok {
 				if port != "" {
@@ -287,11 +300,38 @@ func gateCandidates(domains, ips, urls []string) gateCands {
 	return g
 }
 
+// literalText is an address literal as the readers see it: IDNA-mapped, without
+// brackets and trailing dots.
+func literalText(h string) string {
+	h = strings.TrimSpace(h)
+	if !isASCII(h) {
+		if m, err := idnaMapOnly(h); err == nil {
+			h = m
+		}
+	}
+	return strings.TrimRight(strings.Trim(h, "[]"), ".")
+}
+
+// twoReadings reports whether a decimal reader and egress (inet_aton) both read s as
+// an address, and as different ones: "010.0.0.1" is 10.0.0.1 and 8.0.0.1.
+func twoReadings(s string) bool {
+	loose, ok := ipmatch.ParseAddrLoose(s)
+	if !ok {
+		return false
+	}
+	c, ok := CanonicalEgressHost(s)
+	if !ok {
+		return true
+	}
+	a, err := netip.ParseAddr(c)
+	return err != nil || a.WithZone("").Unmap() != loose
+}
+
 // ownAddrs is the reading an allow rule may be matched against: the address as written
 // (ipmatch.ParseAddrLoose), and only when egress dials the same address. A spelling the
 // two readings disagree on ("010.0.0.1" is 10.0.0.1 to ParseAddrLoose's decimal reading
 // and 8.0.0.1 to getaddrinfo's octal one) has no own reading: no allow rule matches it,
-// while block rules still test both readings (candidateAddrs).
+// while block rules test both readings (candidateAddrs).
 func ownAddrs(s string) []netip.Addr {
 	own := candidateAddrs(s, false)
 	if len(own) == 0 {
@@ -351,6 +391,15 @@ func gateURLParts(raw string) (scheme, host, port, rest string, ok bool) {
 		end = len(s)
 	}
 	auth, rest := s[:end], strings.ReplaceAll(s[end:], "\\", "/")
+	// WHATWG parsers end the authority at "\\", curl does not: with "@" behind it the
+	// two name different hosts, so no host can be read.
+	slashAuth := s
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		slashAuth = s[:i]
+	}
+	if strings.ContainsRune(slashAuth, '\\') && strings.ContainsRune(slashAuth, '@') {
+		return "", "", "", "", false
+	}
 	if at := strings.LastIndexByte(auth, '@'); at >= 0 {
 		auth = auth[at+1:]
 	}
@@ -539,6 +588,9 @@ func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips
 		return AssetGateDecision{Allowed: false, Reason: fmt.Sprintf("Host or address %q cannot be canonicalised, so the task's interception rules cannot be applied", g.bad[0])}
 	}
 	if hasEnabledRule(allowRules) {
+		if len(g.noOwn) > 0 {
+			return AssetGateDecision{Allowed: false, Reason: fmt.Sprintf("Address %q is not in canonical form, so the task's allow rules cannot be applied; write it as dotted decimal (e.g. 10.0.0.1)", g.noOwn[0])}
+		}
 		if !matchAllowRules(allowRules, g.domains, g.ipsOwn, g.urlsOwn) {
 			return AssetGateDecision{Allowed: false, Reason: "Not in the task's allowed (whitelist) scope; testing is not permitted"}
 		}

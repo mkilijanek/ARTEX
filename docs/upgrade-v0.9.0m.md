@@ -400,6 +400,16 @@ proxy's handling of target certificates, are unchanged.
   stored values stay as they are, and a historical row stored as `unknown` with no rule and a `[model]` reason is
   read as `model`; listing, filtering and archive restore use the same expression. The classification is a label
   only and plays no part in authorization. Migration `5026` stays the last migration of this release.
+- **Asset interception rules read addresses the way they are dialled** *(#950)*. With task or global interception
+  rules enabled, `insert_assets` and `add_intent` now refuse:
+  - an IPv4 address with leading zeros (`010.0.0.1`), **also when a rule allows the address**: a decimal reader sees
+    `10.0.0.1`, the resolver dials `8.0.0.1`. Write the address as plain dotted decimal;
+  - a URL with `\` and `@` in its authority, which URL parsers read as different hosts;
+  - while an allow rule is enabled, any other non-canonical IPv4 spelling (`10.1`, `0x0a.0.0.1`, `167772161`) in any
+    field of the asset, even if another field is in the allowed set.
+
+  An allow rule also no longer matches the text of a URL whose host is an address literal; it matches the canonical
+  address. Block rules are at least as strict as before.
 
 ## Other fixes in scope
 
