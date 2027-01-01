@@ -322,8 +322,8 @@ proxy's handling of target certificates, are unchanged.
   empty field clears it, and a new value of that shape is refused. Nothing is migrated; a rollback shows and accepts
   the stored value as before.
 - **LLM and web-search proxy credentials** *(#842, GHSA-vh6w-8q8w-qc48)*. The same masking applies to the LLM,
-  LLM-profile and web-search proxies. Errors from LLM tests and model listing have the proxy's secrets removed.
-  **Behaviour changes:** model listing with a proxy it cannot use is refused instead of connecting directly; an LLM
+  LLM-profile and web-search proxies. The proxy's secrets are removed from LLM setup errors and the connection-test log line.
+  **Behaviour changes:** model listing with a proxy it cannot use is refused; an LLM
   proxy with an ambiguous `@` is refused; a stored web-search proxy that cannot be read safely (including one with a
   path or query) disables web search until it is entered again. The report export also removes the web-search and
   global proxy secrets and proxy tokens given as a user name.
@@ -333,7 +333,8 @@ proxy's handling of target certificates, are unchanged.
   that depends on the proxy: captured traffic, WebFetch, custom tools and tool egress through the forwarder. Nothing
   is sent directly and the value is never dialled. The settings page shows the error; enter a valid value or clear the
   field. Before this release such a value was ignored with capture on (targets were dialled directly). Saving an LLM
-  profile or the LLM settings with a new proxy of that shape is refused; a value already stored stays until changed.
+  profile or the LLM settings with a new proxy of that shape is refused; a value already stored is never changed
+  by saving the form back, and one without a usable scheme and host blocks saving that profile until it is corrected.
 - **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header

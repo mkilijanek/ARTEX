@@ -191,7 +191,8 @@ func TestLLMProfileSaveRefusesAnAmbiguousProxy(t *testing.T) {
 			t.Errorf("POST /api/llm with %q: %d", bad, w.Code)
 		}
 	}
-	// Allowed use: a value stored before stays through an unrelated edit, and a good one is saved.
+	// A value stored before is never changed by saving its form back: the LLM endpoint guard
+	// (GHSA-pm4x) refuses the save until the proxy is corrected. A good value is then saved.
 	if _, err := s.m.pg.Exec(`UPDATE llm_profiles SET proxy='proxy.internal:3128' WHERE id=$1`, pid); err != nil {
 		t.Fatal(err)
 	}
@@ -202,8 +203,8 @@ func TestLLMProfileSaveRefusesAnAmbiguousProxy(t *testing.T) {
 	for _, p := range list.Profiles {
 		if p["name"] == "failclosed" {
 			w := request("POST", "/api/llm/profiles", fmt.Sprintf(`{"id":%d,"name":"failclosed","format":"ollama","model":"m2","proxy":%q}`, pid, p["proxy"]))
-			if w.Code != 200 || stored() != "proxy.internal:3128" {
-				t.Errorf("unrelated edit: %d, stored %q", w.Code, stored())
+			if w.Code != 400 || stored() != "proxy.internal:3128" {
+				t.Errorf("saving the form back: %d, stored %q", w.Code, stored())
 			}
 		}
 	}

@@ -571,7 +571,8 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{CheckRedirect: RefuseProviderRedirect, Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil
+	// Every dial and request target goes through the LLM endpoint guard (GHSA-pm4x, GHSA-39w9).
+	return &http.Client{CheckRedirect: RefuseProviderRedirect, Transport: quotaAwareTransport{base: guardLLMTransport(transport, proxy), sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil
 }
 
 // MaxUserAgentLen bounds a custom User-Agent value, in characters (the same as its Latin-1 bytes). Generous for real UA strings

@@ -177,6 +177,8 @@ type triggeredRun struct {
 	taskDesc  string // task description (task-level, same across one task); rendered once when merged
 	taskGoal  string // task goal (task-level, same across one task); rendered once when merged
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	// taskIDs: every task whose events this run handles (several when merged); the run may open only these (GHSA-g669).
+	taskIDs []int64
 }
 
 // reportSkillSnapshot logs a failed skill snapshot set-up and raises the status warning (S13).
@@ -309,7 +311,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		// Tool RAG observation (observe only): one row per planner round and worker run.
 		wireToolRAG(m)
-		domainReg := buildDomainReg(m.Assets())
+		// Global asset writes of a run acting for a task need an operator approval (#842).
+		domainReg := s.guardGlobalAssetWrites(buildDomainReg(m.Assets()))
 		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults
 		seedPrompts(m.pg)            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
 		warnBrokenSkills(s.skillDir) // surface skills whose frontmatter silently failed to parse
@@ -1547,6 +1550,10 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "api_key required")
 		return
 	}
+	if err := agent.CheckLLMEndpoint(r.Context(), cfg.BaseURL, cfg.Proxy); err != nil { // GHSA-pm4x
+		writeErr(w, 400, safeLLMError(err))
+		return
+	}
 	// Validate provider construction before persisting it as the active profile.
 	if _, err := cfg.NewProvider(); err != nil {
 		writeErr(w, 400, "provider init failed: "+s.scrubProxyError(err.Error(), proxy))
@@ -1654,6 +1661,11 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// No control-plane or metadata destination (GHSA-39w9); the provider dials through the same guard.
+	if err := agent.CheckLLMEndpoint(r.Context(), cfg.BaseURL, cfg.Proxy); err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": safeLLMError(err)})
+		return
+	}
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
@@ -1730,7 +1742,10 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// is a runtime concern.
 	lat, reply, err := agent.TestConnection(r.Context(), cfg)
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": s.scrubProxyError(err.Error(), cfg.Proxy)})
+		// A fixed summary only: the body of whatever answered is not reflected (GHSA-39w9). The logged detail
+		// goes through a proxy, so the proxy's secrets are removed from it (GHSA-vh6w).
+		log.Printf("[llm-test] failed: %s", s.scrubProxyError(err.Error(), cfg.Proxy))
+		writeJSON(w, 200, map[string]any{"ok": false, "error": safeLLMError(err)})
 		return
 	}
 	// Return the model's actual reply so a "passed" test has evidence: you can see it really spoke, not just an HTTP 200.
@@ -4479,7 +4494,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, turn.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			out, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume,
+			out, err := ma.Chat(taskSessionCtx(ctx, t, "mainagent", emit), maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume,
 				func(texts []string) { t.NotifyGoalFrom(db.OriginMainAgent, texts) },
 				func(texts []string) { t.NotifyHintFrom(db.OriginMainAgent, texts) })
 			s.engine.EndLLMCall(t.ID)

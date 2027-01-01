@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/db/dbtest"
 	"github.com/mkilijanek/artex/sandbox"
@@ -41,6 +42,10 @@ func TestMain(m *testing.M) {
 	// serializing go test ./... across packages.
 	db.SuffixTestDatabase("server")
 	dsn, _, err := db.DSN()
+	// The LLM endpoint guard fails closed without a registered policy; tests that build a Server
+	// without WithDatabaseEndpoints keep this registration of the test database's real endpoints.
+	eps, _ := agent.DatabaseEndpoint(dsn)
+	agent.SetLLMEgressPolicy(agent.ControlPlane{DBEndpoints: eps, DBCaptured: true}, nil)
 	if err != nil {
 		os.Exit(m.Run())
 	}

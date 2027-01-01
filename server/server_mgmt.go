@@ -931,6 +931,10 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.Env = env
+	if err := checkMCPEnvLimits(m.Env); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	// A stdio row's env keys become variables of a process: refuse the names the drop chain
 	// refuses. For http and sse the same column holds headers and is not checked.
 	if err := checkMCPEnvKeys(m.Name, m.Transport, m.Env); err != nil {
@@ -1981,6 +1985,12 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// A profile is never saved for a control-plane or metadata endpoint or proxy (GHSA-pm4x); the
+	// runtime dial applies the same guard.
+	if err := agent.CheckLLMEndpoint(r.Context(), p.BaseURL, p.Proxy); err != nil {
+		writeErr(w, 400, safeLLMError(err))
+		return
+	}
 	if previous != nil && previous.APIKey != "" && strings.TrimSpace(p.APIKey) == "" {
 		before := agent.ConfigFromEndpoint(previous.Format, previous.Model, previous.BaseURL, "", previous.Proxy, previous.EndpointMode)
 		after := agent.ConfigFromEndpoint(p.Format, p.Model, p.BaseURL, "", p.Proxy, p.EndpointMode)
@@ -2305,18 +2315,17 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
-	// A proxy that cannot be used is refused: listing without it would connect directly.
-	transport := &http.Transport{}
-	if p := strings.TrimSpace(req.Proxy); p != "" {
-		pu, err := agent.ParseProxy(p)
-		if err != nil {
-			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()}) // fixed text
-			return
-		}
-		transport.Proxy = http.ProxyURL(pu)
+	// The base URL and the proxy must not be a control-plane or metadata address; the client
+	// below dials through the same guard (GHSA-7w8h).
+	if err := agent.CheckLLMEndpoint(r.Context(), baseURL, req.Proxy); err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": safeLLMError(err)})
+		return
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: agent.RefuseProviderRedirect}
+	client, err := agent.NewLLMHTTPClient(req.Proxy, 30*time.Second)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": safeLLMError(err)})
+		return
+	}
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string
@@ -2333,13 +2342,14 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		resp, err := client.Do(httpReq)
 		if err != nil {
-			lastErr = "request failed: " + err.Error()
+			lastErr = safeLLMError(err)
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
+			// The status class only: the body of whatever answered is not reflected (GHSA-7w8h).
+			lastErr = llmStatusSummary(resp.StatusCode)
 			continue
 		}
 		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
@@ -2349,13 +2359,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			lastErr = "failed to parse response: " + err.Error()
+			lastErr = "the endpoint did not return a model list"
 			continue
 		}
 		models := make([]string, 0, len(parsed.Data))
 		for _, m := range parsed.Data {
-			if m.ID != "" {
-				models = append(models, m.ID)
+			if id := strings.TrimSpace(m.ID); id != "" && len(id) <= maxModelIDLen && len(models) < maxModelIDs {
+				models = append(models, id)
 			}
 		}
 		if len(models) > 0 {
@@ -2371,7 +2381,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	if lastErr == "" {
 		lastErr = "no model list received"
 	}
-	writeJSON(w, 200, map[string]any{"ok": false, "error": s.scrubProxyError(lastErr, req.Proxy)})
+	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
 }
 
 // --- prompt template helpers (Go text/template + catalog whitelist) ---
