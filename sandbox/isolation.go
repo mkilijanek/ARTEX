@@ -227,6 +227,18 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 			return nil, fmt.Errorf("%s is still set in the environment: secrets must be read and removed before isolation starts", name)
 		}
 	}
+	// Removing a variable does not change /proc/<pid>/environ. The host probe reports whether the
+	// process was made non-dumpable (server.SealProcess), which keeps that file and the process's
+	// memory from tool processes (GHSA-prm8-vw2v-wjwh). Test probes do not report it.
+	if d, ok := probe.(interface{ Dumpable() (bool, error) }); ok {
+		dumpable, err := d.Dumpable()
+		if err != nil {
+			return nil, fmt.Errorf("cannot read whether the process is dumpable: %w", err)
+		}
+		if dumpable {
+			return nil, errors.New("the process is dumpable: its initial environment must be sealed before isolation starts")
+		}
+	}
 
 	step("preconditions")
 	pre := CheckPreconditions(l, probe)

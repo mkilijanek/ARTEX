@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // registerTargetPolicy installs the WebFetch egress policy (design D1): the rule loader
@@ -23,6 +25,7 @@ func (s *Server) registerTargetPolicy() {
 	s.tpMu.Lock()
 	cp.DBEndpoints, cp.DBCaptured = s.dbEndpoints, s.dbCaptured
 	s.tpMu.Unlock()
+	cp.RunnerEndpoints = agent.RunnerEndpoints(os.Getenv(sandbox.EnvRunnerURL))
 	m := s.m
 	loader := func(_ context.Context, taskID int64) (block, allow []db.AssetInterceptRule, err error) {
 		if m == nil || m.pg == nil || m.assets == nil {

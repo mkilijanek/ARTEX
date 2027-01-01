@@ -71,7 +71,7 @@ export sets it again on every status it writes. Error bodies are `{"error": "<te
 | 206, 416 | the requested byte range, or the range error of `net/http` | a `Range` header. Each request builds a new archive (timestamps and `generated_at` differ), so ranges from different requests do not fit together |
 | 304, 412 | no body | `If-None-Match: *` (304) or `If-Match` with any tag other than `*` (412). The response has no `ETag` or `Last-Modified` |
 | 400 | `bad parameter: activity must be linked, full or none` | the parameter rules above |
-| 401 | `Unauthorized` or `token is invalid or expired` | no valid token. Without any token, or with an invalid one, the global authentication answers. With a valid token only in a cookie or in `?token=`, or a token without a subject, the export route answers `Unauthorized` |
+| 401 | `Unauthorized` or `token is invalid or expired` | no valid token. Without any token, with an invalid one, or with a token only in the `artex_token` cookie (not a credential anywhere in the API), the global authentication answers. With a valid token only in `?token=`, or a token without a subject, the export route answers `Unauthorized` |
 | 404 | `task not found` | the id is not a positive integer, or the task does not exist, is deleted or is archived |
 | 413 | `the report is too large to export` | the uncompressed bundle would exceed 2 GiB |
 | 500 | `report export failed` | any other failure, including the 10-minute deadline. The reason is only in the server log |
@@ -368,8 +368,9 @@ It needs a throw-away PostgreSQL in `ARTEX_PG_DSN`, like the other database test
 [report-export] task=42 operator=<subject> remote=192.0.2.10:51234 activity=linked findings=8 activity_rows=13 bytes=104857 truncated_cells=0 duration_ms=412 result=ok
 ```
 
-- Requests without any valid token are answered by the global authentication and get no audit line. Requests with a
-  valid token only in a cookie or `?token=` reach the route, are refused with `401` and are audited.
+- Requests without any valid token are answered by the global authentication and get no audit line. A token only in the
+  `artex_token` cookie is no credential, so such a request is answered there as well. Requests with a valid token only
+  in `?token=` reach the route, are refused with `401` and are audited.
 - `task`, `operator` and `activity` are `-` when the request was refused before they were known. `remote` is the
   connection's address.
 - `result`: `ok` (bundle served; also for `206`, `304`, `412` and `416`, and for `HEAD`), `denied` (`400`, `401`,

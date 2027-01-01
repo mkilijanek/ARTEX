@@ -66,6 +66,13 @@ func run() int {
 			return code
 		}
 	}
+	// The initial environment (/proc/<pid>/environ) keeps the startup secrets after ScrubSecretEnv;
+	// a non-dumpable process refuses it to every reader without CAP_SYS_PTRACE (GHSA-prm8-vw2v-wjwh).
+	// As early as possible: the Go runtime and package inits still run before this line.
+	if err := server.SealProcess(); err != nil {
+		log.Printf("[isolation] cannot seal the process environment: %v", err)
+		return 1
+	}
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
@@ -138,6 +145,8 @@ func run() int {
 	}
 	// The detection validation workspace's credentials, read once like the others and scrubbed with them.
 	detectCfg := detectvalidate.ConfigFromEnv(os.Getenv)
+	// The runner token is a startup secret too: read with the sandbox settings, then scrubbed.
+	sandboxCfg, sandboxCfgErr := sandbox.PanelConfigFromEnv()
 	server.ScrubSecretEnv()
 
 	// Steps 2-7: kill leftovers, TMPDIR, PATH, permissions, the self-check, the mode.
@@ -180,9 +189,8 @@ func run() int {
 		iso.ReportFailure("E1", "the egress forwarder is not running ("+err.Error()+"): tools cannot use the global egress proxy")
 	}
 
-	sandboxCfg, err := sandbox.PanelConfigFromEnv()
-	if err != nil {
-		log.Printf("[sandbox] invalid configuration: %v", err)
+	if sandboxCfgErr != nil {
+		log.Printf("[sandbox] invalid configuration: %v", sandboxCfgErr)
 		return 1
 	}
 	var sandboxClient server.SandboxClient

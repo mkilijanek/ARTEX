@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -81,5 +82,25 @@ func TestNewTakesEnvConfigFromOptionsOnly(t *testing.T) {
 	}
 	if s.dbCaptured {
 		t.Fatal("New captured database endpoints without being handed them")
+	}
+}
+
+// GHSA-prm8-vw2v-wjwh: the runner token is a startup secret like the database DSN. main reads it
+// once (sandbox.PanelConfigFromEnv) before the scrub; a panel-side tool process started without
+// isolation copies os.Environ() and must not find it there.
+func TestScrubSecretEnvRemovesTheRunnerToken(t *testing.T) {
+	for _, k := range SecretEnvNames() { // put back what the scrub removes (the test database DSN)
+		if v, ok := os.LookupEnv(k); ok {
+			t.Setenv(k, v)
+		}
+	}
+	t.Setenv("ARTEX_RUNNER_TOKEN", "runner-token-canary")
+	t.Setenv("ARTEX_RUNNER_URL", "http://artex-runner:8789")
+	ScrubSecretEnv()
+	if v, ok := os.LookupEnv("ARTEX_RUNNER_TOKEN"); ok {
+		t.Fatalf("ARTEX_RUNNER_TOKEN is still in the environment: %q", v)
+	}
+	if os.Getenv("ARTEX_RUNNER_URL") == "" {
+		t.Fatal("the runner URL (not a secret) was removed")
 	}
 }
