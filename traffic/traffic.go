@@ -199,10 +199,13 @@ type Traffic struct {
 	// stopping() treats as "not closing".
 	closed    chan struct{}
 	closeOnce sync.Once
-	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
-	// reason; connections to them are tunneled transparently (fail-open) so the
-	// request still reaches the target — unrecorded — instead of being killed.
+	// pass is the set of hostnames explicitly marked for transparent,
+	// unrecorded tunneling (no expiry; nothing in the server sets it today).
+	// Each tunneled connection is counted and logged (passthrough.go).
 	pass sync.Map // hostname(string) -> struct{}
+	// auto holds the bounded passthrough windows opened after an interception
+	// failure the proxy may have caused (passthrough.go, GHSA-gxx4-23m5-fg37).
+	auto passState
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
@@ -284,12 +287,11 @@ func Open(dir, addr string) (*Traffic, error) {
 	// it to an https:// upstream proxy too, so such a proxy is reached through a
 	// relay that verifies it (recorderUpstream, upstream_relay.go; #868).
 	p.SetUpstreamProxy(t.recorderUpstream)
-	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
-	// can't intercept without breaking (see maybePassthrough). Those are tunneled
-	// transparently so the request still reaches the target instead of being killed.
+	// MITM every CONNECT, except a host:port inside a bounded passthrough
+	// window or an explicitly marked host: those are tunneled unrecorded, and
+	// each such connection is logged and counted (passthrough.go).
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		_, tunnel := t.pass.Load(hostOnly(req.Host))
-		return !tunnel
+		return !t.tunnelUnrecorded(req.Host)
 	})
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
@@ -488,6 +490,9 @@ type sink struct {
 	// so req_head records the observed request rather than the forwarded one
 	// (B1, #656). An entry is removed by record() or when the flow finishes.
 	observed sync.Map
+	// sseCT holds, per flow, the Content-Type of an event stream held back
+	// from go-mitmproxy's SSE parser (sse.go).
+	sseCT sync.Map
 }
 
 // Requestheaders runs before go-mitmproxy forwards a request: for plain HTTP,
@@ -530,38 +535,10 @@ func (s *sink) Response(f *mproxy.Flow) {
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
-// the failure looks proxy/protocol-caused (h2 quirks, HEAD-with-body, protocol
-// errors) — not a plain target-unreachable error — we flag the host for
-// transparent passthrough so future requests to it succeed instead of dying.
+// the failure may be proxy-caused (h2 quirks, HEAD-with-body, protocol errors),
+// maybePassthrough opens a bounded, reported passthrough window for that
+// host:port (passthrough.go).
 func (s *sink) RequestError(f *mproxy.Flow, err error) { s.t.maybePassthrough(f, err) }
-
-// maybePassthrough marks a host to be tunneled transparently on the next
-// connection, but only for errors the proxy itself caused — a target that is
-// simply down/filtered would fail without us too, and must stay MITM'd+recorded.
-func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
-	if err == nil || f == nil || f.Request == nil || f.Request.URL == nil || !proxyCausedErr(err) {
-		return
-	}
-	host := f.Request.URL.Hostname()
-	if host == "" {
-		return
-	}
-	if _, loaded := t.pass.LoadOrStore(host, struct{}{}); !loaded {
-		log.Printf("[traffic] MITM with %s failed, falling back to passthrough (this host now connects straight to the target and is no longer recorded, but requests proceed normally): %v", host, err)
-	}
-}
-
-// proxyCausedErr reports whether err indicates the interception layer (not the
-// target) is at fault — HTTP/2 handling, HEAD-with-body, or a protocol violation.
-func proxyCausedErr(err error) bool {
-	s := strings.ToLower(err.Error())
-	for _, p := range []string{"head request", "http2", "http/2", "protocol error", "protocol_error", "malformed"} {
-		if strings.Contains(s, p) {
-			return true
-		}
-	}
-	return false
-}
 
 // record persists one exchange entirely in SQLite: metadata, bodies and the
 // full-text index. Nothing is written to a per-request directory — only bodies
