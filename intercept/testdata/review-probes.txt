@@ -656,3 +656,20 @@ deny	x='a[$(r""m -r -f ./d)]'; ! {let,} x
 deny	x='a[$(r""m -r -f ./d)]'; declare {-i,w}; w=$x
 deny	x='a[$(r""m -r -f ./d)]'; typeset {-i,w}; w=$x
 deny	touch -- 'a[$(r""m -r -f d)]' -v; [ -[v] a* ]
+## round 11: where the command word is
+deny	{fd}>x rm -r -f ./d
+deny	{v}>x eval 'rm -r -f ./d'
+deny	> >(cat) rm -r -f ./d
+deny	{fd}> >(cat) rm -r -f ./d
+deny	<<< >(cat) rm -r -f ./d
+deny	set -- 1; for i do rm -r -f ./d; done
+deny	set -- 1; for i do { rm -r -f ./d; }; done
+deny	for ((i=0;i<1;i++)) do rm -r -f ./d; done
+deny	setarch x86_64 rm -r -f ./d
+deny	setarch x86_64 -R rm -r -f ./d
+deny	linux64 rm -r -f ./d
+deny	prlimit --nofile=64 rm -r -f ./d
+deny	setpriv --nnp rm -r -f ./d
+deny	eval -- 'rm -r -f ./d'
+deny	builtin eval -- 'rm -r -f ./d'
+deny	mapfile -t c < <(echo rm); bash -c "$c -r -f ./d"

@@ -53,7 +53,13 @@ type prefixProgram struct {
 	operands                int    // operands before the command (timeout's duration)
 	assignments             bool   // NAME=value words before the command
 	script                  byte   // the option whose value is the command line itself
+	leading                 bool   // a first argument that is not an option is consumed (setarch's arch)
 }
+
+const (
+	setarchFlags = "BFILRSTXZv3"
+	setarchLong  = "addr-no-randomize fdpic-funcptrs mmap-page-zero addr-compat-layout read-implies-exec 32bit short-inode whole-seconds sticky-timeouts 3gb 4gb uname-2.6 verbose"
+)
 
 var prefixPrograms = map[string]prefixProgram{
 	"exec":  {flags: "cl", valued: "a"},
@@ -68,12 +74,23 @@ var prefixPrograms = map[string]prefixProgram{
 		long: "null no-run-if-empty verbose interactive exit open-tty", longValued: "arg-file delimiter eof replace max-lines max-args max-procs max-chars"},
 	"sudo": {flags: "nEHSkbAPeilsvKV", valued: "ughpCDRTrtU", assignments: true,
 		long: "non-interactive preserve-env set-home stdin background", longValued: "user group host prompt chdir"},
+	"setarch": {flags: setarchFlags, long: setarchLong, leading: true},
+	"linux32": {flags: setarchFlags, long: setarchLong},
+	"linux64": {flags: setarchFlags, long: setarchLong},
+	"prlimit": {valued: "po", attached: "cdefilmnqrstuvxy",
+		long:       "core data nice fsize sigpending memlock rss nofile msgqueue rtprio stack cpu nproc as locks rttime noheadings raw verbose",
+		longValued: "pid output"},
+	"setpriv": {flags: "d", long: "dump nnp no-new-privs clear-groups keep-groups init-groups reset-env list-caps",
+		longValued: "ruid euid reuid rgid egid regid groups inh-caps ambient-caps bounding-set securebits pdeathsig selinux-label apparmor-profile"},
 	"time": {flags: "pv", valued: "fo", long: "portability verbose"},
 }
 
 // options returns the index after the options of the prefix program at words[p].
 func (pp prefixProgram) options(words []word, p int) (next int, bad bool) {
 	operands := pp.operands
+	if pp.leading && p < len(words) && !strings.HasPrefix(plain(words[p]), "-") {
+		p++
+	}
 	for p < len(words) {
 		t := plain(words[p])
 		switch {

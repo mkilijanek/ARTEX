@@ -150,3 +150,10 @@ allow	for f in *.txt; do cat "$f"; done
 allow	mkdir -p out/{scans,loot}
 allow	time -p ls -la
 allow	command -v nmap
+allow	for i do echo "$i"; done
+allow	{fd}>log; echo ok
+allow	ls > >(tee out.txt)
+allow	while read -r l; do echo "$l"; done < <(ls)
+allow	eval -- 'ls -la'
+allow	setarch x86_64 -R ls
+allow	prlimit --nofile=1024 ls

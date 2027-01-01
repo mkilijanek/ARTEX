@@ -469,6 +469,7 @@ type lexer struct {
 	cur        simpleCmd
 	docs       []pendingDoc
 	redir      bool // next word is a redirection target
+	targets    int  // process substitutions that were targets in this command
 	hsWord     bool // next word is a here-string
 	docOp      bool // next word is a heredoc delimiter
 	docTab     bool
@@ -520,6 +521,11 @@ func newLexer(src string, vars map[string]*varVal, b *budget) *lexer {
 // endCmd finishes the current simple command; sep is the operator that ended it
 // ("" for end of line or input, ";", "&&", "||", "|", "&", "(", ")").
 func (l *lexer) endCmd(sep string) {
+	for ; l.targets > 0; l.targets-- {
+		if len(l.cur.words) > 0 {
+			l.addWord(quotedText(procSubPath))
+		}
+	}
 	if len(l.cur.words) > 0 || len(l.cur.bodies) > 0 {
 		c := l.cur
 		c.piped = l.piped
@@ -604,6 +610,9 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 		case l.redir:
 			l.redir = false
 		default:
+			if l.loopHeader(cw) {
+				l.endCmd(";") // for name do ...: as if written for name; do ...
+			}
 			l.addWord(cw)
 			if mk != 0 {
 				l.cur.marks = append(l.cur.marks, wordMark{len(l.cur.words) - 1, mk})
@@ -708,8 +717,16 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			}
 			l.nested = append(l.nested, string(l.src[l.i+2:end]))
 			l.i = end + 1
+			if l.redir || l.hsWord {
+				// > >(cmd): the substitution is the target. The word after it is not,
+				// so its path goes after the command's words, wherever the
+				// redirection stands.
+				l.redir, l.hsWord = false, false
+				l.targets++
+				continue
+			}
 			// The process substitution is an argument whose value is a path.
-			l.addWord(word{{r: '/', q: true}, {r: 'd', q: true}, {r: 'e', q: true}, {r: 'v', q: true}, {r: '/', q: true}, {r: 'f', q: true}, {r: 'd', q: true}, {r: '/', q: true}, {r: '6', q: true}, {r: '3', q: true}})
+			l.addWord(quotedText(procSubPath))
 		case l.inTest && (c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>' || c == '\n'):
 			// Inside [[ ]] these are operators of the test, not of the shell: splitting
 			// the command there would hide its operands from the rules of [[.
@@ -760,6 +777,9 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 					return l.finish(err)
 				}
 				l.i = end + 2
+				if n := len(l.cur.words); n > 0 && plain(l.cur.words[n-1]) == "for" {
+					l.endCmd(";") // for ((...)) do: the body follows
+				}
 				continue
 			}
 			l.endCmd("(")
@@ -794,6 +814,15 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			if inWord && allDigits(w) {
 				w = nil
 				inWord = false
+			}
+			// {name}> stores the fd number in name; it is not a word either. A
+			// subscript of name is arithmetic.
+			if name, sub, ok := fdVariable(w); inWord && ok {
+				if sub != "" && strings.Trim(sub, "0123456789") != "" {
+					l.refuse("the subscript of a {name[...]} redirection is evaluated as arithmetic; use a plain name")
+				}
+				l.assign(name, []string{"10"}, false)
+				w, inWord, l.mark = nil, false, 0
 			}
 			_ = flush()
 			l.redirOp()
@@ -882,6 +911,18 @@ func (l *lexer) bodySubstitutions(body string) error {
 		}
 	}
 	return nil
+}
+
+// fdVariable splits the word of a {name}> or {name[sub]}> redirection.
+func fdVariable(w word) (name, sub string, ok bool) {
+	if len(w) < 3 || anyQuoted(w) || hasAlts(w) || w[0].r != '{' || w[len(w)-1].r != '}' {
+		return "", "", false
+	}
+	name = plain(w[1 : len(w)-1])
+	if i := strings.IndexByte(name, '['); i > 0 && strings.HasSuffix(name, "]") {
+		name, sub = name[:i], name[i+1:len(name)-1]
+	}
+	return name, sub, isName(name)
 }
 
 // redirOp consumes a redirection operator starting at l.i and arranges for the
@@ -2660,6 +2701,7 @@ var keywords = map[string]bool{
 
 // wrappers run their remaining arguments as a command.
 var wrappers = map[string]bool{
+	"setarch": true, "linux32": true, "linux64": true, "prlimit": true, "setpriv": true,
 	"sudo": true, "doas": true, "env": true, "command": true, "builtin": true, "exec": true,
 	"nice": true, "nohup": true, "time": true, "timeout": true, "stdbuf": true, "ionice": true,
 	"setsid": true, "busybox": true, "toybox": true, "sshpass": true, "chroot": true, "unbuffer": true,
@@ -2808,8 +2850,11 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 		}
 	case base == "eval":
 		var parts []string
-		for _, a := range args {
+		for i, a := range args {
 			t, _, _ := wordInfo(a)
+			if i == 0 && t == "--" {
+				continue // eval -- text
+			}
 			parts = append(parts, t)
 		}
 		r.script(strings.Join(parts, " "), depth+1)
@@ -4134,6 +4179,33 @@ func (l *lexer) onlyKeywords() bool {
 		p = next
 	}
 	return true
+}
+
+// loopHeader reports whether the command so far is the header of a for or select
+// loop without a word list, and next starts its body.
+func (l *lexer) loopHeader(next word) bool {
+	words := l.cur.words
+	if t, lit := literalWord(next); !lit || (t != "do" && t != "{") || len(words) < 2 {
+		return false
+	}
+	p := 0
+	for p < len(words)-2 {
+		n, ok, _ := skipKeyword(words, p)
+		if !ok {
+			return false
+		}
+		p = n
+	}
+	t, lit := literalWord(words[p])
+	return p == len(words)-2 && lit && (t == "for" || t == "select")
+}
+
+func quotedText(s string) word {
+	w := make(word, 0, len(s))
+	for _, r := range s {
+		w = append(w, ch{r: r, q: true})
+	}
+	return w
 }
 
 func quotedWord(w string) bool {
