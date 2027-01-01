@@ -48,7 +48,7 @@ func TestCustomHTTPToolProxyWithIPOnlyAllowRuleIsRefused(t *testing.T) {
 			t.Fatalf("the proxy received %d request(s)", n)
 		}
 	})
-	t.Run("recording or global proxy (use_recording_proxy): the same rule", func(t *testing.T) {
+	t.Run("the global proxy through use_recording_proxy with capture off: the same rule", func(t *testing.T) {
 		px := newCredProxy(t)
 		setCredPolicy(t, credStaticRules(nil, ipAllow), "1", vendorResolver())
 		s := &Server{m: &Manager{globalProxy: px.URL()}} // ProxyAddr() is the global proxy while capture is off

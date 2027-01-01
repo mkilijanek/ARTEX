@@ -342,7 +342,7 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 			}
 		}
 		// The intercept rules judge the operation as it will run, for every custom tool call (#889).
-		if refusal := s.gateCustomCall(ctx, key, kind, execRaw, params); refusal != "" {
+		if refusal := s.gateCustomCall(ctx, key, kind, in, execRaw, params); refusal != "" {
 			return actool.Errorf(refusal), nil
 		}
 		switch kind {

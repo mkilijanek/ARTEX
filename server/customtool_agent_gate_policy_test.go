@@ -87,6 +87,24 @@ func TestAgentCustomCallGateDecisions(t *testing.T) {
 			t.Fatalf("logged=%q asked=%q", p.logged, p.asked)
 		}
 	})
+	t.Run("an enabled key: the rule the guard already enforced on the parameters is not applied again", func(t *testing.T) {
+		lab.Reset()
+		// The parameter value and the rendered body both hold the text: one rule matches the call's own input (the
+		// guard's view) and the rendered operation (the gate's view). The guard asked and was approved before Call.
+		p := &stubPolicy{rules: map[string]string{"param-ask-me": "ask"}, enabled: true}
+		s := stubGateServer(t, p)
+		got := customToolCall(t, s, ctx, "gate_tool", "http", map[string]any{"method": "POST", "url": lab.URL() + "/echo", "body": "{v}"}, gateSchema("v"), map[string]any{"v": "param-ask-me"})
+		requireRan(t, got)
+		if len(p.asked) != 0 {
+			t.Fatalf("the gate asked again for a rule the guard already enforced: %q", p.asked)
+		}
+	})
+	t.Run("an enabled key: a different rule that only the rendered operation hits still applies", func(t *testing.T) {
+		lab.Reset()
+		p := &stubPolicy{rules: map[string]string{"stored-": "deny"}, enabled: true}
+		requireIntercepted(t, call(stubGateServer(t, p)))
+		requireNoHits(t, "the lab", lab)
+	})
 	t.Run("rules that cannot be read: refused, nothing sent (fail closed)", func(t *testing.T) {
 		lab.Reset()
 		p := &stubPolicy{readyErr: errors.New("db down")}

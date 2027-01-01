@@ -475,8 +475,9 @@ var errCallPolicyUnavailable = errors.New("the intercept rules are unavailable; 
 // operation equals (Bash, WebFetch); the first match decides, so an allow rule keeps the meaning it has: it lets the
 // call through, and is not recorded for a tool the list does not name. deny refuses the call, ask waits for an
 // approval and refuses without one. It returns the refusal text, or "" to run. Rules that cannot be read refuse the
-// call (fail closed); a server without an interceptor has no rules to apply, as for every other tool.
-func (s *Server) gateCustomCall(ctx context.Context, key, kind string, execRaw json.RawMessage, params map[string]any) string {
+// call (fail closed); a server without an interceptor has no rules to apply, as for every other tool. in is the raw
+// input the model sent (what the guard matched).
+func (s *Server) gateCustomCall(ctx context.Context, key, kind string, in, execRaw json.RawMessage, params map[string]any) string {
 	pol := testToolPolicyOf(s)
 	if pol == nil {
 		return ""
@@ -492,6 +493,15 @@ func (s *Server) gateCustomCall(ctx context.Context, key, kind string, execRaw j
 	dec, matched := pol.MatchCall([]string{key, op.tool}, op.inputs())
 	if !matched {
 		return ""
+	}
+	// A key on the intercept-enabled list went through the guard first, which matched the call's own name and input and
+	// has already enforced what it decided (an ask that was approved, an allow). The same rule is not applied a second
+	// time: asking again could refuse a call the operator just approved. A different rule, which only the rendered
+	// operation (or the other name) hits, still applies.
+	if pol.IsToolEnabled(key) {
+		if gd, gm := pol.MatchCall([]string{key}, [][]byte{in}); gm && gd.RuleID == dec.RuleID && gd.RuleName == dec.RuleName {
+			return ""
+		}
 	}
 	ctx = intercept.WithCall(ctx, key, op.agentAudit)
 	convID := intercept.ConvIDFromContext(ctx)
