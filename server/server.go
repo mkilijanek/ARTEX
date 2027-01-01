@@ -433,7 +433,9 @@ func (s *Server) restoreTaskRuntimes() {
 		s.startWG.Add(1)
 		go func() {
 			defer s.startWG.Done()
-			forEachBounded(len(owed), stopKillParallelism, func(i int) { s.engine.reloadKill(owed[i].task, owed[i].n) })
+			forEachBounded(len(owed), stopKillParallelism,
+				func(i int) { s.engine.reloadKill(owed[i].task, owed[i].n) },
+				func(i int) { s.engine.reportKillPanic(owed[i].task) })
 		}()
 	}
 }

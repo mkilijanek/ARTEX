@@ -177,7 +177,8 @@ func TestOffModeConcurrentRePause(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if iso.called != 8 {
-		t.Errorf("%d kill calls, want 8", iso.called)
+	// Pauses that arrive while a kill runs share the next one (TestOffModeQueuedRePausesShareOneKill).
+	if iso.called < 1 || iso.called > 8 {
+		t.Errorf("%d kill calls, want 1 to 8", iso.called)
 	}
 }

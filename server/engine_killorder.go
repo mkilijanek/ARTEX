@@ -1,9 +1,12 @@
 package server
 
 import (
+	"log"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 
+	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/sandbox"
 )
 
@@ -53,13 +56,14 @@ func (e *Engine) killLocked(st *taskKillState, taskID string, record bool) ToolS
 	return st.last
 }
 
-// runKill runs the kill of request n and returns its outcome. Only a request that an admission settled meanwhile is not
-// run again: it returns the outcome of the kill that settled it.
+// runKill runs the kill of request n and returns its outcome. A request that a kill started after it already covers, or
+// that an admission settled, returns that kill's outcome: repeated pauses queued behind a running kill share the next
+// one, so a resume never waits for one kill per pause. A request made after a kill started gets a new kill (a retry).
 func (e *Engine) runKill(taskID string, n uint64, record bool) ToolStop {
 	st := e.killState(taskID)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if n <= st.handedOver {
+	if n <= st.ran || n <= st.handedOver {
 		return st.last
 	}
 	return e.killLocked(st, taskID, record)
@@ -92,8 +96,10 @@ func (e *Engine) holdForAdmission(taskID string, cause error) {
 	st.handedOver = st.asked.Load()
 }
 
-// forEachBounded runs fn(0..n-1) with at most limit calls at a time and returns when all are done.
-func forEachBounded(n, limit int, fn func(int)) {
+// forEachBounded runs fn(0..n-1) with at most limit calls at a time and returns when all are done. These goroutines
+// are not covered by net/http's recover: a panic of fn(i) is logged and handed to onPanic, which records the failure of
+// that item, and the process stays up.
+func forEachBounded(n, limit int, fn, onPanic func(int)) {
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, limit)
 	for i := range n {
@@ -102,8 +108,28 @@ func forEachBounded(n, limit int, fn func(int)) {
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
+			defer func() {
+				if v := recover(); v != nil {
+					log.Printf("[task] internal error (panic) in a task control worker: %v\n%s", v, debug.Stack())
+					onPanic(i)
+				}
+			}()
 			fn(i)
 		}()
 	}
 	wg.Wait()
+}
+
+const panicStopDetail = "the kill failed with an internal error; see the server log"
+
+// reportKillPanic records on the task that the outcome of its off-mode kill is not known.
+func (e *Engine) reportKillPanic(taskID string) ToolStop {
+	stop := ToolStop{StopNotConfirmed, panicStopDetail}
+	log.Printf("[sandbox] off mode: tool processes of task %s: %s %s", taskID, stop.State, stop.Detail)
+	if e.m != nil {
+		if t, ok := e.m.Task(taskID); ok && t.Store != nil {
+			e.emitActivity(t, db.Activity{Kind: "system", IsError: true, Summary: stop.summary(), Detail: stop.Detail})
+		}
+	}
+	return stop
 }

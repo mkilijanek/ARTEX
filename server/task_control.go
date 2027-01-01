@@ -153,6 +153,12 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			stop = s.engine.Pause(t.ID, pauseCause)
 		}
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
+			if off {
+				// The kill is not dropped with the failed save: it runs while the barrier is still up, is recorded on the
+				// task, and its outcome goes back with the error (#940).
+				out.ToolStop = deleteToolStop(s.engine.runKill(t.ID, owed, true))
+				err = fmt.Errorf("the pause was not saved: %w. %s", err, out.ToolStop.summary())
+			}
 			if !wasEnginePaused && !wasQueued {
 				s.engine.Resume(t)
 			}
@@ -311,7 +317,7 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err := s.applyTaskControl(t, req.Action)
 		if err != nil {
-			item.Error = err.Error()
+			item.Error, item.ToolStop = err.Error(), result.ToolStop
 		} else {
 			item.OK, item.Status, item.Queued, item.ToolStop = true, result.Status, result.Queued, result.ToolStop
 		}
@@ -322,6 +328,12 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 	if req.Action == "pause" && s.engine.sandboxMode == sandbox.ModeOff {
 		limit = stopKillParallelism
 	}
-	forEachBounded(len(taskIDs), limit, control)
+	forEachBounded(len(taskIDs), limit, control, func(i int) {
+		items[i] = batchControlItem{ID: taskIDs[i].id, Error: "internal error while controlling the task; see the server log"}
+		if req.Action == "pause" && s.engine.sandboxMode == sandbox.ModeOff {
+			stop := s.engine.reportKillPanic(taskIDs[i].id)
+			items[i].ToolStop = &stop
+		}
+	})
 	writeJSON(w, 200, map[string]any{"items": items})
 }

@@ -105,7 +105,10 @@ tool user has no capabilities, so it cannot drop the group, and the group stays 
 double forks and re-parenting. Pause, delete and Stop run `artex __killtask <gid>` through the drop chain: it sends
 SIGTERM to the tool user's processes that carry the group, waits up to 2 seconds, then runs all its SIGKILL rounds
 (an empty scan does not end them) and a last double scan. This takes at least 2 seconds per stop. Other tasks'
-processes are not touched. A second pause of an already paused task runs the kill again.
+processes are not touched. A second pause of an already paused task runs the kill again; pauses that
+arrive while a kill of the task runs share the next one. A pause that cannot be saved still runs its kill and returns
+its outcome with the error. An internal error in a bulk pause is reported on that task as an error
+(`not_confirmed`).
 
 Order of the kills. A pause persists the task as paused first and runs the kill after it, outside the lifecycle lock; a
 bulk pause runs up to 8 at once. At server start every paused task is put behind its pause barrier before the server
