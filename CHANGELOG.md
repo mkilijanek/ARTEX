@@ -118,7 +118,7 @@ All notable changes to this project are documented in this file. The format is b
   override only the origin defines) are not read: a rule cannot see them.
 - Every custom tool call is now judged by the intercept rules on the operation it will run (the rendering the test
   endpoint checks), whether or not its key is on the intercept-enabled list. An unreadable rule set refuses the call.
-  Every edge of that check fails closed (no interceptor, unreadable or failing rule reload). The record under the tool's key, which an approver and an analyst read, names the matched rule and holds no stored header, body, url credential or token-like path segment; for a command or script it shows the parameters and says the rendered text is hidden.
+  Every edge of that check fails closed (no interceptor, unreadable or failing rule reload). The record under the tool's key, which an approver and an analyst read, names the matched rule and holds no stored header, body, url credential, and shows a stored path segment, query value or host label only when it is a short plain word, a version or a short number (default-deny; the fragment is dropped); for a command or script it shows the parameters and says the rendered text is hidden.
 
 ### Security: task scope and task rules in every sandbox mode, for tasks and retests; remote MCP disabled for them (Refs #794, Refs #805, Refs #559)
 
