@@ -450,24 +450,25 @@ const (
 )
 
 type lexer struct {
-	src    []rune
-	i      int
-	vars   map[string]*varVal // variables assigned so far in this shell
-	nested []string           // command strings from $(...), `...`, <(...), >(...)
-	kwNest int                // open if/while/until/for/select/case/{ ... blocks
-	parens int                // open ( ... ) subshells
-	cond   bool               // the next command runs conditionally (after &&, ||, |)
-	cmds   []simpleCmd
-	cur    simpleCmd
-	docs   []pendingDoc
-	redir  bool // next word is a redirection target
-	hsWord bool // next word is a here-string
-	docOp  bool // next word is a heredoc delimiter
-	docTab bool
-	piped  bool // the command being read follows a |
-	b      *budget
-	docErr error // a heredoc body could not be decoded
-	arrays []int // parens depth of the open array literals name=( ... ) being read
+	src        []rune
+	i          int
+	vars       map[string]*varVal // variables assigned so far in this shell
+	nested     []string           // command strings from $(...), `...`, <(...), >(...)
+	kwNest     int                // open if/while/until/for/select/case/{ ... blocks
+	parens     int                // open ( ... ) subshells
+	cond       bool               // the next command runs conditionally (after &&, ||, |)
+	cmds       []simpleCmd
+	cur        simpleCmd
+	docs       []pendingDoc
+	redir      bool // next word is a redirection target
+	hsWord     bool // next word is a here-string
+	docOp      bool // next word is a heredoc delimiter
+	docTab     bool
+	piped      bool // the command being read follows a |
+	b          *budget
+	docErr     error    // a heredoc body could not be decoded
+	arrays     []int    // parens depth of the open array literals name=( ... ) being read
+	arrayNames []string // and their names
 	// amemo memoizes arithVar per variable (0 unknown, 1 in progress, 2 safe, 3 tainted);
 	// it is dropped whenever a variable changes.
 	amemo   map[string]int8
@@ -508,12 +509,14 @@ func (l *lexer) endCmd(sep string) {
 		l.cmds = append(l.cmds, c)
 		if len(l.arrays) > 0 {
 			l.checkArrayKeys(c)
+			l.checkIntArray(c)
 		}
 		l.checkEval(c)
 		l.applyAssignments(c)
 	}
 	if n := len(l.arrays); n > 0 && sep == ")" && l.arrays[n-1] == l.parens {
 		l.arrays = l.arrays[:n-1] // the array literal ended
+		l.arrayNames = l.arrayNames[:n-1]
 	}
 	l.cond = sep == "&&" || sep == "||" || sep == "|"
 	l.cur = simpleCmd{cond: l.cond}
@@ -777,6 +780,16 @@ func (l *lexer) bodySubstitutions(body string) error {
 				return err
 			}
 			l.nested = append(l.nested, string(src[i+2:end]))
+			i = end
+		case src[i] == '$' && i+1 < len(src) && src[i+1] == '{':
+			// ${!x}, ${y:x}, ${a[x]} evaluate in a body as they do in a word.
+			end, err := matchBrace(src, i+2)
+			if err != nil {
+				return err
+			}
+			if _, err := l.braced(string(src[i+2:end]), true, string(src[i:end+1])); err != nil {
+				return err
+			}
 			i = end
 		case src[i] == '`':
 			end := indexRune(src, i+1, '`')
@@ -1244,17 +1257,10 @@ func (l *lexer) braced(inner string, quoted bool, text string) (word, error) {
 	if err := l.subscriptRefs(inner); err != nil {
 		return nil, err
 	}
-	// ${!x}: the VALUE of x is taken as a variable name, subscript included.
-	if strings.HasPrefix(inner, "!") && isName(inner[1:]) {
-		if v := l.vars[inner[1:]]; v != nil {
-			bad := v.wild
-			for _, val := range v.vals {
-				bad = bad || !nameRe.MatchString(val)
-			}
-			if bad {
-				return nil, incomplete("${!%s} takes the value of %s as a variable name, and a subscript in it is evaluated as arithmetic", trunc(inner[1:]), trunc(inner[1:]))
-			}
-		}
+	// ${!x}, with any operator after it: the VALUE of x is taken as a variable
+	// name, subscript included.
+	if err := l.indirect(inner); err != nil {
+		return nil, err
 	}
 	// ${!name} names a variable: a subscripted name is evaluated as arithmetic.
 	if strings.HasPrefix(inner, "!") {
@@ -1367,6 +1373,9 @@ func (l *lexer) braced1(inner string, quoted bool, text string) (word, error) {
 		}
 		if op == ":=" || op == "=" {
 			for _, t := range l.wordTexts(oneOf(operand)) {
+				if l.isInteger(name) && l.arithText(t) {
+					return nil, incomplete("${%s:=...} assigns to an integer variable a value that may hold a command substitution", trunc(name))
+				}
 				l.assign(name, []string{t}, false)
 			}
 		}
@@ -3766,13 +3775,20 @@ func (l *lexer) checkEval(c simpleCmd) {
 				refuse("an assignment to a subscripted name whose subscript is not an integer literal evaluates the subscript as arithmetic")
 				return
 			}
+			for _, t := range l.wordTexts(c.words[p]) {
+				name, val, _ := strings.Cut(t, "=")
+				if base, _, _ := strings.Cut(name, "["); l.isInteger(base) && l.arithText(val) {
+					refuse("an assignment to an element of an integer array evaluates a value that may hold a command substitution")
+					return
+				}
+			}
 			p++
 			continue
 		}
 		if name, val, ok := assignment(c.words[p]); ok {
 			if v := l.vars[strings.TrimSuffix(name, "+")]; v != nil && v.nameref {
 				for _, t := range l.wordTexts(val) {
-					if t != "" && !isName(t) {
+					if t != "" && (!isName(t) || (l.vars[t] != nil && l.arithText(t))) {
 						refuse("an assignment to a nameref names a target that is not a plain identifier")
 						return
 					}
@@ -3826,6 +3842,10 @@ func (l *lexer) checkEval(c simpleCmd) {
 		refuse("a shell is started while a value that holds a command substitution is in the environment")
 		return
 	}
+	if why := l.intDestination(prog, c, p); why != "" {
+		refuse(why)
+		return
+	}
 	if !evalBuiltins[prog] {
 		return
 	}
@@ -3859,7 +3879,12 @@ func (l *lexer) checkEval(c simpleCmd) {
 			refuse("a subscripted name given to " + prog + " is evaluated, and its command substitution runs")
 			return
 		}
-		_, val, ok := strings.Cut(t, "=")
+		name, val, ok := strings.Cut(t, "=")
+		// export, readonly and local keep the integer attribute of the name.
+		if ok && prog != "let" && l.isInteger(strings.TrimSuffix(name, "+")) && l.arithText(val) {
+			refuse(prog + " assigns to an integer variable a value that may hold a command substitution")
+			return
+		}
 		switch {
 		case integer && !strings.HasPrefix(t, "-") && prog != "let":
 			if ok && l.arithText(val) {
@@ -3977,6 +4002,7 @@ func (l *lexer) arrayAssign() {
 	if name := string(l.src[j+1 : e]); isName(name) {
 		l.assign(name, []string{string(Wild)}, false)
 		l.arrays = append(l.arrays, l.parens) // the words up to ) may be [key]=value
+		l.arrayNames = append(l.arrayNames, name)
 	}
 }
 
@@ -4261,9 +4287,9 @@ func (l *lexer) checkArrayKeys(c simpleCmd) {
 }
 
 // specialArith are variables whose assignment bash evaluates as arithmetic (run in
-// bash 5.2: OPTIND=$x, RANDOM=$x, declare SECONDS=$x, HISTCMD=$x, and through read,
+// bash 5.2: OPTIND=$x, RANDOM=$x, SRANDOM=$x, declare SECONDS=$x, HISTCMD=$x, and through read,
 // printf -v, mapfile and for).
-var specialArith = map[string]bool{"OPTIND": true, "RANDOM": true, "SECONDS": true, "HISTCMD": true}
+var specialArith = map[string]bool{"OPTIND": true, "RANDOM": true, "SECONDS": true, "HISTCMD": true, "SRANDOM": true}
 
 var decimalRe = regexp.MustCompile(`^[0-9]+$`)
 
@@ -4299,4 +4325,119 @@ func (l *lexer) specialArith(words []word, p int, prog string) string {
 		}
 	}
 	return ""
+}
+
+// isInteger reports whether name was given the integer attribute (declare -i).
+func (l *lexer) isInteger(name string) bool {
+	v := l.vars[name]
+	return v != nil && v.integer
+}
+
+// intDestination returns why a builtin that writes a variable from its input (read,
+// mapfile, for, select, getopts) writes to an integer one, or "". Bash evaluates
+// what an integer variable receives as arithmetic, whoever assigns it.
+func (l *lexer) intDestination(prog string, c simpleCmd, p int) string {
+	const why = " assigns to an integer variable a value that may be evaluated as arithmetic and hold a command substitution"
+	switch prog {
+	case "read", "mapfile", "readarray", "for", "select", "getopts":
+	default:
+		return ""
+	}
+	var texts []string
+	for _, a := range c.words[p+1:] {
+		texts = append(texts, l.wordTexts(a)...)
+	}
+	isInt := func(t string) bool {
+		base, _, _ := strings.Cut(t, "[")
+		return l.isInteger(base)
+	}
+	switch prog {
+	case "read", "mapfile", "readarray":
+		def := "REPLY"
+		if prog != "read" {
+			def = "MAPFILE"
+		}
+		// The input is not known here unless it is a here-string that holds no code.
+		safe := len(c.bodies) > 0
+		for _, b := range c.bodies {
+			safe = safe && !l.arithText(b)
+		}
+		if safe {
+			return ""
+		}
+		for _, t := range append(texts, def) {
+			if isInt(t) {
+				return prog + why
+			}
+		}
+	case "for", "select":
+		if len(texts) == 0 || !(isInt(texts[0]) || (prog == "select" && isInt("REPLY"))) {
+			return ""
+		}
+		if len(texts) < 2 || texts[1] != "in" || (prog == "select" && isInt("REPLY")) {
+			return prog + why // the values are the positional parameters, or the input
+		}
+		for _, t := range texts[2:] {
+			if l.arithText(t) {
+				return prog + why
+			}
+		}
+	case "getopts":
+		for _, t := range append(texts, "OPTARG") {
+			if isInt(t) {
+				return prog + why
+			}
+		}
+	}
+	return ""
+}
+
+// checkIntArray applies the integer rule to the words of an array literal.
+func (l *lexer) checkIntArray(c simpleCmd) {
+	if !l.isInteger(l.arrayNames[len(l.arrayNames)-1]) {
+		return
+	}
+	for _, w := range c.words {
+		for _, t := range l.wordTexts(w) {
+			if strings.HasPrefix(t, "[") {
+				if _, val, ok := strings.Cut(t, "="); ok {
+					t = val
+				}
+			}
+			if l.arithText(t) && l.docErr == nil {
+				l.docErr = incomplete("an element of an integer array is evaluated as arithmetic and may hold a command substitution")
+				return
+			}
+		}
+	}
+}
+
+// indirect applies the rule of ${!x} to every form of it: ${!x}, ${!x:-d}, ${!x#p},
+// ${!x@Q}, and ${!1}, ${!@}, whose names come from the positional parameters.
+// ${!prefix*}, ${!prefix@} and ${!a[@]} list names and keys.
+func (l *lexer) indirect(inner string) error {
+	if len(inner) < 2 || inner[0] != '!' {
+		return nil
+	}
+	if c := inner[1]; c == '@' || c == '*' || (c >= '0' && c <= '9') {
+		return incomplete("${!%s} takes a positional parameter as a variable name, and a subscript in it is evaluated as arithmetic", trunc(inner[1:]))
+	}
+	n := 1
+	for n < len(inner) && isNameRune(rune(inner[n]), n > 1) {
+		n++
+	}
+	name, rest := inner[1:n], inner[n:]
+	if name == "" || rest == "*" || rest == "@" || strings.HasPrefix(rest, "[") {
+		return nil
+	}
+	if v := l.vars[name]; v != nil {
+		bad := v.wild
+		for _, val := range v.vals {
+			bad = bad || !nameRe.MatchString(val)
+		}
+		if bad {
+			return incomplete("${!%s} takes the value of %s as a variable name, and a subscript in it is evaluated as arithmetic", trunc(name), trunc(name))
+		}
+	}
+	return nil
 }

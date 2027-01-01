@@ -588,3 +588,28 @@ deny	trap -- 'r""m -r -f ./d' INT TERM
 deny	b=(a [$(r""m -r -f ./d)]=1)
 deny	b=([a[$(r""m -r -f ./d)]]=1)
 deny	b=(a\N[x]=1)
+## round 9A: SRANDOM, integer destinations, indirection with operators, heredoc expansions
+deny	x='a[$(r""m -r -f ./d)]'; SRANDOM=$x
+deny	x='a[$(r""m -r -f ./d)]'; read SRANDOM <<< "$x"
+deny	x='a[$(r""m -r -f ./d)]'; declare -i y; read y <<< "$x"
+deny	x='a[$(r""m -r -f ./d)]'; declare -i y; IFS= read -r y <<< "$x"
+deny	x='a[$(r""m -r -f ./d)]'; declare -i y; mapfile -t y <<< "$x"
+deny	x='a[$(r""m -r -f ./d)]'; declare -i y; for y in "$x"; do :; done
+deny	x='a[$(r""m -r -f ./d)]'; declare -i y; select y in "$x"; do break; done <<< 1
+deny	x='a[$(r""m -r -f ./d)]'; declare -ia arr; arr=("$x")
+deny	x='a[$(r""m -r -f ./d)]'; declare -ia arr; arr[0]=$x
+deny	x='a[$(r""m -r -f ./d)]'; declare -ia arr; mapfile arr <<< "$x"
+deny	x='a[$(r""m -r -f ./d)]'; declare -ia arr=("$x")
+deny	x='a[$(r""m -r -f ./d)]'; declare -i -a arr=("$x")
+deny	x='a[$(r""m -r -f ./d)]'; declare -i y; export y=$x
+deny	x='a[$(r""m -r -f ./d)]'; declare -i y; : ${y:=$x}
+deny	x='a[$(r""m -r -f ./d)]'; declare -i y; declare -n r=y; r=x
+deny	x='a[$(r""m -r -f ./d)]'; declare -i y; while read -r y; do :; done <<< "$x"
+deny	x='a[$(r""m -r -f ./d)]'; declare -i REPLY; read <<< "$x"
+deny	x='a[$(r""m -r -f ./d)]'; y=${!x:-1}
+deny	x='a[$(r""m -r -f ./d)]'; echo ${!x#a}
+deny	x='a[$(r""m -r -f ./d)]'; echo "${!x@Q}"
+deny	x='a[$(r""m -r -f ./d)]'; set -- "$x"; echo ${!1}
+deny	x='a[$(r""m -r -f ./d)]'; set -- "$x"; echo ${!@}
+deny	x='a[$(r""m -r -f ./d)]'; cat <<E\N${!x}\NE
+deny	x='a[$(r""m -r -f ./d)]'; y=abc; cat <<E\N${y:x}\NE

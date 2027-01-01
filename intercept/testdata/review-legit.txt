@@ -136,3 +136,8 @@ allow	trap 'echo bye' EXIT
 allow	trap - INT
 allow	trap -l
 allow	b=(one two); echo ${b[1]}
+## round 9A
+allow	declare -i n; for n in 1 2 3; do :; done
+allow	declare -i n; read -r n <<< 5
+allow	y=HOME; echo ${!y:-none}; echo ${!BASH@}
+allow	n=3; cat <<E\N${n} ${HOME:-x}\NE
