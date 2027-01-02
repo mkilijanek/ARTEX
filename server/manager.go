@@ -291,6 +291,8 @@ type Manager struct {
 	// when it is disabled or could not start, so tool egress fails visibly). See ToolProxyAddr.
 	egress     *traffic.Forwarder
 	egressAddr string
+
+	engines []*Engine // registered by NewEngine; Close waits for their task routines
 }
 
 // Settings keys the UI toggles at runtime.
@@ -1033,7 +1035,20 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 	return nil
 }
 
+// Close stops the task routines of this manager's engines and waits for them (bounded), then closes the stores.
 func (m *Manager) Close() error {
+	// First, and without the Manager lock, which the routines take: they still write to the database and the data
+	// directory while they wind down.
+	m.mu.RLock()
+	engines := slices.Clone(m.engines)
+	m.mu.RUnlock()
+	var engineErr error
+	for _, e := range engines {
+		engineErr = errors.Join(engineErr, e.Close(engineCloseTimeout))
+	}
+	if engineErr != nil {
+		log.Printf("[manager] %v", engineErr) // the stores are closed all the same
+	}
 	// The observation writer stops first: it drains into the open database (bounded),
 	// and no insert can run once the pool below is closed. It takes no Manager lock.
 	m.toolRAG.Close()
@@ -1045,7 +1060,7 @@ func (m *Manager) Close() error {
 	if m.egress != nil {
 		m.egress.Close()
 	}
-	return m.pg.Close()
+	return errors.Join(engineErr, m.pg.Close())
 }
 
 // isTerminalStatus reports whether a task status is terminal (done/failed/timeout).

@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: shutdown waits for the task routines (#1015 test-gate failure)
+
+- `Manager.Close` now stops the planner, worker and deadline loops and the detached intent runs, and waits for them
+  (at most 15 s, naming the tasks still running) before it closes the database. Before, they went on writing to the
+  database and the data directory behind it. An intent interrupted by the shutdown goes back to `open`, and a timeout
+  settlement interrupted by it no longer records the task as `timeout`. No migration, no configuration change; the
+  previous release reads the same rows.
+
 ### Security: the session signing key is bound to a database secret as well as `jwt.key` (Q-WVW6 variant E, GHSA-wvw6-2jj4-h35g, #874)
 
 - A session token is signed with an HKDF-SHA256 key derived from `jwt.key` and a random 256-bit secret in the

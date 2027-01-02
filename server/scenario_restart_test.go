@@ -31,7 +31,7 @@ func TestScnRestartContinuesTheRun(t *testing.T) {
 	sAdmin := scnNewServer(t, admin)
 	profile := scnProfile(t, admin, "restart", w.url(), nil)
 	dir := t.TempDir()
-	m1, closeFirst := scnOpenManager(t, dir)
+	m1, _ := scnOpenManager(t, dir)
 	s1 := scnNewServer(t, m1)
 	task := scnTask(t, admin, sAdmin, "restart", "scenario goal", profile)
 	scnGoal(t, task, "scenario goal")
@@ -79,10 +79,11 @@ func TestScnRestartContinuesTheRun(t *testing.T) {
 		t.Fatalf("%d fact(s) before the restart, want 1", got)
 	}
 
-	// The process dies. Known limit: the database is closed before the cancel, which emulates a
-	// process death. A graceful cancel with the database still open leaves the intent blocked, and
-	// that case is not covered here.
-	closeFirst()
+	// The process dies: the database is closed before the cancel, without Manager.Close, which would stop the routines
+	// and wait for them first. The graceful stop is covered by engine_shutdown_test.go.
+	if err := m1.pg.Close(); err != nil {
+		t.Fatal(err)
+	}
 	die(agent.AbortShutdown)
 	s1.engine.runtimeMu.Lock()
 	rt := s1.engine.runtimes[task.ID]
