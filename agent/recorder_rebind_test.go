@@ -142,7 +142,8 @@ func TestRecorderNameEnvironmentProxy(t *testing.T) {
 	setRecorderPolicy(t, rec, false, false)
 	g := NewTargetGuard("", true)
 	u, _ := url.Parse(rec.url)
-	if !g.recorderResolvesNames(proxyDialKey(u)) || g.recorderResolvesNames("") || g.recorderResolvesNames("proxy.test:3128") {
+	ctx := context.Background()
+	if !g.recorderResolvesNames(ctx, proxyDialKey(u)) || g.recorderResolvesNames(ctx, "") || g.recorderResolvesNames(ctx, "proxy.test:3128") {
 		t.Fatal("environment proxy")
 	}
 }

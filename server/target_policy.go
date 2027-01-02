@@ -41,7 +41,23 @@ func (s *Server) setGlobalProxy(raw string, apply bool) (err error) {
 		err = applyGlobalProxy(s.m, raw)
 	}
 	s.registerTargetPolicyLocked() // the direct retry follows the proxy even if a later step failed
+	if apply {
+		s.invalidateEgressAgents()
+	}
 	return err
+}
+
+// setTrafficCapture applies the capture switch, registers the policy and drops the cached
+// agents, which hold the proxy address they were built with.
+func (s *Server) setTrafficCapture(on bool) error {
+	s.tpRegMu.Lock()
+	defer s.tpRegMu.Unlock()
+	if err := s.m.SetTrafficEnabled(on); err != nil {
+		return err
+	}
+	s.registerTargetPolicyLocked()
+	s.invalidateEgressAgents()
+	return nil
 }
 
 // registerTargetPolicyLocked is registerTargetPolicy; the caller holds tpRegMu, so the proxy

@@ -38,3 +38,25 @@ func TestRecorderPathRefusedWhileTheGlobalProxyChanges(t *testing.T) {
 		t.Errorf("after the change: %v", err)
 	}
 }
+
+// An agent being built while the switch changes is not cached with what it read before.
+func TestRecorderPathChatAgentBuiltAcrossAChangeIsDiscarded(t *testing.T) {
+	s, put, rec, model := chatRebindFixture(t)
+	global := newFakeRecorder(t)
+	put(`{"traffic_capture":true,"global_proxy":"http://` + global.addr + `"}`)
+	prev := chatAgentBuilt
+	t.Cleanup(func() { chatAgentBuilt = prev })
+	builds := 0
+	chatAgentBuilt = func() {
+		if builds++; builds == 1 {
+			put(`{"traffic_capture":false}`)
+		}
+	}
+	ca := s.chatAgentForProfile(chatRebindProfile)
+	if builds != 2 || s.chatAgentForProfile(chatRebindProfile) != ca {
+		t.Fatalf("builds = %d", builds)
+	}
+	if out := model.turn(t, ca, chatRebindName); !strings.Contains(out, "recorder-ok") || len(rec.seen()) != 0 {
+		t.Fatalf("stale agent cached: %s", out)
+	}
+}

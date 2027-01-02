@@ -38,8 +38,13 @@ func GlobalProxyRemote(ctx context.Context, cp ControlPlane, proxyURL string) bo
 	if err != nil || pu.Scheme == "" {
 		return false
 	}
-	host, ok := db.CanonicalEgressHost(pu.Hostname())
-	if !ok || host == "" {
+	return hostRemote(ctx, cp, pu.Hostname())
+}
+
+// hostRemote is GlobalProxyRemote's rule for a proxy host.
+func hostRemote(ctx context.Context, cp ControlPlane, raw string) bool {
+	host, ok := db.CanonicalEgressHost(raw)
+	if !ok || host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return false
 	}
 	var ips []netip.Addr
@@ -52,6 +57,7 @@ func GlobalProxyRemote(ctx context.Context, cp ControlPlane, proxyURL string) bo
 		}
 		ctx, cancel := context.WithTimeout(ctx, proxyLookupTimeout)
 		defer cancel()
+		var err error
 		if ips, err = resolve(ctx, host); err != nil || len(ips) == 0 {
 			return false
 		}
@@ -92,7 +98,7 @@ func DistrustGlobalProxy() {
 // recorder and the recorder has no verified remote upstream. The recorder is recognised by its
 // address, not by the capture switch: agents built while capture was on keep using it until
 // they are rebuilt. The policy is read live, so a redirect hop sees a settings change.
-func (g *TargetGuard) recorderResolvesNames(envKey string) bool {
+func (g *TargetGuard) recorderResolvesNames(ctx context.Context, envKey string) bool {
 	cp := currentTargetPolicy().cp
 	if g.checkedProxy != nil || cp.RecorderUpstreamRemote || cp.RecorderURL == "" {
 		return false // a tool's own proxy is checked as a destination (checkProxy)
@@ -101,6 +107,25 @@ func (g *TargetGuard) recorderResolvesNames(envKey string) bool {
 	if err != nil {
 		return true
 	}
-	key := proxyDialKey(pu)
-	return g.proxyKey == key || envKey == key
+	rec := proxyDialKey(pu)
+	return isRecorder(ctx, cp, rec, g.proxyKey) || isRecorder(ctx, cp, rec, envKey)
+}
+
+// isRecorder reports whether key, the host:port of a proxy a client uses, reaches the recorder
+// at rec: rec itself, or the recorder's port on this machine under any spelling (a loopback or
+// unspecified address, one of the panel's own addresses, a name that resolves to one). A host
+// that cannot be established counts as the recorder.
+func isRecorder(ctx context.Context, cp ControlPlane, rec, key string) bool {
+	if key == "" {
+		return false
+	}
+	if key == rec {
+		return true
+	}
+	port := func(k string) string { return k[strings.LastIndexByte(k, ':')+1:] }
+	if port(key) != port(rec) {
+		return false
+	}
+	host := strings.TrimSuffix(key, ":"+port(key)) // an IPv6 literal carries no brackets here
+	return !hostRemote(ctx, cp, host)
 }

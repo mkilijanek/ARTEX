@@ -762,7 +762,7 @@ func (g *TargetGuard) checkURL(ctx context.Context, st *fetchState, u *url.URL, 
 	}
 	envKey := g.envProxyFor(u)
 	// Before any lookup: an IP literal is the only destination the recorder cannot re-resolve.
-	if _, perr := netip.ParseAddr(host); perr != nil && g.recorderResolvesNames(envKey) {
+	if _, perr := netip.ParseAddr(host); perr != nil && g.recorderResolvesNames(ctx, envKey) {
 		if st.deny.checkName(host, port) {
 			return st.refuse(hop, TargetControlPlane, denyReason)
 		}
