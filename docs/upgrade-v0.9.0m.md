@@ -330,6 +330,24 @@ proxy's handling of target certificates, are unchanged.
   where no credentials can be told apart) is shown as `__masked__` alone: saving it back keeps it unchanged, only an
   empty field clears it, and a new value of that shape is refused. Nothing is migrated; a rollback shows and accepts
   the stored value as before.
+- **LLM and web-search proxy credentials** *(#842, GHSA-vh6w-8q8w-qc48)*. The same masking applies to the LLM,
+  LLM-profile and web-search proxies. The proxy's secrets are removed from LLM setup errors and the connection-test log line.
+  **Behaviour changes:** model listing with a proxy it cannot use is refused; a stored web-search proxy that cannot be read safely (including one with a
+  path or query) disables web search until it is entered again. The report export also removes the web-search and
+  global proxy secrets and proxy tokens given as a user name.
+- **An unusable LLM proxy now fails closed** *(#842)*. **Check before upgrading:** every LLM profile's proxy (and the
+  environment one) must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with at most a `/` after it.
+  Anything else (a path or query, an `@` where no credentials can be told apart, no scheme) is never dialled. The
+  profile is still selected: agents bound to it, and the engine when it is active, get an error on every request,
+  with no fall-back to another profile. The one exception is the LLM failover pool, if you enabled it (and, for a bound
+  agent, binding fall-back): it treats this error like any other failure of that member and moves on to the next
+  member, over that member's own route. Correct or clear the proxy to recover.
+  The task LLM view shows such a profile as unavailable, and a task that depends on it is not started: this includes a
+  task whose LLM chain is headed by it, which therefore does not move on to the next chain member.
+- **A failed read of the active LLM profile at start-up no longer falls back to the environment config** *(#842)*. The
+  global LLM engine stays idle, and the LLM page and `GET /api/llm` (`load_error`) say why, until a profile is saved or
+  activated or the server is restarted. An active profile that can be read but has no API key still falls back to the
+  environment config, which replaces its endpoint and proxy, as before.
 - **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
   saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
   Otherwise the server still starts, logs an error, and refuses every request that depends on the proxy: captured
@@ -340,9 +358,8 @@ proxy's handling of target certificates, are unchanged.
   `socks5://`, whichever the proxy speaks); the server does not guess the scheme. The settings API never saved a value
   without a scheme, so one can only come from a direct database edit or a restore. With capture off, custom tools used
   such a value with `http://` in front of it.
-  Saving an LLM profile or the LLM settings with a new proxy the global setting would refuse is refused; a value
-  already stored is never changed by saving the form back, and one without a usable scheme and host blocks saving that
-  profile until it is corrected.
+  Saving an LLM profile or the LLM settings with an unusable proxy is refused, also when it is the value already
+  stored: it has to be corrected or cleared, and it is never changed silently.
   The same refusal applies when the setting cannot be **read** at startup (a database error): it is never taken as
   unset. The form shows `__masked__` with the same error, saving it back writes nothing, and the stored value is used
   again after a restart that can read it, or replaced when a new value is entered.
@@ -549,6 +566,12 @@ proxy's handling of target certificates, are unchanged.
   The extension itself captures only the tab's host at Start (with subdomains) and the hosts listed in its popup.
 
 ## Other fixes in scope
+
+- **Shutdown waits for running work** *(#1023)*. On stop, the server cancels planner and worker runs, goal
+  decomposition and chat turns and waits for them before it closes the database; an interrupted intent goes back to
+  `open`. A stop can take up to about 35 s (HTTP requests 5 s, tool processes 15 s, task runs 15 s). The shipped
+  `docker-compose.yml` sets `stop_grace_period: 45s` for `artex`. If you run the container another way, give it at
+  least as long (`docker run --stop-timeout 45`, or the equivalent of your orchestrator). No migration.
 
 - **JSON View on the ASM run page shows the file** *(MERGED #781 `26f248b9`; fixes #773)*. The preview opened
   below the file table, off screen, with nothing scrolled or focused, so "View" seemed to do nothing. The preview now

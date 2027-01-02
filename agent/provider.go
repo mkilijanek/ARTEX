@@ -12,6 +12,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -534,24 +535,47 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
+// ParseProxy reads an LLM proxy URL (http, https or socks5), scheme://[userinfo@]host[:port]
+// with at most a "/" after it. Its errors are fixed texts that never quote the value: it can
+// carry credentials (GHSA-vh6w-8q8w-qc48).
+func ParseProxy(proxy string) (*url.URL, error) {
+	proxy = strings.TrimSpace(proxy)
+	unreadable := errors.New("llm: the proxy address cannot be parsed (use scheme://[user:password@]host:port)")
+	u, err := url.Parse(proxy)
+	if err != nil {
+		return nil, unreadable
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5":
+	case "":
+		return nil, errors.New("llm: the proxy address is missing a scheme (use http://, https:// or socks5://)")
+	default:
+		return nil, errors.New("llm: unsupported proxy scheme (use http, https or socks5)")
+	}
+	// "http://user:12/34@host" parses as host "user:12": dialling it would name a part of the
+	// password in the network error. A path or query is refused for the same reason.
+	if u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
+		(u.User == nil && strings.Contains(proxy, "@")) {
+		return nil, unreadable
+	}
+	return u, nil
+}
+
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // empty = direct; no fallback to the HTTP_PROXY/HTTPS_PROXY env vars
 	} else {
-		proxyURL, err := url.Parse(proxy)
-		if err != nil {
-			return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
+		if proxyURL, err := ParseProxy(proxy); err != nil {
+			// The provider is still built and refuses every request with the fixed error: a
+			// build failure would let a role fall through to another profile, or leave the
+			// previous provider running.
+			log.Printf("[llm] ERROR: a configured LLM proxy is unusable; requests through it are refused: %v", err)
+			transport.Proxy = func(*http.Request) (*url.URL, error) { return nil, err }
+		} else {
+			transport.Proxy = http.ProxyURL(proxyURL)
 		}
-		switch proxyURL.Scheme {
-		case "http", "https", "socks5":
-		case "":
-			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
-		default:
-			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
-		}
-		transport.Proxy = http.ProxyURL(proxyURL)
 	}
 	// Every dial and request target goes through the LLM endpoint guard (GHSA-pm4x, GHSA-39w9).
 	return &http.Client{CheckRedirect: RefuseProviderRedirect, Transport: quotaAwareTransport{base: guardLLMTransport(transport, proxy), sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil

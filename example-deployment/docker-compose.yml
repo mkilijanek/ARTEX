@@ -52,6 +52,9 @@ services:
     # Docker's init as PID 1 reaps zombie processes, including orphaned tool processes and
     # what `docker exec` sessions leave behind. Without it, start.sh as PID 1 reaps them too.
     init: true
+    # A graceful stop is bounded by about 35 s: HTTP requests (5 s), tool processes (15 s), task runs (15 s).
+    # Docker's default of 10 s would kill the server before its stores are closed.
+    stop_grace_period: 45s
     # Upper bound on processes in the container; tool processes are held lower (4096) by the drop chain.
     pids_limit: 8192
     depends_on:
