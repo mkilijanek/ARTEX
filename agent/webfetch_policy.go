@@ -96,6 +96,13 @@ type ControlPlane struct {
 	// RunnerEndpoints are the sandbox runner's API endpoints (ARTEX_RUNNER_URL), denied
 	// like the database: by name and by address on their port (GHSA-x658-jhf8-jxvx).
 	RunnerEndpoints []DBEndpoint
+
+	// RecorderURL is the in-panel recording proxy as its clients address it ("" = there is
+	// none). RecorderUpstreamRemote is true only when the global proxy the recorder forwards
+	// to was verified to be away from the panel (GlobalProxyRemote); the zero value keeps
+	// host names off the recorder path (recorder_rebind.go).
+	RecorderURL            string
+	RecorderUpstreamRemote bool
 }
 
 type targetPolicy struct {
@@ -127,8 +134,8 @@ func currentTargetPolicy() targetPolicy {
 }
 
 // TargetError is a policy refusal. Code is one of db.EgressBlocked, db.EgressNotAllowed,
-// TargetControlPlane, TargetUnavailable, TargetUnresolved, TargetInvalid, TargetSandboxMismatch
-// or SandboxEgressDenied. Its text carries the code and a reason, never the operator's rule
+// TargetControlPlane, TargetUnavailable, TargetUnresolved, TargetInvalid, TargetSandboxMismatch,
+// TargetRecorderName or SandboxEgressDenied. Its text carries the code and a reason, never the operator's rule
 // list. Check, CheckRedirect and DialContext return it, so it survives net/http's
 // *url.Error and *net.OpError wrapping: use errors.As, or errors.Is with ErrPolicyRefused.
 type TargetError struct {
@@ -754,6 +761,13 @@ func (g *TargetGuard) checkURL(ctx context.Context, st *fetchState, u *url.URL, 
 		return st.refuse(hop, TargetInvalid, err.Error())
 	}
 	envKey := g.envProxyFor(u)
+	// Before any lookup: an IP literal is the only destination the recorder cannot re-resolve.
+	if _, perr := netip.ParseAddr(host); perr != nil && g.recorderResolvesNames(envKey) {
+		if st.deny.checkName(host, port) {
+			return st.refuse(hop, TargetControlPlane, denyReason)
+		}
+		return st.refuse(hop, TargetRecorderName, reasonRecorderName)
+	}
 
 	// Resolve the name net/http will put on the wire (canonical, see canonicalizeURL)
 	// on every path, and check what it resolves to.
@@ -880,7 +894,8 @@ func (g *TargetGuard) CheckRedirect(req *http.Request, via []*http.Request) erro
 // proxy checks the address it dials against the control-plane denylist (not the panel
 // never-list) itself
 // (RecorderDialDenied, traffic/upstream_guard.go, #955) when no global proxy is set; the
-// task's IP-based allow rules are not re-applied there. Through a per-tool, global or
+// task's IP-based allow rules are not re-applied there. Check therefore lets no host name use
+// the recorder unless its global proxy is verified remote (recorder_rebind.go). Through a per-tool, global or
 // environment proxy neither DNS rebinding nor IP rules are enforced on that leg (residual).
 func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (conn net.Conn, err error) {
 	// The transport dials on its own goroutine, where a panic would end the process.

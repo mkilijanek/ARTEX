@@ -18,9 +18,31 @@ import (
 // registerTargetPolicy installs the WebFetch egress policy (design D1): the rule loader
 // backed by the asset intercept tables, ARTEX's own addresses, the database endpoints
 // main captured from the DSN, and whether a global egress proxy is set (which disables WebFetch's
-// direct retry). Called from New and again whenever the global proxy changes; agents
-// pick the proxy flag up when they are rebuilt.
+// direct retry). Called from New and again whenever the global proxy or the capture switch
+// changes; agents pick the proxy flag up when they are rebuilt.
 func (s *Server) registerTargetPolicy() {
+	s.tpRegMu.Lock()
+	defer s.tpRegMu.Unlock()
+	s.registerTargetPolicyLocked()
+}
+
+// setGlobalProxy applies a new global proxy and registers the policy that matches it. The
+// recorder switches upstream before the new policy exists, so its verified-remote state is
+// withdrawn first; the lock keeps another registration from restoring it in between.
+func (s *Server) setGlobalProxy(raw string, apply bool) (err error) {
+	s.tpRegMu.Lock()
+	defer s.tpRegMu.Unlock()
+	if apply {
+		agent.DistrustGlobalProxy()
+		err = s.m.SetGlobalProxy(raw)
+	}
+	s.registerTargetPolicyLocked() // the direct retry follows the proxy even if a later step failed
+	return err
+}
+
+// registerTargetPolicyLocked is registerTargetPolicy; the caller holds tpRegMu, so the proxy
+// read here and the policy installed from it cannot be overtaken by an older registration.
+func (s *Server) registerTargetPolicyLocked() {
 	cp := agent.ControlPlane{ListenAddr: s.listenAddr, RecordingProxyAddr: s.recordingProxyAddr}
 	// The database endpoints were handed over once by main (WithDatabaseEndpoints). There is no
 	// fallback to the DSN: the environment no longer holds it, and without a capture the policy
@@ -30,6 +52,13 @@ func (s *Server) registerTargetPolicy() {
 	s.tpMu.Unlock()
 	cp.RunnerEndpoints = agent.RunnerEndpoints(os.Getenv(sandbox.EnvRunnerURL))
 	m := s.m
+	if m != nil && m.Traffic() != nil {
+		cp.RecorderURL = m.Traffic().ProxyAddr()
+		// An unusable or unread stored proxy, and an unresolvable one, stay unverified.
+		if m.GlobalProxyError() == "" {
+			cp.RecorderUpstreamRemote = agent.GlobalProxyRemote(context.Background(), cp, m.GlobalProxy())
+		}
+	}
 	loader := func(_ context.Context, taskID int64) (block, allow []db.AssetInterceptRule, err error) {
 		if m == nil || m.pg == nil || m.assets == nil {
 			return nil, nil, errors.New("rule store not available")

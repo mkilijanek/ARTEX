@@ -119,6 +119,8 @@ Other refusals:
   model gets a fixed reason, not the store error.
 - `TARGET_UNRESOLVED`: the name does not resolve locally and no global or
   environment proxy is set.
+- `TARGET_RECORDER_NAME`: a host name would be fetched through the recording proxy,
+  which would resolve it again without this check (see "Known limits").
 - `TARGET_SANDBOX_MISMATCH` (`ARTEX_SANDBOX=required`): the sandbox egress policy
   pinned the destination name to an address this policy did not check for that same
   name and port. Neither layer's approval stands in for the other's.
@@ -231,12 +233,32 @@ These are not fixed, and the destination checks above do not cover them:
   when the check runs. The proxy resolves the name again, so DNS rebinding and
   IP allow-rule pinning are not enforced on that path. Through a global or
   environment proxy, a name that does not resolve locally gets name checks only.
-- **Loopback through the recording proxy (open, pending owner decision
-  Q-RECORDER-REBIND, #559).** When traffic capture is on and no global proxy is set,
-  the recorder checks the address it dials against the control-plane list only:
-  ARTEX's own ports, the database and the metadata and link-local ranges. A
-  rebinding name can therefore still reach panel loopback services on other ports,
-  and the panel's own subnets, through WebFetch or a custom http tool.
+- **Loopback through the recording proxy (restricted, Q-RECORDER-REBIND, #559).** The
+  recorder resolves a name again and checks the address it dials against the control-plane
+  list only: ARTEX's own ports, the database and the metadata and link-local ranges, not the
+  panel never-list. So that a rebinding name cannot use this, WebFetch and the custom http
+  tool refuse a host name on the recorder path (`TARGET_RECORDER_NAME`, on the initial URL
+  and every redirect hop, in every mode) unless the global proxy is verified to be away from
+  the panel: set, usable, and its host not loopback, not unspecified and on no panel
+  interface, a name resolving only to such addresses. A proxy name that does not resolve
+  keeps the refusal. IP literals are still fetched and recorded, names work with capture off,
+  and no setting turns the refusal off. Shell and browser traffic through the recorder is
+  not changed. The refusal does not close these:
+  - a global proxy elsewhere that can route back to the panel host, its LAN or its subnets
+    (a proxy on the Docker host or beside the panel in its network counts as remote) cannot
+    be detected;
+  - the proxy's host is examined when the policy is registered (start-up and a change of the
+    capture switch or the global proxy), so a proxy name that later resolves to a local
+    address, or a panel interface added later, is not seen until then;
+  - a task's IP-based allow rules are not applied again at the recorder's dial;
+  - a global proxy changed between a tool's check and the recorder's dial applies to that
+    request with the earlier check;
+  - the panel's asset auto-completion probes also use the recorder and do not go through
+    this check.
+
+  Operational limit: while capture is on without such a global proxy, WebFetch and recorded
+  http tools reach IP literals only. A design in which the recorder dials what was checked
+  (an origin ticket) is deferred to before v1.0.0.
 - **Other egress channels.** Bash and shell commands (which run with the proxy
   environment set), custom tools of kind `command` and `script`, MCP tools and
   WebSearch queries can reach any destination. Against an injected model, the

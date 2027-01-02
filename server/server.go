@@ -65,6 +65,7 @@ type Server struct {
 	asmRuntime *asmRuntime
 	// ARTEX's own addresses for the WebFetch egress policy (cmd/artex -addr / -proxy).
 	listenAddr, recordingProxyAddr string
+	tpRegMu                        sync.Mutex         // serialises registrations of the target policy (registerTargetPolicy)
 	tpMu                           sync.Mutex         // guards the captured database endpoint below
 	dbEndpoints                    []agent.DBEndpoint // every database endpoint from the DSN, handed over once by main
 	dbCaptured                     bool
@@ -4246,6 +4247,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		s.registerTargetPolicy()
 		changed = true
 	}
 	if req.GlobalProxy != nil {
@@ -4253,10 +4255,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		raw, err := s.globalProxyToStore(*req.GlobalProxy) // the masked form sent back keeps the credentials (GHSA-vh6w)
 		// An unusable stored value sent back as its placeholder stays as it is: nothing to validate or apply.
 		kept := raw == s.m.GlobalProxy() && s.m.GlobalProxyError() != ""
-		if err == nil && !kept {
-			err = s.m.SetGlobalProxy(raw)
+		if applyErr := s.setGlobalProxy(raw, err == nil && !kept); applyErr != nil {
+			err = applyErr
 		}
-		s.registerTargetPolicy() // the direct retry follows the proxy even if a later step failed
 		if err != nil {
 			writeErr(w, 400, err.Error())
 			return
