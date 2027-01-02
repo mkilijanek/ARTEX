@@ -321,7 +321,8 @@ proxy's handling of target certificates, are unchanged.
 
 Traffic capture is off by default. With it off these tools fetch host names as before, with one exception: a proxy in
 the panel's environment that is the recorder's own address (its port on a loopback or panel address) keeps the refusal,
-because the recorder is then really in the path. Switching capture or the global proxy now also rebuilds the cached
+because the recorder is then really in the path; a proxy name on that port that does not resolve is treated as the
+recorder too. Switching capture or the global proxy now also rebuilds the cached
 per-profile chat agents, which before stayed on the recorder, and were recorded, after capture was switched off. A chat
 turn or task round already running keeps its earlier settings until it ends. With capture on, the recording proxy resolves a host name
 again after ARTEX checked the destination, so WebFetch and custom http tools with `use_recording_proxy` now refuse a

@@ -246,8 +246,9 @@ These are not fixed, and the destination checks above do not cover them:
   work with capture off: the switch drops the cached agents, and a chat turn or task round
   already running keeps its earlier settings, the refusal and the recording included, until
   it ends. A proxy in the panel's environment that is the recorder (its port on a loopback
-  or panel address, or a name that does not resolve) keeps the refusal with capture off too,
-  because the recorder is then really in the path. Shell and browser traffic through the recorder is
+  or panel address) keeps the refusal with capture off too, because the recorder is then really
+  in the path; a name on that port that does not resolve is treated as the recorder and
+  refused as well. Shell and browser traffic through the recorder is
   not changed. The refusal does not close these:
   - a global proxy elsewhere that can route back to the panel host, its LAN or its subnets
     (a proxy beside the panel in its network counts as remote; so does one on the Docker host
