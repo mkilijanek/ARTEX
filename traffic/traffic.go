@@ -408,6 +408,9 @@ func (t *Traffic) ProxyAddr() string {
 	return "http://" + t.addr
 }
 
+// ErrUnusableUpstream is the refusal while the stored global proxy cannot be used.
+var ErrUnusableUpstream = errors.New("the stored global proxy is invalid: requests are refused until it is corrected or cleared in the settings")
+
 // SetUpstreamProxy points every captured request at a global egress proxy
 // (http/https/socks5, optional user:pass in the URL). An empty raw string clears
 // it, restoring direct dialing. The change is atomic and takes effect on the next
@@ -441,20 +444,26 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 // user:pass), returning the parsed URL. Exposed so callers can validate a global
 // proxy before persisting it even when the traffic proxy itself is disabled.
 func ValidateProxyURL(raw string) (*url.URL, error) {
+	// The messages never quote the input or the url.Parse error: both can carry the proxy's
+	// user:password, and they reach API responses and logs (GHSA-vh6w-8q8w-qc48).
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("parse proxy address %q: %w", raw, err)
+		return nil, errors.New("proxy address cannot be parsed (use scheme://[user:password@]host:port)")
 	}
 	switch u.Scheme {
 	case "http", "https", "socks5":
 	case "":
-		return nil, fmt.Errorf("proxy %q is missing a scheme (use http://, https://, or socks5://)", raw)
+		return nil, errors.New("proxy address is missing a scheme (use http://, https://, or socks5://)")
 	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q (use http, https, or socks5)", u.Scheme)
+		return nil, errors.New("unsupported proxy scheme (use http, https, or socks5)")
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("proxy %q is missing a host", raw)
+		return nil, errors.New("proxy address is missing a host")
+	}
+	// "http://user:12/34@host" parses as host "user:12": it must be neither dialled nor stored.
+	if !ReadableProxyURL(raw) {
+		return nil, errors.New("proxy address cannot be read (use scheme://[user:password@]host:port)")
 	}
 	return u, nil
 }

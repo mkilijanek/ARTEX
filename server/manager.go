@@ -432,12 +432,13 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	}
 	m := &Manager{interruptedRetests: interrupted, dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), toolRAG: newToolRAGWriter(pg.InsertToolRAGObservation), egressAddr: traffic.DefaultEgressAddr}
 	// Global egress proxy (default: direct), read before the recorder starts so
-	// it never serves a request without it; a failed read stops startup rather
-	// than letting traffic leave directly (GHSA-mrm4-399q-c43x).
-	gp, err := loadGlobalProxy(pg.GetSetting)
+	// it never serves a request without it (GHSA-mrm4-399q-c43x). A failed read
+	// is not "unset": the server starts with the refusing placeholder, as for a
+	// bad stored value, and can be recovered from the settings page.
+	gp, err := loadGlobalProxy(func(string) (string, bool, error) { return readGlobalProxySetting(pg) })
 	if err != nil {
-		pg.Close()
-		return nil, err
+		log.Printf("[proxy] ERROR: %v", err)
+		gp = unreadGlobalProxy
 	}
 	m.globalProxy = gp
 	if proxyAddr != "" {
@@ -502,8 +503,14 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingTavilyKey); ok {
 		m.tavilyKey = v
 	}
-	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
+	if v, ok, err := readWebSearchProxySetting(pg); err != nil {
+		log.Printf("[proxy] ERROR: reading the stored web search proxy failed: %v", err)
+		m.webSearchProxy = unreadWebSearchProxy
+	} else if ok {
 		m.webSearchProxy = v
+	}
+	if m.traffic == nil && m.GlobalProxyError() != "" {
+		log.Printf("[proxy] ERROR: %s", m.GlobalProxyError())
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
@@ -511,6 +518,20 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	m.syncBrowserMCPProxy()
 	return m, nil
 }
+
+// unreadGlobalProxy stands in for a stored global proxy that could not be read. It never validates,
+// so every path treats it as unusable, and saving the settings form back does not write it.
+const unreadGlobalProxy = "unread-global-proxy-setting"
+
+// readGlobalProxySetting reads the stored global proxy at startup; tests replace it to fail the read.
+var readGlobalProxySetting = func(pg *pgdb.DB) (string, bool, error) { return pg.GetSetting(settingGlobalProxy) }
+
+// unreadWebSearchProxy stands in for a stored web search proxy that could not be read, as
+// unreadGlobalProxy does for the global one.
+const unreadWebSearchProxy = "unread-web-search-proxy-setting"
+
+// readWebSearchProxySetting reads the stored web search proxy at startup; tests replace it to fail the read.
+var readWebSearchProxySetting = func(pg *pgdb.DB) (string, bool, error) { return pg.GetSetting(settingWebSearchProxy) }
 
 // loadGlobalProxy reads the saved global egress proxy ("" = direct). When
 // capture is on it is the recorder's upstream, so recorded traffic exits
@@ -638,6 +659,15 @@ func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, proxy stri
 		backend = defaultWebSearchBackend
 	}
 	return m.webSearchOn, backend, m.braveKey, m.tavilyKey, m.webSearchProxy
+}
+
+// WebSearchProxyError says why the stored web search proxy cannot be used, or "".
+func (m *Manager) WebSearchProxyError() string {
+	_, _, _, _, proxy := m.WebSearch()
+	if p := strings.TrimSpace(proxy); p == "" || validWebSearchProxy(p) {
+		return ""
+	}
+	return "the stored web search proxy is unusable: search backends that use it are disabled until it is corrected or cleared in the settings"
 }
 
 // WebSearchOpts returns the config as the agent-package struct the server pushes
@@ -861,6 +891,9 @@ func (m *Manager) ProxyAddr() string {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if globalProxyUnusable(m.globalProxy) {
+		return blockedProxyAddr
+	}
 	return m.globalProxy
 }
 
@@ -999,6 +1032,28 @@ func (m *Manager) ProxyCACert() string {
 		return ""
 	}
 	return m.traffic.CACertPath()
+}
+
+// blockedProxyAddr is what ProxyAddr gives instead of an unusable global proxy. It never resolves
+// (".invalid", port 0), so a client that uses it fails with this name in its error. "" would mean
+// direct, and the stored value could dial a part of its own password as a host.
+const blockedProxyAddr = "http://global-proxy-invalid.invalid:0"
+
+func globalProxyUnusable(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	_, err := traffic.ValidateProxyURL(raw)
+	return err != nil
+}
+
+// GlobalProxyError says why requests through the global proxy are being refused, or "". It never
+// quotes the stored value.
+func (m *Manager) GlobalProxyError() string {
+	if !globalProxyUnusable(m.GlobalProxy()) {
+		return ""
+	}
+	return traffic.ErrUnusableUpstream.Error()
 }
 
 // GlobalProxy returns the configured global egress proxy URL (empty = direct).

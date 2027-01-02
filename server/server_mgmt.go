@@ -1962,6 +1962,14 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	previousProxy := ""
+	if previous != nil {
+		previousProxy = previous.Proxy
+	}
+	if err := checkSavedProxy(p.Proxy, previousProxy); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if body.EndpointMode != nil {
 		p.EndpointMode = strings.TrimSpace(*body.EndpointMode)
 	} else if previous != nil {
