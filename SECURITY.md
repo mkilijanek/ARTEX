@@ -253,9 +253,7 @@ These are not fixed, and the destination checks above do not cover them:
     address, or a panel interface added later, is not seen until then;
   - a task's IP-based allow rules are not applied again at the recorder's dial;
   - a global proxy changed between a tool's check and the recorder's dial applies to that
-    request with the earlier check;
-  - the panel's asset auto-completion probes also use the recorder and do not go through
-    this check.
+    request with the earlier check.
 
   Operational limit: while capture is on without such a global proxy, WebFetch and recorded
   http tools reach IP literals only. A design in which the recorder dials what was checked
