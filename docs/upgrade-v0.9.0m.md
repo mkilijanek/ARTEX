@@ -317,7 +317,7 @@ proxy's handling of target certificates, are unchanged.
   address can be reached through an untrusted network), **rotate the proxy credentials**. This release does not check
   existing installations, and their exposure has not been measured.
 
-### 12. Tasks can no longer reach the panel's database host *(PENDING #1040; #1017 C1)*
+### 12. Tasks can no longer reach the panel's database host *(PENDING #1042; #1017 C1)*
 
 Task workers, finding retests and the `WebFetch` and `http` calls of a task are refused **every port** of every host
 in the database DSN, **even when the task's scope or an allow rule admits it**. Before, a scope CIDR or domain that
