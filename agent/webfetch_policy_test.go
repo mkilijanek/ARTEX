@@ -211,6 +211,7 @@ func TestWebFetchPolicyControlPlaneAndMetadata(t *testing.T) {
 			"http://10.9.8.7:5432/",                    // resolved DSN host : db port
 			"http://postgres:5432/",                    // DSN host by name
 			"http://10.77.0.5:" + ctl.port + "/",       // interface address : artex port
+			"http://10.77.0.5:8080/",                   // any other port on the panel's own subnet (never-list)
 			"http://169.254.169.254/latest/meta-data/", // metadata
 			"http://169.254.170.2/v2/credentials",      // ECS
 			"http://[::ffff:169.254.169.254]/",         // v4-mapped
@@ -225,7 +226,7 @@ func TestWebFetchPolicyControlPlaneAndMetadata(t *testing.T) {
 			"http://100.100.100.200/",                  // Alibaba
 			"http://168.63.129.16/",                    // Azure
 		}
-		allowed := []string{"http://203.0.113.5/ok", "http://postgres:5433/", "http://10.77.0.5:8080/"}
+		allowed := []string{"http://203.0.113.5/ok", "http://postgres:5433/"}
 		out := fetchURLs(t, policyRI, px.URL(), append(append([]string{}, refused...), allowed...)...)
 		for i, u := range refused {
 			t.Run(u, func(t *testing.T) {

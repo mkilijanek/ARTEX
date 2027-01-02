@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,6 +43,14 @@ type taskContainers struct {
 	proxyID   string
 	netName   string
 	scopeHash string
+	// scopeEpoch, scopeStamp, scopeDomains and scopeCIDRs are the NEWEST read seen (guarded by cleanupMu),
+	// whether or not its proxy could be created: a request that carries an older read of the same epoch is
+	// run under this one, never under its own rules. scopeHash is what the running proxy carries.
+	scopeEpoch   string
+	oldEpochs    map[string]bool // epochs a newer one superseded: their stragglers never bring older rules back
+	scopeStamp   int64
+	scopeDomains []string
+	scopeCIDRs   []string
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -594,7 +603,7 @@ func (b *DockerBackend) mayStart(ctx context.Context, tc *taskContainers, stops 
 	return ctx.Err()
 }
 
-func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stops int, scopeDomains, scopeCIDRs []string) (*taskContainers, error) {
+func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stops int, scopeDomains, scopeCIDRs []string, scopeEpoch string, scopeStamp int64) (*taskContainers, error) {
 	taskID := tc.taskID
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
@@ -606,6 +615,24 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 	tc.netName = netName
 	proxyName := "artex-egress-" + taskID
 	workerName := "artex-worker-" + taskID
+	if scopeStamp > 0 && scopeEpoch != "" {
+		if (scopeEpoch == tc.scopeEpoch && scopeStamp < tc.scopeStamp) || tc.oldEpochs[scopeEpoch] {
+			// An older read than the newest one seen (whose proxy may not exist, if creating it failed), or a
+			// straggler of a panel process a newer one replaced: it runs under the newest read and never
+			// brings its own, older, rules back.
+			log.Printf("[runner] task %s: a scope read older than the newest (epoch %s, %d) is not applied", taskID, scopeEpoch, scopeStamp)
+			scopeDomains, scopeCIDRs = tc.scopeDomains, tc.scopeCIDRs
+		} else {
+			if tc.scopeEpoch != "" && tc.scopeEpoch != scopeEpoch {
+				if tc.oldEpochs == nil {
+					tc.oldEpochs = map[string]bool{}
+				}
+				tc.oldEpochs[tc.scopeEpoch] = true
+			}
+			tc.scopeEpoch, tc.scopeStamp = scopeEpoch, scopeStamp
+			tc.scopeDomains, tc.scopeCIDRs = append([]string(nil), scopeDomains...), append([]string(nil), scopeCIDRs...)
+		}
+	}
 	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
 
 	if tc.scopeHash == sh {
@@ -648,14 +675,25 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 
 	// Recreate proxy if missing or scope changed.
 	if tc.proxyID == "" || tc.scopeHash != sh {
-		b.removeContainer(ctx, proxyName)
+		// A proxy that cannot be removed keeps serving the old rules: the exec fails instead.
+		if err := b.removeContainer(ctx, proxyName); err != nil {
+			return nil, fmt.Errorf("replace the egress proxy of task %s: %w", taskID, err)
+		}
+		tc.proxyID = ""
+		// The host's own address on every Docker network is never reachable through the proxy,
+		// whatever the scope (hostgw.go). Unreadable: no proxy, so no egress.
+		hostDeny, err := b.hostGatewayEntries(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("egress proxy of task %s not started, the docker host's addresses are unknown: %w", taskID, err)
+		}
+		proxyCIDRs := append(slices.Clone(scopeCIDRs), hostDeny...)
 		proxySpec := map[string]any{
 			"Image": b.cfg.ProxyImage,
 			"User":  fmt.Sprintf("%d:%d", ProxyUID, ProxyGID),
 			"Env": []string{
 				"ARTEX_TASK_ID=" + taskID,
 				"ARTEX_SCOPE_DOMAINS=" + strings.Join(scopeDomains, ","),
-				"ARTEX_SCOPE_CIDRS=" + strings.Join(scopeCIDRs, ","),
+				"ARTEX_SCOPE_CIDRS=" + strings.Join(proxyCIDRs, ","),
 				fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
 				fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
 				"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
@@ -798,7 +836,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 
 func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops int, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
-	tc, err := b.ensureTask(ctx, tc, stops, req.ScopeDomains, req.ScopeCIDRs)
+	tc, err := b.ensureTask(ctx, tc, stops, req.ScopeDomains, req.ScopeCIDRs, req.ScopeEpoch, req.ScopeStamp)
 	if err != nil {
 		return ExecResponse{}, err
 	}

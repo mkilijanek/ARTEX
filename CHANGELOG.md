@@ -4,6 +4,35 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: panel tools refuse loopback and their own subnets at their destination check (the recorder's dial is not covered); the proxy never reaches the Docker host's gateways; scope changes bind the next request (follow-ups to GHSA-x658, GHSA-2356; Refs #842 #559 #900 #901 #937)
+
+- **Panel loopback.** The destination check of WebFetch and the custom http tools, and their direct dials, refuse
+  loopback, the subnet of every address on the panel's interfaces (their gateways included), 0.0.0.0/8, link-local,
+  multicast and the metadata endpoints, in every mode (chat, task, retest; `ARTEX_SANDBOX` required or off) and whatever the scope or the task's allow rules say. A proxy a
+  tool supplies is a destination like any other, so a loopback one is refused; the configured recording, global and
+  environment proxies are dialled as before. If the interfaces cannot be read, every fetch is refused
+  (`TARGET_POLICY_UNAVAILABLE`). There is no setting, variable or API that turns it off. Tests name the one listener
+  they use (`agent.AllowLocalForTest`, exact address and port, effective only in a test binary); a guard test fails if
+  production code references it. The typed proxy of the web-search Test button is checked against the same list. The
+  LLM endpoint guard does not use this list: a model server on loopback or the LAN
+  (such as a local Ollama) stays allowed on every port that is not ARTEX's own.
+- **Not covered: the recording proxy (open, pending owner decision Q-RECORDER-REBIND, #559).** When traffic capture
+  is on and no global proxy is set, the recorder resolves the name again and checks the address it dials against the
+  control-plane list only, not the list above. A rebinding name (public at the tool's check, loopback at the recorder's
+  dial) can therefore still reach panel loopback services on ports that are not ARTEX's own, and likewise the panel's
+  own subnets. ARTEX's own ports and the metadata endpoints stay refused.
+- **Docker host gateways.** Before it creates a task's egress proxy the runner lists the Docker networks and adds the
+  gateway address of each (the host's own address on that bridge, where published ports and host services answer) to
+  the proxy's block entries, so a scope CIDR such as 172.17.0.0/16 grants nothing on them. If the list cannot be read no
+  proxy is created and the command fails. An older proxy image rejects the entries and does not start. Not covered: the
+  host's LAN and public addresses (they cannot be read from a container; see the pull request for the decision).
+- **Mid-intent changes.** The task's scope, block rules included, is read again for every sandbox exec and every
+  panel-side egress check, not once per round or intent. A rule added while an intent runs binds its next request: the
+  runner recreates the egress proxy with it. If the scope cannot be read the call is refused; the snapshot the context was
+  built with is never used. Scope reads are stamped, and the runner never replaces a proxy with an older read. A proxy
+  that cannot be removed fails the exec. A command that is already running keeps the proxy it started under until it
+  ends.
+
 ### Fixed: shutdown waits for the task routines (#1015 test-gate failure)
 
 - `Manager.Close` now stops the planner, worker and deadline loops, the detached intent runs, goal decomposition and

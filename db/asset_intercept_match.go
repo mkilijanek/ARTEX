@@ -157,6 +157,15 @@ func candidateAddrs(s string, block bool) []netip.Addr {
 		out = append(out, a)
 	}
 	if !block {
+		// An allow rule admits an address only when its reading as written is the one a
+		// resolver dials: "010.0.0.1" is 10.0.0.1 to the loose parser and 8.0.0.1 (octal) to
+		// inet_aton, so it matches nothing (deny), never 10.0.0.1.
+		if len(out) == 1 {
+			c, ok := CanonicalEgressHost(strings.Trim(strings.TrimSpace(s), "[]"))
+			if d, err := netip.ParseAddr(c); !ok || err != nil || d != out[0] {
+				return nil
+			}
+		}
 		return out
 	}
 	if c, ok := CanonicalEgressHost(strings.Trim(strings.TrimSpace(s), "[]")); ok {

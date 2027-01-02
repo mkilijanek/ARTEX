@@ -146,6 +146,11 @@ func newLabPair(t *testing.T, first, second string) (*labTarget, *labTarget) {
 func newLabTargetOn(t *testing.T, ln net.Listener, useTLS bool) *labTarget {
 	t.Helper()
 	lab := &labTarget{}
+	// The lab listens on loopback, which the never-list refuses for every panel tool; this
+	// test-only allowance names this one listener (agent.AllowLocalForTest).
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok {
+		AllowLocalForTest(t, ta.AddrPort())
+	}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(lab.serve))
 	srv.Listener = countingListener{Listener: ln, lab: lab}
 	if useTLS {
@@ -605,6 +610,10 @@ func testControlPlane(ctlPort string, res *fakeResolver) ControlPlane {
 		Resolver:   res.Resolve,
 		InterfaceAddrs: func() ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("10.77.0.5")}, nil
+		},
+		// The panel's own subnet (a fixed one: the real interfaces would make the tests depend on the host).
+		InterfacePrefixes: func() ([]netip.Prefix, error) {
+			return []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")}, nil
 		},
 	}
 	// What main does once at startup: parse the DSN of the environment into the endpoints. A test
