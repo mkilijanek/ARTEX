@@ -25,14 +25,15 @@ const maskedSecret = "********"
 var errMaskedSecret = errors.New("the request carries a masked credential (" + maskedSecret + ") that cannot be restored: " +
 	"re-enter the credential (a masked value is kept only when the url's scheme, host and port, the proxy and use_recording_proxy are unchanged)")
 
-// authority splits a url (or url template) into the text before the authority, the userinfo (without '@'), whether
-// it has one, the rest of the authority, and the text after it. Without "://" there is no authority to split.
+// authorityPrefix is what stands before the authority: "scheme://", "//", or nothing.
+var authorityPrefix = regexp.MustCompile(`^\s*(?:[A-Za-z][A-Za-z0-9+.-]*://|//)?`)
+
+// splitAuthority splits a url, proxy or url template into the text before the authority, the userinfo (without '@'),
+// whether it has one, the rest of the authority, and the text after it. Every spelling is read: "scheme://", "//" and
+// no scheme at all ("user:pass@host:port", which a proxy setting may be).
 func splitAuthority(u string) (head, userinfo string, hasUser bool, hostport, tail string) {
-	i := strings.Index(u, "://")
-	if i < 0 {
-		return u, "", false, "", ""
-	}
-	head, rest := u[:i+3], u[i+3:]
+	head = authorityPrefix.FindString(u)
+	rest := u[len(head):]
 	end := len(rest)
 	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
 		end = j
@@ -107,36 +108,48 @@ func httpToolCarriesSecrets(spec httpExec) bool {
 	return maskURLQuery(spec.URL) != spec.URL
 }
 
-func maskURLUserinfo(u string) string {
+// atPathHost is a host after which an '@' in the path or query is taken as such: a dotted name, an address, localhost
+// or a placeholder. After any other authority ("user:12/rest@host") the '@' may end a password.
+var atPathHost = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+\]|\{[^{}]*\}|localhost|[A-Za-z0-9_{}-]*\.[A-Za-z0-9._{}-]*)(:([0-9]{1,5}|\{[^{}]*\}))?$`)
+
+// maskUserinfo masks the userinfo of u, user and password alike, whatever the spelling. A form in which an '@' stands
+// after the authority, where it may end a password that holds '/', '?' or '#', is masked whole; atInPath allows the
+// ordinary '@' in a url's path or query after a plain host. A value without '@' holds no userinfo and is unchanged.
+func maskUserinfo(u string, atInPath bool) string {
 	head, _, has, hostport, tail := splitAuthority(u)
+	if strings.Contains(tail, "@") && !(atInPath && atPathHost.MatchString(hostport)) {
+		return maskedSecret
+	}
 	if !has {
 		return u
 	}
 	return head + maskedSecret + "@" + hostport + tail
 }
 
-// proxyShape is the only form of a stored proxy whose host may be shown: an optional scheme or "//", an optional
-// userinfo without '/', '?', '#' or '@', a host, a numeric port, and a rest that holds no '@'. Anything else (an '@'
-// further on may end a password that holds '/', '?' or '#') is masked whole.
-var proxyShape = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*://|//)?([^/?#@\\]*@)?([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([/?#][^@]*)?$`)
+// maskURLUserinfo is maskUserinfo for a url; maskProxyUserinfo for a proxy, whose path means nothing.
+func maskURLUserinfo(u string) string { return maskUserinfo(u, true) }
 
-// maskStoredProxy is a stored tool proxy as a record shows it: the scheme, a mask in place of any userinfo (user and
-// password alike), and the host and port with the host labels masked as in a url. Path, query and fragment are dropped.
+func maskProxyUserinfo(u string) string { return maskUserinfo(u, false) }
+
+// proxyHostPort is the only authority of a stored proxy that a call record shows.
+var proxyHostPort = regexp.MustCompile(`^([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?$`)
+
+// maskStoredProxy is a stored tool proxy as a call record shows it, stricter than the tool listing: maskUserinfo, then
+// only the scheme, the masked userinfo, the host (labels masked as in a url) and the port. Path, query and fragment are
+// dropped, and an authority of any other shape is masked whole.
 func maskStoredProxy(pr string) string {
-	m := proxyShape.FindStringSubmatch(pr)
-	if m == nil {
+	head, _, has, hostport, _ := splitAuthority(pr)
+	if maskProxyUserinfo(pr) == maskedSecret || !proxyHostPort.MatchString(hostport) {
 		return maskedSecret
 	}
-	hostport := m[3] + m[4]
 	lit := make([]bool, len("proxy://")+len(hostport))
 	for i := range lit {
 		lit[i] = true
 	}
-	out := m[1]
-	if m[2] != "" {
-		out += maskedSecret + "@"
+	if has {
+		head += maskedSecret + "@"
 	}
-	return out + strings.TrimPrefix(maskStoredURL("proxy://"+hostport, lit), "proxy://")
+	return head + strings.TrimPrefix(maskStoredURL("proxy://"+hostport, lit), "proxy://")
 }
 
 // urlDestination is a url's scheme and authority without its userinfo, compared as written.
@@ -171,7 +184,11 @@ func maskHTTPExec(raw json.RawMessage) json.RawMessage {
 			delete(m, k)
 			continue
 		}
-		m[k], _ = json.Marshal(maskURLQuery(maskURLUserinfo(v)))
+		mask := maskURLUserinfo
+		if strings.EqualFold(k, "proxy") {
+			mask = maskProxyUserinfo
+		}
+		m[k], _ = json.Marshal(maskURLQuery(mask(v)))
 	}
 	for _, k := range foldKeys(m, "headers") {
 		var h map[string]any
@@ -203,7 +220,7 @@ func hasMaskedHTTPSecret(raw json.RawMessage) bool {
 		return false
 	}
 	for _, u := range []string{spec.URL, spec.Proxy} {
-		if _, ui, has, _, _ := splitAuthority(u); has && ui == maskedSecret {
+		if _, ui, has, _, _ := splitAuthority(u); u == maskedSecret || has && ui == maskedSecret {
 			return true
 		}
 		masked := false
@@ -231,6 +248,19 @@ func restoreMaskedHTTPExec(incoming, stored json.RawMessage) (json.RawMessage, e
 	var in, st httpExec
 	if json.Unmarshal(incoming, &in) != nil || len(stored) == 0 || json.Unmarshal(stored, &st) != nil {
 		return nil, errMaskedSecret
+	}
+	// A value that was masked whole comes back as the stored one, when that is how the stored one is shown.
+	for _, f := range []struct {
+		cur  *string
+		old  string
+		mask func(string) string
+	}{{&in.URL, st.URL, maskURLUserinfo}, {&in.Proxy, st.Proxy, maskProxyUserinfo}} {
+		if *f.cur == maskedSecret {
+			if f.mask(f.old) != maskedSecret {
+				return nil, errMaskedSecret
+			}
+			*f.cur = f.old
+		}
 	}
 	if urlDestination(in.URL) != urlDestination(st.URL) || urlDestination(strings.TrimSpace(in.Proxy)) != urlDestination(strings.TrimSpace(st.Proxy)) ||
 		in.UseRecordingProxy != st.UseRecordingProxy {

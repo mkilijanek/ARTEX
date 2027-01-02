@@ -147,6 +147,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Security: custom tool boundaries, follow-ups (Refs #889, Refs #559)
 
+- **Proxy and url userinfo is masked in every spelling.** The tool list showed the password of a proxy written as
+  `//user:pass@host` or `user:pass@host`. User and password are now masked for every spelling, an `@` that may end a
+  password masks the whole value, and saving a listed tool keeps the stored value.
 - **Behind a proxy an IP-based rule is refused, not treated as name-only (GHSA-9v26).** A proxy (recording, global,
   environment or a tool's own) resolves the destination name itself, so the address a rule judged is not the address
   reached. WebFetch and `http` custom tools, and every redirect hop, now refuse a name that only an IP/CIDR allow
