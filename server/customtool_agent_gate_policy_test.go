@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"log"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -220,6 +223,7 @@ func TestAgentCustomCallAuditMasksStoredURLDefaultDeny(t *testing.T) {
 		{"a 12 letter path word", "https://api.test/abcdefghijkl/x", "abcdefghijkl"},
 		{"a 16 letter path word", "https://api.test/abcdefghijklmnop/x", "abcdefghijklmnop"},
 		{"a long query key", "https://api.test/x?abcdefghijklmnopqrst=1", "abcdefghijklmnopqrst"},
+		{"an overlong version", "https://api.test/v123456789012345/x", "v123456789012345"},
 		{"a fragment", "https://api.test/x#frag-SECRET4", "SECRET4"},
 		{"a host label", "https://SECRETSUB.api.test/x", "SECRETSUB"},
 		{"a digit host label", "https://k8f3a9.api.test/x", "k8f3a9"},
@@ -234,8 +238,8 @@ func TestAgentCustomCallAuditMasksStoredURLDefaultDeny(t *testing.T) {
 		})
 	}
 	t.Run("shown: short words, versions, short numbers, the registered domain, keys", func(t *testing.T) {
-		got := audit("https://www.api.test:8443/v1/users/42/messages/v2.3?page=7&sort=asc", nil)
-		if got != "https://www.api.test:8443/v1/users/42/messages/v2.3?page=7&sort=asc" {
+		got := audit("https://www.api.test:8443/v1/users/42/notifications/repositories/v2.3?page=7&sort=asc", nil)
+		if got != "https://www.api.test:8443/v1/users/42/notifications/repositories/v2.3?page=7&sort=asc" {
 			t.Fatalf("plain url changed: %q", got)
 		}
 	})
@@ -253,4 +257,38 @@ func TestAgentCustomCallAuditMasksStoredURLDefaultDeny(t *testing.T) {
 			t.Fatalf("match %q text %q", op.match, op.text)
 		}
 	})
+}
+
+// A stored tool proxy is a credential carrier in every spelling: nothing of its userinfo, path, query or fragment may
+// reach the record (either one) or the log.
+func TestCustomCallRecordMasksStoredProxy(t *testing.T) {
+	const sentinel = "SENTINELpw0rd"
+	proxies := []string{
+		"http://user:" + sentinel + "@proxy.test:8080", "//user:" + sentinel + "@proxy.test:8080",
+		"user:" + sentinel + "@proxy.test:8080", sentinel + "@proxy.test:8080", "socks5://" + sentinel + ":x@10.0.0.1:1080",
+		"//a@b:" + sentinel + "@proxy.test", "http://user:12/" + sentinel + "@proxy.test", "http://u#" + sentinel + "@proxy.test",
+		"http://u?" + sentinel + "@proxy.test", "http://u:" + sentinel + "%zz@proxy.test", "http:user:" + sentinel + "@proxy.test",
+		"user:" + sentinel, "http://proxy.test:8080/" + sentinel + "?key=" + sentinel + "#" + sentinel,
+		"http://" + sentinel + ".proxy.test:8080", " //user:" + sentinel + "@proxy.test ",
+	}
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	stubTestToolPolicy(t, &stubPolicy{rules: map[string]string{"api.test": "deny"}})
+	for _, pr := range proxies {
+		spec, _ := json.Marshal(map[string]any{"method": "GET", "url": "http://api.test/x", "proxy": pr})
+		op := buildCustomOp("http", spec, nil)
+		for name, rec := range map[string]string{"agent": string(op.agentAuditFor("r")), "test endpoint": string(op.audit)} {
+			if strings.Contains(rec, sentinel) {
+				t.Errorf("%q: the %s record holds the secret: %s", pr, name, rec)
+			}
+		}
+		(&Server{}).gateCustomCall(t.Context(), "probe", "http", nil, spec, nil)
+	}
+	if strings.Contains(logs.String(), sentinel) {
+		t.Fatalf("the log holds the secret: %s", logs.String())
+	}
+	if got := maskStoredProxy("//user:" + sentinel + "@proxy.test:8080/p"); got != "//********@proxy.test:8080" {
+		t.Fatalf("masked form %q", got)
+	}
 }

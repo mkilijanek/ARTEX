@@ -183,6 +183,9 @@ func TestCustomHTTPToolEnvProxyWithIPOnlyAllowRule(t *testing.T) {
 			if err != nil {
 				t.Fatalf("child failed: %v\n%s", err, credTail(string(out), 900))
 			}
+			if !strings.Contains(string(out), "--- PASS: TestCustomHTTPToolEnvProxyChild") { // a skipped child proves nothing
+				t.Fatalf("the child did not run\n%s", credTail(string(out), 900))
+			}
 			if mode == "off" && len(px.Seen()) != 0 {
 				t.Fatalf("the environment proxy received %d request(s) for a destination only an IP rule admitted", len(px.Seen()))
 			}

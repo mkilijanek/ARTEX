@@ -115,6 +115,30 @@ func maskURLUserinfo(u string) string {
 	return head + maskedSecret + "@" + hostport + tail
 }
 
+// proxyShape is the only form of a stored proxy whose host may be shown: an optional scheme or "//", an optional
+// userinfo without '/', '?', '#' or '@', a host, a numeric port, and a rest that holds no '@'. Anything else (an '@'
+// further on may end a password that holds '/', '?' or '#') is masked whole.
+var proxyShape = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*://|//)?([^/?#@\\]*@)?([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([/?#][^@]*)?$`)
+
+// maskStoredProxy is a stored tool proxy as a record shows it: the scheme, a mask in place of any userinfo (user and
+// password alike), and the host and port with the host labels masked as in a url. Path, query and fragment are dropped.
+func maskStoredProxy(pr string) string {
+	m := proxyShape.FindStringSubmatch(pr)
+	if m == nil {
+		return maskedSecret
+	}
+	hostport := m[3] + m[4]
+	lit := make([]bool, len("proxy://")+len(hostport))
+	for i := range lit {
+		lit[i] = true
+	}
+	out := m[1]
+	if m[2] != "" {
+		out += maskedSecret + "@"
+	}
+	return out + strings.TrimPrefix(maskStoredURL("proxy://"+hostport, lit), "proxy://")
+}
+
 // urlDestination is a url's scheme and authority without its userinfo, compared as written.
 func urlDestination(u string) string {
 	head, _, _, hostport, _ := splitAuthority(u)
@@ -324,16 +348,9 @@ type customOp struct {
 	agentAudit map[string]any
 }
 
-// maxAuditFields is far above the number of fields a record has.
-const maxAuditFields = 64
-
 // agentAuditFor is the record of a call a rule matched: the masked operation and the name of the rule.
 func (o customOp) agentAuditFor(rule string) json.RawMessage {
-	size := len(o.agentAudit)
-	if size > maxAuditFields { // bounds the size hint, so that size+1 cannot overflow; the map still takes every field
-		size = maxAuditFields
-	}
-	out := make(map[string]any, size+1)
+	out := make(map[string]any, len(o.agentAudit))
 	for k, v := range o.agentAudit {
 		out[k] = v
 	}
@@ -372,13 +389,12 @@ func renderTemplateLit(tmpl string, params map[string]any) (string, []bool) {
 var (
 	safeWord    = regexp.MustCompile(`^[a-z]{1,8}$`)
 	shortNumber = regexp.MustCompile(`^[0-9]{1,6}$`)
-	versionSeg  = regexp.MustCompile(`^v[0-9]+(\.[0-9]+){0,2}$`)
+	versionSeg  = regexp.MustCompile(`^v[0-9]{1,3}(\.[0-9]{1,3}){0,2}$`)
 )
 
 // routeWords are the few longer, common route words an approver needs to read; anything else over 8 letters is masked.
 var routeWords = map[string]bool{
-	"messages": true, "webhooks": true, "comments": true, "projects": true, "accounts": true, "sessions": true,
-	"customers": true, "documents": true, "incidents": true, "resources": true, "endpoints": true, "channels": true,
+	"customers": true, "documents": true, "incidents": true, "resources": true, "endpoints": true,
 	"sendmessage": true, "notifications": true, "repositories": true,
 }
 
@@ -575,7 +591,7 @@ func buildCustomOp(kind string, execRaw json.RawMessage, params map[string]any) 
 			masked["body"] = body
 		}
 		if pr := strings.TrimSpace(spec.Proxy); pr != "" {
-			call["proxy"], masked["proxy"] = pr, maskURLUserinfo(pr)
+			call["proxy"], masked["proxy"] = pr, maskStoredProxy(pr)
 		}
 		if spec.UseRecordingProxy {
 			call["use_recording_proxy"], masked["use_recording_proxy"] = true, true
