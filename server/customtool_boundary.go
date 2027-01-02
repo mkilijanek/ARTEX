@@ -758,22 +758,9 @@ func (s *Server) gateCustomCall(ctx context.Context, key, kind string, in, execR
 	if !matched {
 		return ""
 	}
-	// A key on the intercept-enabled list went through the guard first, which matched the call's own name and input and
-	// has already enforced what it decided (an ask that was approved, an allow). The same rule is not applied a second
-	// time: asking again could refuse a call the operator just approved. A different rule, which only the rendered
-	// operation (or the other name) hits, still applies.
-	if pol.IsToolEnabled(key) {
-		gd, gm, gerr := pol.MatchCall([]string{key}, [][]byte{in})
-		if gerr != nil {
-			log.Printf("[customtool] call refused: intercept rules unavailable")
-			return callRefusal(errCallPolicyUnavailable.Error())
-		}
-		// A fail-closed decision is no rule (RuleID 0, one name for all): two of them may come from different rules
-		// and inputs, so it never counts as already enforced.
-		if gm && dec.RuleID != 0 && gd.RuleID == dec.RuleID && gd.RuleName == dec.RuleName {
-			return ""
-		}
-	}
+	// A key on the intercept-enabled list went through the guard first, which saw only the call's own input. What it
+	// decided, an approval included, does not carry over: the rendered operation is a different text, so every decision
+	// on it is applied here, even one of the same rule (an approver is asked again, and sees the rendered operation).
 	audit := op.agentAuditFor(dec.RuleName)
 	ctx = intercept.WithCall(ctx, key, audit)
 	convID := intercept.ConvIDFromContext(ctx)
