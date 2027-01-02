@@ -1281,6 +1281,8 @@ export const api = {
   getLLM: () =>
     get<{
       configured: boolean;
+      /** Why no provider is running after start-up, or "". */
+      load_error?: string;
       provider: string;
       model: string;
       base_url: string;

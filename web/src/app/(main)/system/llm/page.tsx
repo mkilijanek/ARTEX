@@ -859,9 +859,16 @@ export default function LLMPage() {
     }
   }, []);
 
+  const [loadError, setLoadError] = React.useState("");
+
   const load = React.useCallback(async () => {
     try {
       setProfiles(await api.llmProfiles());
+    } catch {
+      /* ignore */
+    }
+    try {
+      setLoadError((await api.getLLM()).load_error ?? "");
     } catch {
       /* ignore */
     }
@@ -928,6 +935,12 @@ export default function LLMPage() {
           </Button>
         </div>
       </div>
+
+      {loadError && (
+        <p role="alert" className="text-destructive text-sm">
+          {loadError}
+        </p>
+      )}
 
       <Tabs defaultValue="profiles" className="flex-1">
         <TabsList>

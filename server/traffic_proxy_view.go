@@ -49,8 +49,9 @@ func (s *Server) scrubProxyError(msg string, proxies ...string) string {
 	return proxysecret.Scrub(msg, append(proxies, s.m.GlobalProxy(), search, current, s.envLLM.Proxy)...)
 }
 
-// checkSavedProxy refuses to store an LLM proxy the global proxy setting would refuse. The value
-// already stored may stay: an unrelated edit does not have to repair it, and it is refused in use.
+// checkSavedProxy refuses to store an LLM proxy the global proxy setting would refuse. It lets the
+// value already stored through, but CheckLLMEndpoint then refuses the save until an unusable one is
+// corrected or cleared, and a provider with it refuses every request.
 func checkSavedProxy(proxy, stored string) error {
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" || proxy == strings.TrimSpace(stored) {

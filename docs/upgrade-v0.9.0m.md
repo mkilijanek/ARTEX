@@ -333,6 +333,12 @@ proxy's handling of target certificates, are unchanged.
   with no fall-back to another profile. The one exception is the LLM failover pool, if you enabled it (and, for a bound
   agent, binding fall-back): it treats this error like any other failure of that member and moves on to the next
   member, over that member's own route. Correct or clear the proxy to recover.
+  The task LLM view shows such a profile as unavailable, and a task that depends on it is not started: this includes a
+  task whose LLM chain is headed by it, which therefore does not move on to the next chain member.
+- **A failed read of the active LLM profile at start-up no longer falls back to the environment config** *(#842)*. The
+  global LLM engine stays idle, and the LLM page and `GET /api/llm` (`load_error`) say why, until a profile is saved or
+  activated or the server is restarted. An active profile that can be read but has no API key still falls back to the
+  environment config, which replaces its endpoint and proxy, as before.
 - **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
   saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
   Otherwise the server still starts, logs an error, and refuses every request that depends on the proxy: captured

@@ -3,7 +3,9 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"strings"
 
+	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 )
 
@@ -15,6 +17,19 @@ type taskLLMResolution struct {
 	Source    string `json:"source"`
 	Available bool   `json:"available"`
 	Reason    string `json:"reason,omitempty"`
+}
+
+const reasonUnusableProxy = "LLM profile proxy is unusable: requests are refused"
+
+// llmProxyUsable reports whether an LLM proxy setting can serve requests ("" = direct). A
+// provider with an unusable one is still built, and refuses every request, so that nothing takes
+// its place; views and task admission treat it as unavailable.
+func llmProxyUsable(proxy string) bool {
+	if strings.TrimSpace(proxy) == "" {
+		return true
+	}
+	_, err := agent.ParseProxy(proxy)
+	return err == nil
 }
 
 func (s *Server) resolutionFromProfile(p *db.LLMProfile, source string) taskLLMResolution {
@@ -32,6 +47,11 @@ func (s *Server) resolutionFromProfile(p *db.LLMProfile, source string) taskLLMR
 	// Ollama profiles are keyless by design; the other formats need a key.
 	if p.APIKey == "" && p.Format != "ollama" {
 		result.Reason = "LLM profile has no API Key set"
+		return result
+	}
+	// The profile stays selected (no fall-back), but it cannot serve a request.
+	if !llmProxyUsable(p.Proxy) {
+		result.Reason = reasonUnusableProxy
 		return result
 	}
 	if _, _, ok := s.providerForProfile(p.ID); !ok {
@@ -60,7 +80,7 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 		}
 		if p != nil {
 			resolved := s.resolutionFromProfile(p, "agent_binding")
-			if resolved.Available {
+			if resolved.Available || resolved.Reason == reasonUnusableProxy {
 				return resolved, nil
 			}
 		}
@@ -82,7 +102,7 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 	}
 	if p != nil {
 		resolved := s.resolutionFromProfile(p, "global_profile")
-		if resolved.Available {
+		if resolved.Available || resolved.Reason == reasonUnusableProxy {
 			return resolved, nil
 		}
 	}
@@ -93,10 +113,14 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 		if name == "" {
 			name = "global configuration"
 		}
-		return taskLLMResolution{
+		resolved := taskLLMResolution{
 			Name: name, Format: cfg.Provider(), Model: cfg.Model,
-			Source: "environment", Available: true,
-		}, nil
+			Source: "environment", Available: llmProxyUsable(cfg.Proxy),
+		}
+		if !resolved.Available {
+			resolved.Reason = reasonUnusableProxy
+		}
+		return resolved, nil
 	}
 	return taskLLMResolution{Source: "global", Reason: "no available LLM profile"}, nil
 }

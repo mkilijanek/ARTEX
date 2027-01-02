@@ -90,7 +90,9 @@ type Server struct {
 	llmDirect llm.Provider // concrete global provider, before any failover pool
 	llmCfg    agent.Config // current LLM config (key not exposed)
 	llmOn     bool
-	llmProf   string // active LLM profile name (for llmrec tagging)
+	// llmLoadError says why start-up installed no provider; cleared by applyLLM. Guarded by cfgMu.
+	llmLoadError string
+	llmProf      string // active LLM profile name (for llmrec tagging)
 
 	// chatBusy guards the per-task main-agent run: the chat handler launches the
 	// agent on the server's background ctx (not the request ctx) and returns
@@ -354,8 +356,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	// Stage files of the run-files ZIP that a killed process left behind (#603); before any request is served.
 	s.sweepASMZipStageAtStart()
-	// precedence: persisted DB config > env.
-	if cfg, ok := s.loadLLMConfig(); ok {
+	// precedence: persisted DB config > env. The profile is read once: a failed read is not "no
+	// profile", and must not lead to the environment config, which may drop the profile's proxy.
+	if cfg, ok, err := s.readActiveLLMConfig(); err != nil {
+		log.Printf("[engine] reading the active LLM profile failed — engine idle: %v", err)
+		s.cfgMu.Lock()
+		s.llmLoadError = llmLoadFailed
+		s.cfgMu.Unlock()
+	} else if ok {
 		if err := s.applyLLM(cfg); err != nil {
 			log.Printf("[engine] saved LLM config init failed — engine idle: %v", err)
 		} else {
@@ -447,11 +455,20 @@ func (s *Server) agentRunSeconds(key string) int {
 	return a.RunSecs
 }
 
+// llmLoadFailed is what GET /api/llm reports after a failed start-up read of the active profile.
+const llmLoadFailed = "the active LLM profile could not be read at start-up: no LLM provider is running until a profile is saved or activated, or the server is restarted"
+
 // loadLLMConfig reads the active LLM profile from PG (llm_profiles).
 func (s *Server) loadLLMConfig() (agent.Config, bool) {
+	cfg, ok, _ := s.readActiveLLMConfig()
+	return cfg, ok
+}
+
+// readActiveLLMConfig is loadLLMConfig with the read error, which is not the same as no profile.
+func (s *Server) readActiveLLMConfig() (agent.Config, bool, error) {
 	p, err := s.m.pg.ActiveProfile()
 	if err != nil || p == nil {
-		return agent.Config{}, false
+		return agent.Config{}, false, err
 	}
 	cfg := agent.ConfigFromEndpoint(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy, p.EndpointMode)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
@@ -465,12 +482,12 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	s.applyProfileRetry(&cfg, p)
 	// Ollama profiles run keyless (local server); the other formats need a key.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
-		return cfg, false
+		return cfg, false, nil
 	}
 	s.cfgMu.Lock()
 	s.llmProf = p.Name
 	s.cfgMu.Unlock()
-	return cfg, true
+	return cfg, true, nil
 }
 
 // saveLLMConfig persists the LLM config as the active "default" profile in PG.
@@ -621,6 +638,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.llmProv = prov
 	s.llmCfg = cfg
 	s.llmOn = true
+	s.llmLoadError = ""
 	s.cfgMu.Unlock()
 	s.invalidateTaskAgents()
 
@@ -1486,6 +1504,7 @@ func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 	defer s.cfgMu.Unlock()
 	writeJSON(w, 200, map[string]any{
 		"configured":       s.llmOn,
+		"load_error":       s.llmLoadError, // why no provider is running after start-up, or ""
 		"provider":         s.llmCfg.Provider(),
 		"model":            s.llmCfg.Model,
 		"base_url":         s.llmCfg.BaseURL,
