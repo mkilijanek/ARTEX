@@ -317,6 +317,32 @@ proxy's handling of target certificates, are unchanged.
   address can be reached through an untrusted network), **rotate the proxy credentials**. This release does not check
   existing installations, and their exposure has not been measured.
 
+### 12. With traffic capture on, WebFetch and the http tool need IP literals or a remote global proxy *(PENDING #1036 at `07b87004`; Q-RECORDER-REBIND, #559)*
+
+Traffic capture is off by default. With it off these tools fetch host names as before, with one exception: a global or environment
+proxy that is the recorder's address (its port on a loopback or panel address) keeps the refusal, because the recorder
+is then really in the path; a proxy name on that port that does not resolve is treated as the recorder too. Switching capture or the global proxy now also rebuilds the cached
+per-profile chat agents, which before stayed on the recorder, and were recorded, after capture was switched off. A chat
+turn or task round already running keeps its earlier settings until it ends. With capture on, the recording proxy resolves a host name
+again after ARTEX checked the destination, so WebFetch and custom http tools with `use_recording_proxy` now refuse a
+host name with `TARGET_RECORDER_NAME` unless the recorder forwards to a global proxy that is away from the panel.
+IP literals are fetched and recorded as before. Shell and browser traffic is not affected.
+
+**If capture is on and these tools must reach host names**, do one of:
+- set a global proxy in Settings whose host is not loopback, not unspecified and not an address of a panel interface
+  (a proxy name must resolve, and only to such addresses);
+- turn traffic capture off.
+
+There is no setting that lifts the refusal. The proxy's host is examined at start-up and when the capture switch or
+the global proxy is saved in Settings: if its name did not resolve at that moment, save the capture switch or the global
+proxy again once it does (saving other settings does not examine it). With
+`ARTEX_SANDBOX=required` these tools are refused the loopback recording proxy anyway (#647), IP literals included.
+
+Remaining risk: a global proxy that can route back to the panel host, its LAN or its subnets cannot be detected; a
+proxy name that later resolves to a local address is not seen until the next registration; task IP allow rules are
+not applied again at the recorder; a proxy changed while a request is in flight applies to it. An origin-ticket design
+is deferred to before v1.0.0. No migration; rolling back restores the previous behaviour.
+
 ## Security changes (no action needed unless noted)
 
 - **Global proxy credentials are never shown or logged** *(#842, GHSA-vh6w-8q8w-qc48)*. `GET /api/traffic` (any

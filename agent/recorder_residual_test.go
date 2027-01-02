@@ -6,7 +6,8 @@ import (
 	"testing"
 )
 
-// DOCUMENTED RESIDUAL, open pending the owner decision Q-RECORDER-REBIND (#559); see
+// DOCUMENTED RESIDUAL of the recorder itself (Q-RECORDER-REBIND, #559: the panel tools send it
+// no host name unless its upstream is verified remote, recorder_rebind.go); see
 // SECURITY.md, "Loopback through the recording proxy".
 //
 // The recorder's dial check uses the control-plane denylist, not the panel never-list. So

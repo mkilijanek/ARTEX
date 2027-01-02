@@ -65,6 +65,7 @@ type Server struct {
 	asmRuntime *asmRuntime
 	// ARTEX's own addresses for the WebFetch egress policy (cmd/artex -addr / -proxy).
 	listenAddr, recordingProxyAddr string
+	tpRegMu                        sync.Mutex         // serialises registrations of the target policy (registerTargetPolicy)
 	tpMu                           sync.Mutex         // guards the captured database endpoint below
 	dbEndpoints                    []agent.DBEndpoint // every database endpoint from the DSN, handed over once by main
 	dbCaptured                     bool
@@ -126,6 +127,7 @@ type Server struct {
 	// Built lazily on first use; invalidated when any profile is saved/activated/deleted
 	// so edits take effect.
 	profMu         sync.Mutex
+	profAgentGen   uint64                     // counts drops of profChatAgents; a build that spans one is discarded
 	profChatAgents map[int64]*agent.ChatAgent // per-profile ChatAgent cache (chat page)
 
 	// provByProfile caches ONE provider per LLM profile id so every agent bound or
@@ -758,11 +760,29 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	return prov, cfg, true
 }
 
+// chatAgentBuilt runs between building a per-profile ChatAgent and caching it; tests replace it.
+var chatAgentBuilt = func() {}
+
+// invalidateEgressAgents drops the cached per-profile chat agents and task agents after a
+// change of the capture switch or the global proxy: each holds the proxy address it was built
+// with. A turn or round that is already running keeps its agent until it ends.
+func (s *Server) invalidateEgressAgents() {
+	s.dropProfileChatAgents()
+	s.invalidateTaskAgents()
+}
+
+func (s *Server) dropProfileChatAgents() {
+	s.profMu.Lock()
+	s.profAgentGen++
+	s.profChatAgents = map[int64]*agent.ChatAgent{}
+	s.profMu.Unlock()
+}
+
 // chatAgentForProfile returns a ChatAgent built from a specific LLM profile, cached
 // per profile id. Returns nil if the profile is missing or has no API key.
 func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	s.profMu.Lock()
-	cached := s.profChatAgents[id]
+	cached, generation := s.profChatAgents[id], s.profAgentGen
 	s.profMu.Unlock()
 	if cached != nil {
 		return cached
@@ -779,7 +799,12 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
+	chatAgentBuilt()
 	s.profMu.Lock()
+	if s.profAgentGen != generation { // invalidated while building: what was read may be stale
+		s.profMu.Unlock()
+		return s.chatAgentForProfile(id)
+	}
 	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner
 		ca = ex
 	} else {
@@ -793,9 +818,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 // save/activate/delete — or an agent's binding change — rebuilds pinned tasks' agents
 // (and re-resolves each agent's bound model) on their next round.
 func (s *Server) invalidateProfileAgents() {
-	s.profMu.Lock()
-	s.profChatAgents = map[int64]*agent.ChatAgent{}
-	s.profMu.Unlock()
+	s.dropProfileChatAgents()
 	s.provCacheMu.Lock()
 	s.provCacheGen++
 	s.provByProfile = map[int64]*provEntry{}
@@ -4241,8 +4264,28 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// rebuild makes the new proxy/tools/prompt/web-search take hold (only if LLM configured).
+	rebuild := func() error {
+		s.cfgMu.Lock()
+		cfg, on := s.llmCfg, s.llmOn
+		s.cfgMu.Unlock()
+		if !on {
+			return nil
+		}
+		return s.applyLLM(cfg)
+	}
+	// A later field that is refused must not leave the global chat agent on the settings
+	// an earlier field has already replaced.
+	rebuilt := false
+	defer func() {
+		if changed && !rebuilt {
+			if err := rebuild(); err != nil {
+				log.Printf("[settings] agents not rebuilt: %v", err)
+			}
+		}
+	}()
 	if req.TrafficCapture != nil {
-		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
+		if err := s.setTrafficCapture(*req.TrafficCapture); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -4253,10 +4296,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		raw, err := s.globalProxyToStore(*req.GlobalProxy) // the masked form sent back keeps the credentials (GHSA-vh6w)
 		// An unusable stored value sent back as its placeholder stays as it is: nothing to validate or apply.
 		kept := raw == s.m.GlobalProxy() && s.m.GlobalProxyError() != ""
-		if err == nil && !kept {
-			err = s.m.SetGlobalProxy(raw)
+		if applyErr := s.setGlobalProxy(raw, err == nil && !kept); applyErr != nil {
+			err = applyErr
 		}
-		s.registerTargetPolicy() // the direct retry follows the proxy even if a later step failed
 		if err != nil {
 			writeErr(w, 400, err.Error())
 			return
@@ -4295,15 +4337,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		changed = true
 	}
 	if changed {
-		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
-		s.cfgMu.Lock()
-		cfg, on := s.llmCfg, s.llmOn
-		s.cfgMu.Unlock()
-		if on {
-			if err := s.applyLLM(cfg); err != nil {
-				writeErr(w, 500, err.Error())
-				return
-			}
+		rebuilt = true
+		if err := rebuild(); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
 	}
 	writeJSON(w, 200, s.settingsPayload())

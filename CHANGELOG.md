@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
-### Security: panel tools refuse loopback and their own subnets at their destination check (the recorder's dial is not covered); the proxy never reaches the Docker host's gateways; scope changes bind the next request (follow-ups to GHSA-x658, GHSA-2356; Refs #842 #559 #900 #901 #937)
+### Security: panel tools refuse loopback and their own subnets at their destination check (the recorder path takes no host name without a remote global proxy); the proxy never reaches the Docker host's gateways; scope changes bind the next request (follow-ups to GHSA-x658, GHSA-2356; Refs #842 #559 #900 #901 #937)
 
 - **Panel loopback.** The destination check of WebFetch and the custom http tools, and their direct dials, refuse
   loopback, the subnet of every address on the panel's interfaces (their gateways included), 0.0.0.0/8, link-local,
@@ -16,11 +16,19 @@ All notable changes to this project are documented in this file. The format is b
   production code references it. The typed proxy of the web-search Test button is checked against the same list. The
   LLM endpoint guard does not use this list: a model server on loopback or the LAN
   (such as a local Ollama) stays allowed on every port that is not ARTEX's own.
-- **Not covered: the recording proxy (open, pending owner decision Q-RECORDER-REBIND, #559).** When traffic capture
-  is on and no global proxy is set, the recorder resolves the name again and checks the address it dials against the
-  control-plane list only, not the list above. A rebinding name (public at the tool's check, loopback at the recorder's
-  dial) can therefore still reach panel loopback services on ports that are not ARTEX's own, and likewise the panel's
-  own subnets. ARTEX's own ports and the metadata endpoints stay refused.
+- **Host names on the recording proxy are refused (Q-RECORDER-REBIND, #559).** The recorder resolves a name again
+  and checks the address it dials against the control-plane list only, not the list above. WebFetch and the custom
+  http tool therefore refuse a host name on the recorder path, redirect hops included, with `TARGET_RECORDER_NAME`,
+  unless a global proxy is set whose host is verified not to be loopback, unspecified or a panel interface address (an
+  unresolvable one does not count). Use an IP literal, such a global proxy, or turn traffic capture off (a global or environment proxy on the recorder's
+  port, on a loopback or panel address or under a name that does not resolve, keeps the refusal). A change of the capture switch or
+  the global proxy now rebuilds the cached per-profile chat agents, which before stayed on the recorder, and were
+  recorded, after capture was switched off; a turn already running keeps its earlier settings until it ends. IP literals
+  are still fetched and recorded; nothing is recorded less and nothing bypasses the recorder; shell and browser
+  traffic is unchanged. No setting turns this off. Not covered: a remote global proxy that can route back to the
+  panel's host or subnets, a proxy name that later resolves to a local address, task IP allow rules at the
+  recorder's dial, and a global proxy changed between the tool's check and the dial. The origin-ticket design is
+  deferred to before v1.0.0.
 - **Docker host gateways.** Before it creates a task's egress proxy the runner lists the Docker networks and adds the
   gateway address of each (the host's own address on that bridge, where published ports and host services answer) to
   the proxy's block entries, so a scope CIDR such as 172.17.0.0/16 grants nothing on them. If the list cannot be read no
