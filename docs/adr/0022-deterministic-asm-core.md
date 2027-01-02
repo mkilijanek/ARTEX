@@ -392,6 +392,23 @@ the buffer path (the live view and a failed run's salvage) and on the projection
   `assets.json` carries baseline literals the run did not observe. Existing historical rows are kept: neither migration
   5026 nor this code deletes one. A literal with a qualifying observation keeps its row as before.
 
+**C7 seed addresses (`seed_ips`, #779; the representation of the work is open for the owner's design review).** A seed
+address follows the `listed` rules above.
+
+- **Work.** It is planned as a `dns_resolve` item whose target is the address. The executor only lists it
+  (`asm_record_asset`); then the run plans its `host_scan` as for any recorded address.
+- **No DNS claim.** Nothing resolves an address, so a listed one has no `dns_resolve` coverage entry and no `dns_a`
+  observation. Its coverage is `port_scan` and what the endpoint probes record. A refused listing keeps its
+  entry with that outcome (for example `budget_exhausted`), so the gap is visible.
+- **Scope.** A bare address is in scope only when it is in `seed_ips` (`asmDiscoveryInScope`), for the queues and again
+  at each call with the scope as stored then. An owned address the operator did not list is refused.
+- **History.** Identity is the address, as for any IP literal. It is an asset from its first observation on. A run that
+  observes nothing on it carries the baseline entry unchanged, with the last known ports. Neither silence nor taking it
+  out of `seed_ips` removes it. A name that points at the address is a separate asset with its own scan; the two are
+  not linked.
+- **Revision.** `seed_ips` is part of `APIScopeRevision` only when it is not empty, so the revision and the stored work
+  of every other schedule stay as they are.
+
 **C7 producer switch (#386, update 2026-12-23).** With no blocker left (`asmProjectionBlockers` empty), the producer of
 `assets.json` and `changes.json` of a finalized run is the projection of the run's durable rows, no longer the run
 buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the current input changed.

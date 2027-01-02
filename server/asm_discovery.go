@@ -103,9 +103,9 @@ func asmDiscoveryRevision(ses *asmSession) (asm.WorkRevision, error) {
 }
 
 // asmDiscoveryInScope is the scope decision for the canonical target of a work item, from the scope alone (no lookup):
-// a host name must be under a seed domain and not excluded, an ASN must be an owned ASN, and an "ip:port" target must
-// be an owned, public, non-excluded address. It is the classifier of the run's DiscoveryQueue and the executor's check
-// before each call; the tool's own guard still decides every lookup and dial.
+// a host name must be under a seed domain and not excluded, an ASN must be an owned ASN, an "ip:port" target must be an
+// owned, public, non-excluded address, and a bare address must be a seed address. It is the classifier of the run's
+// DiscoveryQueue and the executor's check before each call; the tool's own guard still decides every lookup and dial.
 func asmDiscoveryInScope(scope *asm.Scope) func(string) bool {
 	return func(target string) bool {
 		if n, err := asm.ParseASN(target); err == nil {
@@ -116,7 +116,12 @@ func asmDiscoveryInScope(scope *asm.Scope) func(string) bool {
 			return a.IsGlobalUnicast() && !a.IsPrivate() && scope.IsOwnedAddr(a) && !scope.IsExcludedAddr(a)
 		}
 		h, ip, ok := asm.NormalizeHost(target)
-		return ok && !ip.IsValid() && scope.IsUnderSeed(h) && !scope.IsExcludedName(h)
+		if ok && ip.IsValid() {
+			// Only an address the operator listed, never any owned one. ParseScope refuses a seed address that is not
+			// public, not in owned_cidrs or excluded.
+			return slices.Contains(scope.SeedIPs, ip.Unmap())
+		}
+		return ok && scope.IsUnderSeed(h) && !scope.IsExcludedName(h)
 	}
 }
 
@@ -269,7 +274,14 @@ func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWork
 		}
 	case asm.WorkDNSResolve:
 		tool, mk = "asm_record_asset", func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
-			return s.asmRecordAssetCall(c, w.Item.Target, asmWorkSource, w.Item.Origin == asmBaselineOrigin)
+			record := s.asmRecordAssetCall(c, w.Item.Target, asmWorkSource, w.Item.Origin == asmBaselineOrigin)
+			return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+				res, detail, delta, err := record(ses)
+				if _, ip, ok := asm.NormalizeHost(w.Item.Target); ok && ip.IsValid() && err == nil && c.Err() == nil {
+					ses.cov.target = "" // an address is listed, not resolved: no DNS coverage (ADR 0022 C7)
+				}
+				return res, detail, delta, err
+			}
 		}
 	case asm.WorkRDAPASN:
 		tool, mk = "asm_whois_asn", func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {

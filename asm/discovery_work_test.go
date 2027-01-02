@@ -88,7 +88,7 @@ func TestDurableWorkRejectsInvalid(t *testing.T) {
 		"no run":         func() error { _, err := NewDurableWork(testScheduleID, 0, testRev, good, 0); return err },
 		"no schedule":    func() error { _, err := NewDurableWork(0, testRunID, testRev, good, 0); return err },
 		"bad item": func() error {
-			_, err := NewDurableWork(testScheduleID, testRunID, testRev, WorkItem{Kind: WorkDNSResolve, Target: "192.0.2.1"}, 0)
+			_, err := NewDurableWork(testScheduleID, testRunID, testRev, WorkItem{Kind: WorkCTNames, Target: "192.0.2.1"}, 0)
 			return err
 		},
 		"too deep": func() error {

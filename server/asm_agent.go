@@ -722,7 +722,7 @@ func (s *Server) toolASMContext() actool.CoreTool {
 					"port_scan": asmPortScanHint(sc, ses.limits, asmFilteredProbe(), parallel, rt.scanConnectTimeout()),
 					"schedule":  map[string]any{"name": ses.sched.Name, "summary_language": ses.sched.SummaryLanguage},
 					"scope": map[string]any{
-						"seed_domains": sc.SeedDomains, "owned_cidrs": ownedShown, "owned_cidr_count": len(owned), "owned_asns": asns, "sensitive_path_count": len(sc.SensitivePaths),
+						"seed_domains": sc.SeedDomains, "seed_ips": sc.SeedIPs[:min(len(sc.SeedIPs), 100)], "seed_ip_count": len(sc.SeedIPs), "owned_cidrs": ownedShown, "owned_cidr_count": len(owned), "owned_asns": asns, "sensitive_path_count": len(sc.SensitivePaths),
 						"frozen_asn_prefixes": len(parseASMPrefixList(ses.run.OwnedPrefixes)),
 						"exclusions":          map[string]any{"domains": sc.Exclusions.Domains, "cidrs": exCIDRs, "ips": exIPs},
 					},

@@ -1412,6 +1412,33 @@ or findings. No step of this procedure deletes an observation (`asm_observations
 not part of it: those of `5025` and `5026` drop the stored candidates and listings (their sections state the loss), so
 take the dump of step 1 before running any of them.
 
+#### Schedules with `seed_ips`
+
+The scope key `seed_ips` needs no migration, but a release without it refuses a stored scope that has it (unknown keys
+are refused). Schedules without the key are not affected. Rehearsed with the v0.8.9m server built from its tag, with
+`ARTEX_SCHEMA_ALLOW_NEWER=5026` and after the drop recipes of `5026`, `5025` and `5024`, on schedules without a
+baseline. The baseline case (step 3 below) was tested in the v0.8.9m source with its own fixtures and a stored item, not
+with two servers. This does not make a downgrade below the producer switch supported: the section above still applies.
+
+On the older release such a schedule stays in the list with its scope, but it does not run. A manual start answers
+`409 the scope or limits of the schedule cannot be read`. **A scheduled start leaves only a server log line**
+(`[asm] schedule=N slot ...: not started: ...`), no run row, and its slot is used up. An edit that keeps the scope, also
+switching the schedule off, is refused with `field seed_ips not found`. A run that was active at the switch stays
+`running` until the schedule can start a run again, and then ends `partial` (`interrupted`). Nothing is probed, widened or deleted, and the newer release continues with the stored scope and history.
+
+**Before a downgrade**, on the newer release:
+
+1. List the schedules: `SELECT id, name FROM asm_schedules WHERE scope ? 'seed_ips'`.
+2. Let their active runs end, note the addresses, and remove `seed_ips` from each scope. The history of the addresses
+   stays.
+3. Let one more run of each of them complete. The older release reads the work items of the last run that re-checked a
+   baseline, and refuses a `dns_resolve` item that names an address: without this step every run of a schedule with a
+   baseline ends `partial` (`discovery_error`) there.
+4. Stop, and go back as described above.
+
+If the older release already runs, save the scope there without `seed_ips`: the schedule loads again, but step 3 is
+possible only on the newer release. After the next upgrade, add the key again: the addresses keep their identity.
+
 ### Migration 5004 (Signal sidecar)
 
 `db/migrations/5004_signal_sidecar.sql` (first line `-- downgrade-safe: yes: additive (two tables, one view, four

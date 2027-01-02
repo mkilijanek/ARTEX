@@ -318,6 +318,8 @@ var apiRevisionMemberRE = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 // differs from DefaultAPIDocPaths: a scope without the key, or with the default list, keeps the revision it had before
 // the key existed, so an upgrade does not make every stored revision and work item stale. Any other list, including
 // the empty one (disabled) and a reordering of the default, changes the revision.
+//
+// The seed addresses (seed_ips) take part, sorted, only when there are any, for the same reason.
 func APIScopeRevision(sc *Scope) (string, error) {
 	if sc == nil {
 		return "", errors.New("no scope")
@@ -349,6 +351,13 @@ func APIScopeRevision(sc *Scope) (string, error) {
 		sorted(sc.SensitivePaths)}
 	if !sc.apiDocPathsAreDefault() {
 		parts = append(parts, "api_doc_paths", sc.EffectiveAPIDocPaths())
+	}
+	if len(sc.SeedIPs) > 0 {
+		seeds := make([]string, 0, len(sc.SeedIPs))
+		for _, a := range sc.SeedIPs {
+			seeds = append(seeds, a.String())
+		}
+		parts = append(parts, "seed_ips", sorted(seeds))
 	}
 	return apiKey(parts...)
 }

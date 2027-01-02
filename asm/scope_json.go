@@ -7,9 +7,11 @@ import (
 
 type scopeDoc struct {
 	SeedDomains []string `json:"seed_domains"`
-	OwnedCIDRs  []string `json:"owned_cidrs"`
-	OwnedASNs   []string `json:"owned_asns"`
-	Exclusions  struct {
+	// SeedIPs is omitted when empty, so a scope without it keeps its stored form.
+	SeedIPs    []string `json:"seed_ips,omitempty"`
+	OwnedCIDRs []string `json:"owned_cidrs"`
+	OwnedASNs  []string `json:"owned_asns"`
+	Exclusions struct {
 		Domains []string `json:"domains"`
 		CIDRs   []string `json:"cidrs"`
 		IPs     []string `json:"ips"`
@@ -31,6 +33,9 @@ type scopeDoc struct {
 func (s *Scope) CanonicalJSON() ([]byte, error) {
 	var d scopeDoc
 	d.SeedDomains = append([]string{}, s.SeedDomains...)
+	for _, a := range s.SeedIPs {
+		d.SeedIPs = append(d.SeedIPs, a.String())
+	}
 	d.OwnedCIDRs = []string{}
 	for _, p := range s.OwnedCIDRs {
 		d.OwnedCIDRs = append(d.OwnedCIDRs, p.String())

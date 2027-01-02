@@ -26,7 +26,10 @@ const (
 // Scope is the parsed, validated scope.yaml (ADR 0018 section 4.3). Build one
 // with ParseScope; the zero value owns nothing.
 type Scope struct {
-	SeedDomains    []string
+	SeedDomains []string
+	// SeedIPs are owned public addresses with no name pointing at them: a run lists each by its address (ADR 0022 C7) and
+	// scans it, with no DNS coverage. Every one must be inside owned_cidrs and not excluded.
+	SeedIPs        []netip.Addr
 	OwnedCIDRs     []netip.Prefix
 	OwnedASNs      []uint32
 	Exclusions     Exclusions
@@ -60,6 +63,7 @@ type ScopeOptions struct {
 // scopeFile mirrors the scope.yaml layout. Unknown keys are rejected.
 type scopeFile struct {
 	SeedDomains []string `yaml:"seed_domains"`
+	SeedIPs     []string `yaml:"seed_ips"`
 	OwnedCIDRs  []string `yaml:"owned_cidrs"`
 	OwnedASNs   []string `yaml:"owned_asns"`
 	Exclusions  struct {
@@ -95,7 +99,7 @@ func ParseScope(data []byte, opts ScopeOptions) (*Scope, error) {
 	var errs []error
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf("scope: "+format, a...)) }
 	for name, n := range map[string]int{
-		"seed_domains": len(f.SeedDomains), "owned_cidrs": len(f.OwnedCIDRs), "owned_asns": len(f.OwnedASNs),
+		"seed_domains": len(f.SeedDomains), "seed_ips": len(f.SeedIPs), "owned_cidrs": len(f.OwnedCIDRs), "owned_asns": len(f.OwnedASNs),
 		"exclusions.domains": len(f.Exclusions.Domains), "exclusions.cidrs": len(f.Exclusions.CIDRs),
 		"exclusions.ips": len(f.Exclusions.IPs), "wordlist": len(f.Wordlist),
 	} {
@@ -159,6 +163,27 @@ func ParseScope(data []byte, opts ScopeOptions) (*Scope, error) {
 			continue
 		}
 		s.Exclusions.IPs = appendUnique(s.Exclusions.IPs, normAddr(a))
+	}
+	// seed_ips after owned_cidrs and the exclusions: an address is accepted only inside an owned CIDR, public and not
+	// excluded, so a seed address is never a candidate or a third party (owned ASNs expand only at run start and do not
+	// count here).
+	for _, i := range f.SeedIPs {
+		a, err := netip.ParseAddr(strings.TrimSpace(i))
+		if err != nil {
+			add("seed_ips: %q is not an IP address", i)
+			continue
+		}
+		a = normAddr(a)
+		switch {
+		case !a.IsGlobalUnicast() || a.IsPrivate() || isForbiddenAddr(a):
+			add("seed_ips: %s is not a public unicast address", a)
+		case !s.IsOwnedAddr(a):
+			add("seed_ips: %s is not inside owned_cidrs", a)
+		case s.IsExcludedAddr(a):
+			add("seed_ips: %s is excluded", a)
+		default:
+			s.SeedIPs = appendUnique(s.SeedIPs, a)
+		}
 	}
 	if len(f.CustomPorts) > maxCustomPorts {
 		add("custom_ports has %d entries, max %d", len(f.CustomPorts), maxCustomPorts)

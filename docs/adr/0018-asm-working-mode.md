@@ -177,6 +177,9 @@ New package `asm/` (pure Go, table-tested, no I/O except the injected resolver a
 - `asm.Scope` parsed from `scope.yaml`: seed domains, owned CIDRs, owned ASNs, exclusions (domains, CIDRs, IPs),
   custom ports, wordlist, sensitive paths. Validated at save: syntax, no
   private or control-plane ranges in owned CIDRs unless the operator confirms.
+  Seed addresses (`seed_ips`): owned addresses no name points at, each literal, public, inside `owned_cidrs` and not
+  excluded, or the scope is refused. Nothing is enumerated from a range. How a run treats them: ADR 0022, "C7 seed
+  addresses".
 - `Scope.Classify(host) -> {owned | candidate/unverified | excluded}`:
   1. exclusion list first, for the name and for every resolved IP (a later discovery does not override it);
   2. **owned** only if the name is a seed domain or a subdomain of one **and** every resolved A/AAAA address lies in an
