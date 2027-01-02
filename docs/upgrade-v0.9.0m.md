@@ -323,11 +323,10 @@ Task workers, finding retests and the `WebFetch` and `http` calls of a task are 
 in the database DSN, **even when the task's scope or an allow rule admits it**. Before, a scope CIDR or domain that
 covered an external database let a worker open it through the task's egress proxy.
 
-**Before upgrading:** if the database host is also a test target (for example it serves a web application, or the DSN
-names `localhost` and tasks run with `ARTEX_SANDBOX=off` against `127.0.0.1`), that target is no longer reachable;
-move the database or the target to another host or address. A DSN host name must resolve from the server: until it
-has resolved once since start, task scopes stay unresolved and task egress is refused. A Unix-socket DSN is not
-affected.
+**Before upgrading:** if the database's address also serves a test target (any port), tasks can no longer reach it,
+also when it is a LAN address of the Docker host; move the database or the target. Loopback targets were already
+refused to `WebFetch` and `http`. A DSN host name must resolve from the server: until it has resolved once since
+start, task scopes stay unresolved and task egress is refused. A Unix-socket DSN is not affected.
 
 ## Security changes (no action needed unless noted)
 

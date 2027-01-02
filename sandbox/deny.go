@@ -188,23 +188,29 @@ func (p *EgressPolicy) deniedName(host string) error {
 		switch r.kind {
 		case "exact_domain":
 			if h == r.host {
-				return fmt.Errorf("egress denied: %q is blocked by an operator rule", host)
+				return blockedError(host)
 			}
 		case "fuzzy_domain":
 			if h == r.host || strings.HasSuffix(h, "."+r.host) || (r.raw != r.host && (h == r.raw || strings.HasSuffix(h, "."+r.raw))) {
-				return fmt.Errorf("egress denied: %q is blocked by an operator rule", host)
+				return blockedError(host)
 			}
 		}
 	}
 	if a, err := netip.ParseAddr(h); err == nil {
-		return p.deniedAddr(a)
+		return p.deniedAddr(a, host)
 	}
 	return nil
 }
 
+// blockedError is the refusal of a block rule. It names the destination as the caller gave it, never the address
+// that matched: a name may resolve to an address the caller must not learn (the panel's database, #1017 C1).
+func blockedError(asGiven string) error {
+	return fmt.Errorf("egress denied: %q is blocked by a block rule; a scope or allow entry does not override it", asGiven)
+}
+
 // deniedAddr reports whether an address, in any embedded IPv4 form, is refused by a
-// block rule.
-func (p *EgressPolicy) deniedAddr(addr netip.Addr) error {
+// block rule. asGiven is the destination as the caller asked for it (blockedError).
+func (p *EgressPolicy) deniedAddr(addr netip.Addr, asGiven string) error {
 	for _, f := range ipembed.Forms(addr) {
 		for _, r := range p.deny {
 			hit := false
@@ -217,7 +223,7 @@ func (p *EgressPolicy) deniedAddr(addr netip.Addr) error {
 				hit = r.fuzzy.Match(f)
 			}
 			if hit {
-				return fmt.Errorf("egress denied: %s is blocked by an operator rule", f)
+				return blockedError(asGiven)
 			}
 		}
 	}
@@ -226,18 +232,18 @@ func (p *EgressPolicy) deniedAddr(addr netip.Addr) error {
 
 // refuseAddr is the check every destination address passes before the scope: the
 // never-list, then the block rules.
-func (p *EgressPolicy) refuseAddr(addr netip.Addr) error {
+func (p *EgressPolicy) refuseAddr(addr netip.Addr, asGiven string) error {
 	if err := p.neverAddr(addr); err != nil {
 		return err
 	}
-	return p.deniedAddr(addr)
+	return p.deniedAddr(addr, asGiven)
 }
 
 // deniedAddrs refuses a name any of whose answers a block rule names: the rule
 // blocks the destination, whichever answer a client would pick.
-func (p *EgressPolicy) deniedAddrs(addrs []netip.Addr) error {
+func (p *EgressPolicy) deniedAddrs(addrs []netip.Addr, asGiven string) error {
 	for _, a := range addrs {
-		if err := p.deniedAddr(a); err != nil {
+		if err := p.deniedAddr(a, asGiven); err != nil {
 			return err
 		}
 	}
@@ -245,9 +251,9 @@ func (p *EgressPolicy) deniedAddrs(addrs []netip.Addr) error {
 }
 
 // refuseAny refuses a name whose answers include any never-listed or blocked address.
-func (p *EgressPolicy) refuseAny(addrs []netip.Addr) error {
+func (p *EgressPolicy) refuseAny(addrs []netip.Addr, asGiven string) error {
 	for _, a := range addrs {
-		if err := p.refuseAddr(a); err != nil {
+		if err := p.refuseAddr(a, asGiven); err != nil {
 			return err
 		}
 	}

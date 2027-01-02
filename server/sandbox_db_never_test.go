@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -176,6 +177,65 @@ func TestSandboxScopeDatabaseNeverListCarriesNoPassword(t *testing.T) {
 	}
 }
 
+// A database address reaches no refusal and no log line, whatever the caller asked for: an in-scope name that
+// resolves to it, another spelling of it, or the database's own name.
+func TestSandboxScopeDatabaseAddressIsNeverPrinted(t *testing.T) {
+	const sentinel, sentinel6 = "203.0.113.213", "2001:db8:213::213"
+	pg := openScopePG(t)
+	tid := dbNeverTask(t, pg, []db.TaskInterceptRuleInput{allowRule("cidr", "203.0.113.0/24"), allowRule("cidr", "2001:db8:213::/48"),
+		allowRule("exact_domain", "localhost")})
+	if _, err := pg.Exec(`INSERT INTO task_scope(task_id,kind,domain,source) VALUES($1,'root_domain','sentinel.example.test','manual')`, tid); err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(_ context.Context, host string) ([]netip.Addr, error) {
+		a := sentinel
+		if host == "six.sentinel.example.test" {
+			a = sentinel6
+		}
+		return []netip.Addr{netip.MustParseAddr(a)}, nil
+	}
+	var refusals []string
+	var egressLog bytes.Buffer
+	logs := captureLog(t, func() {
+		installEndpoints(t, pg, agent.DBEndpoint{Host: sentinel, Port: 5432}, agent.DBEndpoint{Host: sentinel6, Port: 5432},
+			agent.DBEndpoint{Host: "localhost", Port: 5432})
+		pol := dbNeverPolicy(t, pg, tid)
+		pol.Resolver = resolve
+		pol.Logger = sandbox.NewEgressLogger("t", "", &egressLog)
+		refused := func(what string, err error) {
+			if err == nil {
+				t.Errorf("%s admitted", what)
+				return
+			}
+			refusals = append(refusals, err.Error())
+		}
+		ctx := context.Background()
+		for _, host := range []string{"a.sentinel.example.test", "six.sentinel.example.test", "localhost", "64:ff9b::cb00:71d5"} {
+			_, err := pol.ResolveAndCheck(ctx, host)
+			refused("ResolveAndCheck "+host, err)
+			ips, _ := resolve(ctx, host)
+			_, err = pol.AllowedAddrs(host, ips)
+			refused("AllowedAddrs "+host, err)
+			u := "http://" + net.JoinHostPort(host, "5432") + "/"
+			refused("CheckURL "+host, pol.CheckURL(ctx, u))
+			_, _, err = pol.DialPinned(ctx, host, 5432, "socks5")
+			refused("DialPinned "+host, err)
+			w := httptest.NewRecorder()
+			sandbox.NewEgressProxy(pol).ServeHTTP(w, httptest.NewRequest(http.MethodGet, u, nil))
+			if w.Code != http.StatusForbidden {
+				t.Errorf("proxy %s: status %d", host, w.Code)
+			}
+			refusals = append(refusals, w.Body.String())
+		}
+	})
+	all := strings.Join(refusals, "\n") + logs + egressLog.String()
+	for _, s := range []string{sentinel, sentinel6, "::ffff:" + sentinel} {
+		if strings.Contains(all, s) {
+			t.Errorf("database address %s printed:\n%s", s, all)
+		}
+	}
+}
+
 // A scope widened while an intent runs reaches the next exec's proxy with the database still blocked, whether the
 // widening comes from the context's Rescope or from a new context.
 func TestSandboxRescopeKeepsTheDatabaseBlocked(t *testing.T) {
@@ -243,6 +303,38 @@ func TestRetestSandboxInheritsTheDatabaseBlock(t *testing.T) {
 	defer mu.Unlock()
 	if admitsDB || !admitsNeighbour {
 		t.Fatalf("retest panel-side policy: database=%v neighbour=%v", admitsDB, admitsNeighbour)
+	}
+}
+
+// A database address that changes while a retest runs changes the task's scope, so the retest's next command is
+// refused: the proxy it started with would not block the new address.
+func TestRetestSandboxIsRefusedWhenTheDatabaseAddressChanges(t *testing.T) {
+	s, fid := newRetestServer(t)
+	var addr atomic.Value
+	addr.Store("198.51.100.77")
+	n := newDBEgressNever([]agent.DBEndpoint{{Host: "db.never.example.test", Port: 5432}})
+	n.resolve = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr(addr.Load().(string))}, nil
+	}
+	dbEgressNevers.Store(s.m.pg, n)
+	retestTask(t, s, fid)
+	var execs atomic.Int32
+	stub := &stubSandboxClient{execFn: func(context.Context, string, sandbox.ExecRequest) (sandbox.ExecResponse, error) {
+		execs.Add(1)
+		return sandbox.ExecResponse{Stdout: "ok"}, nil
+	}}
+	installRunner(t, s, stub)
+	var mu sync.Mutex
+	var transcript []byte
+	scriptRetest(s, []retestStep{{"Bash", `{"command":"id"}`}, {"Bash", `{"command":"id"}`}, {"record_finding_retest_result", recordInconclusive}},
+		map[int]func(){1: func() { addr.Store("198.51.100.88") }}, &transcript, &mu)
+	startRetestRun(t, s, fid)
+	waitRetestIdle(t, s)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got := execs.Load(); got != 1 || !bytes.Contains(transcript, []byte("changed since the retest started")) {
+		t.Fatalf("execs=%d, want the second Bash refused: %s", got, transcript)
 	}
 }
 
