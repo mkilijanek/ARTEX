@@ -4498,7 +4498,14 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 		// a page reload / proxy timeout cancelled it mid-run ("context canceled"). The
 		// steps + final answer stream back live via SSE (worker="mainagent"), so the
 		// handler returns immediately and the browser never needs to hold the request.
+		// Manager.Close cancels the turn and waits for it: it writes under the data directory.
+		ctx, done, ok := s.engine.enter(ctx)
+		if !ok {
+			s.finishTaskChat(t.ID, cancel)
+			return "", "", errShuttingDown
+		}
 		go func() {
+			defer done() // runs after the turn's last write, turn.Done included
 			var answer string
 			var turnErr error
 			defer func() {

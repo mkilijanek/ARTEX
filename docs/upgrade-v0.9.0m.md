@@ -567,6 +567,12 @@ proxy's handling of target certificates, are unchanged.
 
 ## Other fixes in scope
 
+- **Shutdown waits for running work** *(#1023)*. On stop, the server cancels planner and worker runs, goal
+  decomposition and chat turns and waits for them before it closes the database; an interrupted intent goes back to
+  `open`. A stop can take up to about 35 s (HTTP requests 5 s, tool processes 15 s, task runs 15 s). The shipped
+  `docker-compose.yml` sets `stop_grace_period: 45s` for `artex`. If you run the container another way, give it at
+  least as long (`docker run --stop-timeout 45`, or the equivalent of your orchestrator). No migration.
+
 - **JSON View on the ASM run page shows the file** *(MERGED #781 `26f248b9`; fixes #773)*. The preview opened
   below the file table, off screen, with nothing scrolled or focused, so "View" seemed to do nothing. The preview now
   opens visibly in a loading state, is scrolled into view and focused, and reports empty files, invalid JSON and HTTP

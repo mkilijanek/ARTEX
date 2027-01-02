@@ -40,6 +40,13 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 }
 
 func (s *Server) startTaskEngine(t *Task) {
+	// Goal decomposition writes under the data directory: Manager.Close waits for it. Its context is the task's exec
+	// context, which Close cancels.
+	_, done, ok := s.engine.enter(s.ctx)
+	if !ok {
+		return
+	}
+	defer done()
 	ctx := s.engine.execContextFor(s.ctx, t.ID)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
