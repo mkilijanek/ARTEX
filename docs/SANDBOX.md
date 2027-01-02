@@ -305,7 +305,7 @@ planner or main-agent run, or a turn of a finding retest (which acts for the tas
 
 | Path | For a task run or a retest with `ARTEX_SANDBOX=off` |
 |---|---|
-| `WebFetch`, its redirects, `http` custom tools | the panel's target policy checks the URL, every redirect hop and every direct connection against the task's scope as well as the rules; a destination outside the scope is refused with `TASK_SCOPE_DENIED` and is not contacted. The leg to a configured proxy is not checked (the URL and the hops were); the proxy resolves the name itself |
+| `WebFetch`, its redirects, `http` custom tools | the panel's target policy checks the URL, every redirect hop and every direct connection against the task's scope as well as the rules; a destination outside the scope is refused with `TASK_SCOPE_DENIED` and is not contacted. A configured proxy (recording, global, environment or the tool's own) resolves the destination name itself, so an IP-based rule cannot be enforced behind it: a name that only an `exact_ip`/`fuzzy_ip`/`cidr` allow rule admits is refused with `TARGET_PROXY_IP_SCOPE`; domain and url rules, the scope's domains and a literal address keep working. A tool's own proxy is itself checked against the task's scope (as `required` mode does through the sandbox dialer). The block rules, the built-in denylist and the scope's address filter are judged on the local resolution only behind a proxy |
 | `Bash`, `command` and `script` custom tools, interactive shell tools (`shell_*`), the SDK background tools (`Monitor`, `TaskOutput`, `TaskStop`, `TaskList`), stdio MCP servers (including the Playwright `browser` MCP) | refused: they would run on the panel, where the scope cannot be enforced. The session does not get them (its trace says which tools were withheld and why), stdio MCP servers are not started, and a call that still arrives is refused with a message naming `ARTEX_SANDBOX=off` and the reason. Skills that work through `Bash` (bbot, playwright-cli and the like) are therefore unavailable too |
 
 The scope is the one `required` mode enforces (see "Egress scope" below): only operator (`manual`) and goal-agent
@@ -375,3 +375,12 @@ scope entries or allow rules. Porting the approval record is a follow-up.
   `ARTEX_SANDBOX_FILETOOLS_UNCONFINED=1` to accept the bridge between tasks. Chat and other sessions that carry no
   task sandbox context are not confined.
 - A proxy configured on an `http` custom tool must itself be inside the task scope.
+
+### Intercept rules and the effective method of an `http` custom tool (#889)
+
+The intercept rules match an `http` custom tool's operation as JSON and as decoded text (method, url, headers, body).
+The text carries, as method lines, the method override forms of common frameworks: the `X-HTTP-Method-Override`,
+`X-Method-Override`, `X-HTTP-Method` and `X-Method` headers, `_method` in the query or in a form body, and a `method`
+or `_method` key of a JSON object body, so the built-in DELETE rule matches them. An override that is encoded
+otherwise (XML, multipart, nested JSON) or that only the origin defines is not seen by a rule; do not rely on the
+DELETE rule alone where an origin honours such overrides.

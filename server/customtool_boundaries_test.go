@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -409,5 +410,74 @@ func TestCustomHTTPToolProxyDecisionsConcurrent(t *testing.T) {
 	}
 	if n := len(canary.Seen()); n != 0 {
 		t.Fatalf("the control-plane proxy received %d request(s)", n)
+	}
+}
+
+// ---------- userinfo in every spelling: the tool listing, the call records and the save that follows a listing ----------
+
+func TestStoredUserinfoIsMaskedInEverySpelling(t *testing.T) {
+	const sentinel = "SENTINELpw0rd"
+	values := []string{
+		"http://user:" + sentinel + "@proxy.test:8080", "//user:" + sentinel + "@proxy.test:8080",
+		"user:" + sentinel + "@proxy.test:8080", sentinel + "@proxy.test", "socks5://" + sentinel + ":x@10.0.0.1:1080",
+		" //user:" + sentinel + "@proxy.test", "//a@b:" + sentinel + "@proxy.test", "http:user:" + sentinel + "@proxy.test",
+		"http:/user:" + sentinel + "@proxy.test", "http://user:12/" + sentinel + "@proxy.test",
+		"user:12#" + sentinel + "@proxy.test", "http://u:1?" + sentinel + "@proxy.test", "http:\\\\user:" + sentinel + "@proxy.test",
+		"http://u:" + sentinel + "%zz@proxy.test",
+	}
+	pg := openBoundaryPG(t)
+	s := &Server{m: &Manager{pg: pg}}
+	stored := map[string]json.RawMessage{}
+	for i, v := range values {
+		key := fmt.Sprintf("ctb_userinfo_%d", i)
+		raw, _ := json.Marshal(map[string]any{"method": "GET", "url": v, "proxy": v})
+		_ = pg.DeleteCustomTool(key)
+		if err := pg.CreateCustomTool(&db.Tool{Key: key, Kind: "http", Exec: raw, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pg.DeleteCustomTool(key) })
+		stored[key] = raw
+	}
+	rec := httptest.NewRecorder()
+	s.pgListTools(rec, httptest.NewRequest(http.MethodGet, "/api/tools", nil))
+	var listing struct {
+		Tools []*db.Tool `json:"tools"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listing); err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, tool := range listing.Tools {
+		raw, ok := stored[tool.Key]
+		if !ok {
+			continue
+		}
+		seen++
+		if strings.Contains(string(tool.Exec), sentinel) {
+			t.Errorf("%s: the listing holds the password: %s", raw, tool.Exec)
+		}
+		// Saving what the listing showed keeps the stored values.
+		restored, err := restoreMaskedHTTPExec(tool.Exec, raw)
+		if err != nil {
+			t.Errorf("%s: a listed tool cannot be saved again: %v", raw, err)
+			continue
+		}
+		var got, want httpExec
+		_ = json.Unmarshal(restored, &got)
+		_ = json.Unmarshal(raw, &want)
+		if got.URL != want.URL || got.Proxy != want.Proxy {
+			t.Errorf("restored %q %q, want %q", got.URL, got.Proxy, want.URL)
+		}
+	}
+	if seen != len(values) {
+		t.Fatalf("listed %d of %d tools", seen, len(values))
+	}
+	for key, raw := range stored {
+		op := buildCustomOp("http", raw, nil)
+		for name, out := range map[string]string{"agent record": string(op.agentAuditFor("r")), "test record": string(op.audit)} {
+			if strings.Contains(out, sentinel) {
+				t.Errorf("%s: the %s holds the password: %s", key, name, out)
+			}
+		}
 	}
 }

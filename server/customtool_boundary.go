@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/netip"
+	"regexp"
 	"strings"
 
 	"github.com/mkilijanek/artex/intercept"
@@ -23,14 +25,15 @@ const maskedSecret = "********"
 var errMaskedSecret = errors.New("the request carries a masked credential (" + maskedSecret + ") that cannot be restored: " +
 	"re-enter the credential (a masked value is kept only when the url's scheme, host and port, the proxy and use_recording_proxy are unchanged)")
 
-// authority splits a url (or url template) into the text before the authority, the userinfo (without '@'), whether
-// it has one, the rest of the authority, and the text after it. Without "://" there is no authority to split.
+// authorityPrefix is what stands before the authority: "scheme://", "//", or nothing.
+var authorityPrefix = regexp.MustCompile(`^\s*(?:[A-Za-z][A-Za-z0-9+.-]*://|//)?`)
+
+// splitAuthority splits a url, proxy or url template into the text before the authority, the userinfo (without '@'),
+// whether it has one, the rest of the authority, and the text after it. Every spelling is read: "scheme://", "//" and
+// no scheme at all ("user:pass@host:port", which a proxy setting may be).
 func splitAuthority(u string) (head, userinfo string, hasUser bool, hostport, tail string) {
-	i := strings.Index(u, "://")
-	if i < 0 {
-		return u, "", false, "", ""
-	}
-	head, rest := u[:i+3], u[i+3:]
+	head = authorityPrefix.FindString(u)
+	rest := u[len(head):]
 	end := len(rest)
 	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
 		end = j
@@ -105,12 +108,49 @@ func httpToolCarriesSecrets(spec httpExec) bool {
 	return maskURLQuery(spec.URL) != spec.URL
 }
 
-func maskURLUserinfo(u string) string {
+// atPathHost is a host after which an '@' in the path or query is taken as such: a dotted name, an address, localhost
+// or a placeholder. After any other authority ("user:12/rest@host") the '@' may end a password.
+var atPathHost = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+\]|\{[^{}]*\}|localhost|[A-Za-z0-9_{}-]*\.[A-Za-z0-9._{}-]*)(:([0-9]{1,5}|\{[^{}]*\}))?$`)
+
+// maskUserinfo masks the userinfo of u, user and password alike, whatever the spelling. A form in which an '@' stands
+// after the authority, where it may end a password that holds '/', '?' or '#', is masked whole; atInPath allows the
+// ordinary '@' in a url's path or query after a plain host. A value without '@' holds no userinfo and is unchanged.
+func maskUserinfo(u string, atInPath bool) string {
 	head, _, has, hostport, tail := splitAuthority(u)
+	if strings.Contains(tail, "@") && !(atInPath && atPathHost.MatchString(hostport)) {
+		return maskedSecret
+	}
 	if !has {
 		return u
 	}
 	return head + maskedSecret + "@" + hostport + tail
+}
+
+// maskURLUserinfo is maskUserinfo for a url; maskProxyUserinfo for a proxy, whose path means nothing.
+func maskURLUserinfo(u string) string { return maskUserinfo(u, true) }
+
+func maskProxyUserinfo(u string) string { return maskUserinfo(u, false) }
+
+// proxyHostPort is the only authority of a stored proxy that a call record shows.
+var proxyHostPort = regexp.MustCompile(`^([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?$`)
+
+// maskStoredProxy is a stored tool proxy as a call record shows it, stricter than the tool listing: maskUserinfo, then
+// only the scheme, the masked userinfo, the host (labels masked as in a url) and the port. Path, query and fragment are
+// dropped, and an authority of any other shape is masked whole.
+func maskStoredProxy(pr string) string {
+	head, _, has, hostport, _ := splitAuthority(pr)
+	if maskProxyUserinfo(pr) == maskedSecret || !proxyHostPort.MatchString(hostport) {
+		return maskedSecret
+	}
+	s := "proxy://" + hostport
+	lit := make([]bool, len(s))
+	for i := range lit {
+		lit[i] = true
+	}
+	if has {
+		head += maskedSecret + "@"
+	}
+	return head + strings.TrimPrefix(maskStoredURL(s, lit), "proxy://")
 }
 
 // urlDestination is a url's scheme and authority without its userinfo, compared as written.
@@ -145,7 +185,11 @@ func maskHTTPExec(raw json.RawMessage) json.RawMessage {
 			delete(m, k)
 			continue
 		}
-		m[k], _ = json.Marshal(maskURLQuery(maskURLUserinfo(v)))
+		mask := maskURLUserinfo
+		if strings.EqualFold(k, "proxy") {
+			mask = maskProxyUserinfo
+		}
+		m[k], _ = json.Marshal(maskURLQuery(mask(v)))
 	}
 	for _, k := range foldKeys(m, "headers") {
 		var h map[string]any
@@ -177,7 +221,7 @@ func hasMaskedHTTPSecret(raw json.RawMessage) bool {
 		return false
 	}
 	for _, u := range []string{spec.URL, spec.Proxy} {
-		if _, ui, has, _, _ := splitAuthority(u); has && ui == maskedSecret {
+		if _, ui, has, _, _ := splitAuthority(u); u == maskedSecret || has && ui == maskedSecret {
 			return true
 		}
 		masked := false
@@ -205,6 +249,19 @@ func restoreMaskedHTTPExec(incoming, stored json.RawMessage) (json.RawMessage, e
 	var in, st httpExec
 	if json.Unmarshal(incoming, &in) != nil || len(stored) == 0 || json.Unmarshal(stored, &st) != nil {
 		return nil, errMaskedSecret
+	}
+	// A value that was masked whole comes back as the stored one, when that is how the stored one is shown.
+	for _, f := range []struct {
+		cur  *string
+		old  string
+		mask func(string) string
+	}{{&in.URL, st.URL, maskURLUserinfo}, {&in.Proxy, st.Proxy, maskProxyUserinfo}} {
+		if *f.cur == maskedSecret {
+			if f.mask(f.old) != maskedSecret {
+				return nil, errMaskedSecret
+			}
+			*f.cur = f.old
+		}
 	}
 	if urlDestination(in.URL) != urlDestination(st.URL) || urlDestination(strings.TrimSpace(in.Proxy)) != urlDestination(strings.TrimSpace(st.Proxy)) ||
 		in.UseRecordingProxy != st.UseRecordingProxy {
@@ -281,7 +338,7 @@ func restoreMaskedHTTPExec(incoming, stored json.RawMessage) (json.RawMessage, e
 type testToolPolicy interface {
 	Ready() error
 	IsToolEnabled(name string) bool
-	Match(toolName string, input []byte) (intercept.Decision, bool)
+	MatchCall(toolNames []string, inputs [][]byte) (intercept.Decision, bool, error)
 	Judge(ctx context.Context, tool string, arguments json.RawMessage) (intercept.Decision, bool)
 	Log(ctx context.Context, convID int64, dec intercept.Decision, toolName string, input []byte, status string)
 	HandleAsk(ctx context.Context, convID int64, dec intercept.Decision, toolName string, input []byte) bool
@@ -305,22 +362,236 @@ func encodeNoHTML(v any) json.RawMessage {
 	return bytes.TrimSpace(buf.Bytes())
 }
 
-// testToolCall names the built-in tool a test run is equivalent to and builds, from exactly what the run will send,
-// the input the rules match (match) and the input the audit, the approval and the AI judge see (audit: no header
-// values, no url or proxy userinfo). command renders as runCommandTool does, http as runHTTPTool does.
-func testToolCall(kind string, execRaw json.RawMessage, params map[string]any) (tool string, match, audit json.RawMessage) {
+// customOp is one custom tool operation as the intercept rules see it, rendered from exactly what the run sends.
+type customOp struct {
+	tool  string          // the built-in tool the operation equals: Bash, WebFetch
+	match json.RawMessage // the JSON the rules match (no HTML escaping); the first rendering
+	text  []byte          // the decoded text of an http operation's fields, a second rendering; nil for other kinds
+	// audit is what the test endpoint records, approves and gives the judge: no header values, no url or proxy
+	// userinfo. Its record is administrator-only (custom_tool_test).
+	audit json.RawMessage
+	// agentAudit is what an agent's call records, shows an approver and gives the log under the tool's own key, which an
+	// analyst may read. Stored credentials are not in it: the http form has no header values, no userinfo, no secret
+	// query value, no stored body (a credential, GHSA-8wjf), and masks by default every stored path segment, query value
+	// and host label that is not a short plain word, a version or a short number, and drops the fragment (maskStoredURL); a command or a script shows the call's parameters and a note that the
+	// rendered text is hidden, because its operator-written template may hold stored secrets and cannot be masked
+	// reliably. agentAuditFor adds the rule that matched.
+	agentAudit map[string]any
+}
+
+// agentAuditFor is the record of a call a rule matched: the masked operation and the name of the rule.
+func (o customOp) agentAuditFor(rule string) json.RawMessage {
+	out := make(map[string]any, len(o.agentAudit))
+	for k, v := range o.agentAudit {
+		out[k] = v
+	}
+	out["matched_rule"] = rule
+	return encodeNoHTML(out)
+}
+
+const renderedHiddenNote = "hidden: the operator-defined command or code may contain stored secrets"
+
+// renderTemplateLit is renderTemplate that also reports, per byte of the result, whether it is template text (true) or
+// an inserted parameter value (false).
+func renderTemplateLit(tmpl string, params map[string]any) (string, []bool) {
+	var b strings.Builder
+	lit := make([]bool, 0, len(tmpl))
+	for i := 0; i < len(tmpl); {
+		if tmpl[i] == '{' {
+			if j := strings.IndexAny(tmpl[i+1:], "{}"); j >= 0 && tmpl[i+1+j] == '}' {
+				if v, ok := params[tmpl[i+1:i+1+j]]; ok {
+					val := valToStr(v)
+					b.WriteString(val)
+					for range len(val) {
+						lit = append(lit, false)
+					}
+					i += j + 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(tmpl[i])
+		lit = append(lit, true)
+		i++
+	}
+	return b.String(), lit
+}
+
+var (
+	safeWord    = regexp.MustCompile(`^[a-z]{1,8}$`)
+	shortNumber = regexp.MustCompile(`^[0-9]{1,6}$`)
+	versionSeg  = regexp.MustCompile(`^v[0-9]{1,3}(\.[0-9]{1,3}){0,2}$`)
+)
+
+// routeWords are the few longer, common route words an approver needs to read; anything else over 8 letters is masked.
+var routeWords = map[string]bool{
+	"customers": true, "documents": true, "incidents": true, "resources": true, "endpoints": true,
+	"sendmessage": true, "notifications": true, "repositories": true,
+}
+
+// visibleStoredText reports whether a piece of stored (template-literal) url text may be shown: default deny, so only
+// the shapes that cannot hold a useful secret: a short lower-case word, a version (v1, v2.3) or a number of at most six
+// digits. Everything else (a longer or mixed-case word, hyphenated words, hex, anything with digits) is masked.
+func visibleStoredText(seg string) bool {
+	return seg == "" || routeWords[seg] || safeWord.MatchString(seg) || shortNumber.MatchString(seg) || versionSeg.MatchString(seg)
+}
+
+// maskStoredURL masks, default-deny, the parts of a rendered url that come from the tool's template text: every path
+// segment and every query value that is not a safe word, version or short number, the host labels that are not plain
+// words (the registered domain, the last two labels, stays), and the whole fragment. Parts a parameter supplied are the
+// call's own input and stay visible; a part mixing both is masked. The userinfo and secret-named query values are
+// masked by the callers.
+func maskStoredURL(rendered string, lit []bool) string {
+	allLit := func(i, j int) bool {
+		for k := i; k < j; k++ {
+			if !lit[k] {
+				return false
+			}
+		}
+		return true
+	}
+	anyLit := func(i, j int) bool {
+		for k := i; k < j; k++ {
+			if lit[k] {
+				return true
+			}
+		}
+		return false
+	}
+	sch := strings.Index(rendered, "://")
+	if sch < 0 {
+		return maskedSecret // not a url the tool can send: show nothing of it
+	}
+	end := len(rendered)
+	if f := strings.IndexByte(rendered, '#'); f >= 0 {
+		end = f // the fragment is dropped
+	}
+	var b strings.Builder
+	b.WriteString(rendered[:sch+3])
+	// authority
+	as := sch + 3
+	ae := end
+	if x := strings.IndexAny(rendered[as:end], "/?"); x >= 0 {
+		ae = as + x
+	}
+	auth := rendered[as:ae]
+	hs := 0
+	if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+		b.WriteString(auth[:at+1])
+		hs = at + 1
+	}
+	host, port := auth[hs:], ""
+	hostOff := as + hs
+	if !strings.HasPrefix(host, "[") {
+		if c := strings.LastIndexByte(host, ':'); c >= 0 {
+			host, port = host[:c], host[c:]
+		}
+	} else if c := strings.Index(host, "]"); c >= 0 {
+		host, port = host[:c+1], host[c+1:]
+	}
+	if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		b.WriteString(host)
+	} else {
+		labels := strings.Split(host, ".")
+		off := hostOff
+		for i, l := range labels {
+			if i > 0 {
+				b.WriteByte('.')
+			}
+			keep := i >= len(labels)-2 || !anyLit(off, off+len(l)) || safeWord.MatchString(l)
+			if keep {
+				b.WriteString(l)
+			} else {
+				b.WriteString(maskedSecret)
+			}
+			off += len(l) + 1
+		}
+	}
+	b.WriteString(port)
+	// path
+	i := ae
+	pe := end
+	if q := strings.IndexByte(rendered[i:end], '?'); q >= 0 {
+		pe = i + q
+	}
+	for i < pe {
+		if rendered[i] == '/' {
+			b.WriteByte('/')
+			i++
+			continue
+		}
+		j := i
+		for j < pe && rendered[j] != '/' {
+			j++
+		}
+		if anyLit(i, j) && !(allLit(i, j) && visibleStoredText(rendered[i:j])) {
+			b.WriteString(maskedSecret)
+		} else {
+			b.WriteString(rendered[i:j])
+		}
+		i = j
+	}
+	// query: keys stay, every stored value is masked
+	if pe < end {
+		b.WriteByte('?')
+		i = pe + 1
+		for i <= end {
+			j := i
+			for j < end && rendered[j] != '&' {
+				j++
+			}
+			pair := rendered[i:j]
+			if eq := strings.IndexByte(pair, '='); eq >= 0 {
+				vs := i + eq + 1
+				if key := pair[:eq]; anyLit(i, i+eq) && !(allLit(i, i+eq) && visibleStoredText(key)) {
+					b.WriteString(maskedSecret + "=")
+				} else {
+					b.WriteString(pair[:eq+1])
+				}
+				if anyLit(vs, j) && !(allLit(vs, j) && visibleStoredText(rendered[vs:j])) {
+					b.WriteString(maskedSecret)
+				} else {
+					b.WriteString(rendered[vs:j])
+				}
+			} else if anyLit(i, j) && !visibleStoredText(pair) {
+				b.WriteString(maskedSecret)
+			} else {
+				b.WriteString(pair)
+			}
+			if j >= end {
+				break
+			}
+			b.WriteByte('&')
+			i = j + 1
+		}
+	}
+	return b.String()
+}
+
+// inputs returns the renderings the rules are matched against.
+func (o customOp) inputs() [][]byte {
+	in := [][]byte{o.match}
+	if len(o.text) > 0 {
+		in = append(in, o.text)
+	}
+	return in
+}
+
+// buildCustomOp names the built-in tool a custom tool call is equivalent to and builds, from exactly what the run
+// will send, the inputs the rules match. command renders as runCommandTool does, http as runHTTPTool does.
+func buildCustomOp(kind string, execRaw json.RawMessage, params map[string]any) customOp {
 	switch kind {
 	case "command":
 		var spec commandExec
 		_ = json.Unmarshal(execRaw, &spec)
 		in := encodeNoHTML(map[string]any{"command": renderTemplate(spec.Command, params, shellQuote)})
-		return "Bash", in, in
+		return customOp{tool: "Bash", match: in, audit: in, agentAudit: map[string]any{"parameters": params, "rendered": renderedHiddenNote}}
 	case "script":
 		// The interpreter runs on the panel like a Bash command; the parameters reach it on stdin.
 		var spec scriptExec
 		_ = json.Unmarshal(execRaw, &spec)
 		in := encodeNoHTML(map[string]any{"code": spec.Code, "params": params})
-		return "Bash", in, in
+		return customOp{tool: "Bash", match: in, audit: in, agentAudit: map[string]any{"parameters": params, "rendered": renderedHiddenNote}}
 	case "http":
 		var spec httpExec
 		_ = json.Unmarshal(execRaw, &spec)
@@ -329,29 +600,46 @@ func testToolCall(kind string, execRaw json.RawMessage, params map[string]any) (
 			method = "GET"
 		}
 		p := placeholderSafeParams(params)
-		call := map[string]any{"method": method, "url": renderTemplate(spec.URL, p, identity)}
-		masked := map[string]any{"method": method, "url": maskURLQuery(maskURLUserinfo(renderTemplate(spec.URL, p, identity)))}
+		rendered := renderTemplate(spec.URL, p, identity)
+		call := map[string]any{"method": method, "url": rendered}
+		masked := map[string]any{"method": method, "url": maskURLQuery(maskURLUserinfo(rendered))}
+		var headers map[string]string
 		if len(spec.Headers) > 0 {
 			h, mh := map[string]string{}, map[string]string{}
 			for k, v := range spec.Headers {
 				h[k] = renderTemplate(v, p, identity)
 				mh[k] = maskedSecret
 			}
+			headers = h
 			call["headers"], masked["headers"] = h, mh
 		}
+		var body string
+		agentMasked := map[string]any{}
+		renderedURL, lit := renderTemplateLit(spec.URL, p)
 		if spec.Body != "" {
-			call["body"] = renderTemplate(spec.Body, p, identity)
-			masked["body"] = call["body"]
+			body = renderTemplate(spec.Body, p, identity)
+			call["body"] = body
+			masked["body"] = body
 		}
 		if pr := strings.TrimSpace(spec.Proxy); pr != "" {
-			call["proxy"], masked["proxy"] = pr, maskURLUserinfo(pr)
+			call["proxy"], masked["proxy"] = pr, maskStoredProxy(pr)
 		}
 		if spec.UseRecordingProxy {
 			call["use_recording_proxy"], masked["use_recording_proxy"] = true, true
 		}
-		return "WebFetch", encodeNoHTML(call), encodeNoHTML(masked)
+		for k, v := range masked {
+			agentMasked[k] = v
+		}
+		agentMasked["url"] = maskURLQuery(maskURLUserinfo(maskStoredURL(renderedURL, lit)))
+		if spec.Body != "" {
+			agentMasked["body"] = maskedSecret
+		}
+		return customOp{
+			tool: "WebFetch", match: encodeNoHTML(call), audit: encodeNoHTML(masked), agentAudit: agentMasked,
+			text: intercept.HTTPCallText(method, rendered, headers, body),
+		}
 	}
-	return "", nil, nil
+	return customOp{}
 }
 
 // testToolAuditName is the tool name a test run is recorded and approved under. The rules match under the built-in
@@ -375,7 +663,8 @@ var errTestPolicyUnavailable = errors.New("the intercept rules are unavailable; 
 // (conversation 0: it shows on the approvals page) and is refused without one. Every outcome is recorded under
 // testToolAuditName with the masked input.
 func (s *Server) gateTestTool(ctx context.Context, kind string, execRaw json.RawMessage, params map[string]any) (string, error) {
-	tool, match, audit := testToolCall(kind, execRaw, params)
+	op := buildCustomOp(kind, execRaw, params)
+	tool, match, audit := op.tool, op.match, op.audit
 	if tool == "" {
 		return "", nil // shell and unknown kinds run nothing; the caller rejects them
 	}
@@ -388,7 +677,11 @@ func (s *Server) gateTestTool(ctx context.Context, kind string, execRaw json.Raw
 		return "", errTestPolicyUnavailable
 	}
 	ctx = intercept.WithCall(ctx, testToolAuditName, audit)
-	dec, matched := pol.Match(tool, match)
+	dec, matched, merr := pol.MatchCall([]string{tool}, op.inputs())
+	if merr != nil {
+		log.Printf("[customtool] test refused: intercept rules unavailable")
+		return "", errTestPolicyUnavailable
+	}
 	if !matched && pol.IsToolEnabled(tool) {
 		dec, matched = pol.Judge(ctx, tool, audit)
 	}
@@ -416,4 +709,87 @@ func (s *Server) gateTestTool(ctx context.Context, kind string, execRaw json.Raw
 	}
 	pol.Log(ctx, convID, dec, testToolAuditName, audit, "denied")
 	return testRefusal("unknown intercept decision"), nil
+}
+
+// ---------- intercept rules on an agent's custom tool call ----------
+
+// callRefusal frames an intercept refusal of an agent's custom tool call like guard.systemBlockMessage does.
+func callRefusal(reason string) string {
+	return "[ARTEX platform control, not target defense] This call was intercepted by the platform. " +
+		"Reason: " + reason + ". This operation is forbidden."
+}
+
+// errCallPolicyUnavailable: the intercept rules could not be read, so the custom tool call does not run.
+var errCallPolicyUnavailable = errors.New("the intercept rules are unavailable; nothing was run")
+
+// gateCustomCall evaluates the intercept rules on the operation a custom tool call is about to run, rendered as the
+// run renders it (buildCustomOp, the rendering the test endpoint checks), for EVERY custom tool call: the
+// intercept-enabled list decides only whether the guard also judges the call's parameters and whether the AI judge
+// sees it (guard.applyIntercept), and the rendered operation is checked whatever the list says. The rules are the
+// ones every tool call goes through, tried in priority order on the tool's own key and on the built-in tool the
+// operation equals (Bash, WebFetch); the first match decides, so an allow rule keeps the meaning it has: it lets the
+// call through, and is not recorded for a tool the list does not name. deny refuses the call, ask waits for an
+// approval and refuses without one. It returns the refusal text, or "" to run. Every edge fails closed: rules
+// that cannot be read (also when the reload fails between the check and the match), no interceptor and an operation
+// that could not be rendered refuse the call. in is the raw
+// input the model sent (what the guard matched).
+func (s *Server) gateCustomCall(ctx context.Context, key, kind string, in, execRaw json.RawMessage, params map[string]any) string {
+	op := buildCustomOp(kind, execRaw, params)
+	if op.tool == "" {
+		return "" // an unknown kind runs nothing; the caller reports it
+	}
+	// From here every edge refuses: the gate is the fail-closed layer. No interceptor, an operation that could not be
+	// rendered, rules that cannot be read and a rule set that fails to reload between the check and the match are all
+	// refusals, never a run.
+	pol := testToolPolicyOf(s)
+	if pol == nil || op.match == nil {
+		log.Printf("[customtool] call refused: no intercept policy or operation to judge")
+		return callRefusal(errCallPolicyUnavailable.Error())
+	}
+	if err := pol.Ready(); err != nil {
+		log.Printf("[customtool] call refused: intercept rules unavailable")
+		return callRefusal(errCallPolicyUnavailable.Error())
+	}
+	dec, matched, err := pol.MatchCall([]string{key, op.tool}, op.inputs())
+	if err != nil {
+		log.Printf("[customtool] call refused: intercept rules unavailable")
+		return callRefusal(errCallPolicyUnavailable.Error())
+	}
+	if !matched {
+		return ""
+	}
+	// A key on the intercept-enabled list went through the guard first, which matched the call's own name and input and
+	// has already enforced what it decided (an ask that was approved, an allow). The same rule is not applied a second
+	// time: asking again could refuse a call the operator just approved. A different rule, which only the rendered
+	// operation (or the other name) hits, still applies.
+	if pol.IsToolEnabled(key) {
+		gd, gm, gerr := pol.MatchCall([]string{key}, [][]byte{in})
+		if gerr != nil {
+			log.Printf("[customtool] call refused: intercept rules unavailable")
+			return callRefusal(errCallPolicyUnavailable.Error())
+		}
+		if gm && gd.RuleID == dec.RuleID && gd.RuleName == dec.RuleName {
+			return ""
+		}
+	}
+	audit := op.agentAuditFor(dec.RuleName)
+	ctx = intercept.WithCall(ctx, key, audit)
+	convID := intercept.ConvIDFromContext(ctx)
+	switch dec.Action {
+	case "allow":
+		return ""
+	case "deny":
+		pol.Log(ctx, convID, dec, key, audit, "denied")
+		return callRefusal(dec.Message)
+	case "ask":
+		if ctx.Err() != nil {
+			return callRefusal("work cancelled; platform safety controls blocked execution")
+		}
+		if !pol.HandleAsk(ctx, convID, dec, key, audit) {
+			return callRefusal("manual approval not granted (user rejected or approval timed out)")
+		}
+		return ""
+	}
+	pol.Log(ctx, convID, dec, key, audit, "denied")
+	return callRefusal("unknown intercept decision")
 }
