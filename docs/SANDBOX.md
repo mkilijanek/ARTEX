@@ -353,6 +353,22 @@ line), and that record is not ported, so live company assets must not let the
 planner widen egress by itself. A task that needs a company's hosts needs explicit
 scope entries or allow rules. Porting the approval record is a follow-up.
 
+**The panel's database host is never reachable from a task**, on any port, even when a scope CIDR, domain or allow
+rule admits it (#1017 C1). The block rules of every task include it, built in: the DSN's hosts, and every address
+their names have resolved to since the server started (looked up at start and on each scope read). No UI lists these
+entries and no rule edit removes them. A refusal reads `"<destination>" is blocked by a block rule; a scope or allow
+entry does not override it`; for the database, a scope approval cannot help. When a database name gains a new address,
+the task's egress proxy is recreated on the next command and a running retest of the task is refused (start a new
+one). A name that has never resolved leaves every task scope unresolved (task egress is refused) and is logged at
+start. Not covered:
+
+- a database also reachable under an address or name the DSN does not give (a second interface, a load balancer,
+  another DNS view inside the egress proxy);
+- a DNS change during a running command: it, and any process it left in the worker, keeps the old proxy rules until
+  the next command.
+
+An external database must therefore use password or certificate authentication.
+
 ## Known limits
 
 - **One installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner adopts every

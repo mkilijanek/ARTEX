@@ -350,7 +350,7 @@ func (p *EgressPolicy) AllowedAddrs(host string, addrs []netip.Addr) ([]netip.Ad
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.WithZone("").Unmap()
-		if err := p.refuseAddr(addr); err != nil {
+		if err := p.refuseAddr(addr, host); err != nil {
 			return nil, err
 		}
 		if !p.ipInScopeCIDR(addr) {
@@ -364,7 +364,7 @@ func (p *EgressPolicy) AllowedAddrs(host string, addrs []netip.Addr) ([]netip.Ad
 	if len(addrs) == 0 {
 		return nil, nil
 	}
-	if err := p.deniedAddrs(addrs); err != nil {
+	if err := p.deniedAddrs(addrs, host); err != nil {
 		return nil, err
 	}
 	var out []netip.Addr
@@ -399,7 +399,7 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	// Literal IP target: allowed ONLY if explicitly in ARTEX_SCOPE_CIDRS.
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.Unmap()
-		if err := p.refuseAddr(addr); err != nil {
+		if err := p.refuseAddr(addr, host); err != nil {
 			return addr, err
 		}
 		if !p.ipInScopeCIDR(addr) {
@@ -417,7 +417,7 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	if err != nil || len(addrs) == 0 {
 		return netip.Addr{}, fmt.Errorf("egress denied: dns lookup failed for %q: %v", h, err)
 	}
-	if err := p.deniedAddrs(addrs); err != nil {
+	if err := p.deniedAddrs(addrs, host); err != nil {
 		return netip.Addr{}, err
 	}
 	for _, addr := range addrs {
@@ -512,7 +512,7 @@ func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
 	// Literal IP target: allowed ONLY if explicitly in ScopeCIDRs.
 	if addr, err := netip.ParseAddr(host); err == nil {
 		addr = addr.Unmap()
-		if err := p.refuseAddr(addr); err != nil {
+		if err := p.refuseAddr(addr, host); err != nil {
 			return err
 		}
 		if !p.ipInScopeCIDR(addr) {
@@ -527,7 +527,7 @@ func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("egress denied: dns lookup failed for %q: %v", host, err)
 	}
-	if err := p.refuseAny(addrs); err != nil {
+	if err := p.refuseAny(addrs, host); err != nil {
 		return err
 	}
 	for _, addr := range addrs {

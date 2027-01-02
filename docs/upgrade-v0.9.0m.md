@@ -317,6 +317,17 @@ proxy's handling of target certificates, are unchanged.
   address can be reached through an untrusted network), **rotate the proxy credentials**. This release does not check
   existing installations, and their exposure has not been measured.
 
+### 12. Tasks can no longer reach the panel's database host *(PENDING #1042; #1017 C1)*
+
+Task workers, finding retests and the `WebFetch` and `http` calls of a task are refused **every port** of every host
+in the database DSN, **even when the task's scope or an allow rule admits it**. Before, a scope CIDR or domain that
+covered an external database let a worker open it through the task's egress proxy.
+
+**Before upgrading:** if the database's address also serves a test target (any port), tasks can no longer reach it,
+also when it is a LAN address of the Docker host; move the database or the target. Loopback targets were already
+refused to `WebFetch` and `http`. A DSN host name must resolve from the server: until it has resolved once since
+start, task scopes stay unresolved and task egress is refused. A Unix-socket DSN is not affected.
+
 ## Security changes (no action needed unless noted)
 
 - **Global proxy credentials are never shown or logged** *(#842, GHSA-vh6w-8q8w-qc48)*. `GET /api/traffic` (any

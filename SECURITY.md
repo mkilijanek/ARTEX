@@ -81,6 +81,13 @@ vulnerability.
 These checks apply to **WebFetch and the custom http tool only**. Other ways an
 agent can reach the network are listed under "Known limits" below.
 
+The per-task egress scope (the worker's egress proxy, and the task's `WebFetch` and `http` calls) blocks every host
+of the database DSN on all ports, whatever the task's scope admits (#1017 C1; details in
+[docs/SANDBOX.md](docs/SANDBOX.md), "Egress scope"). This does not cover a database reachable under an address or name
+the DSN does not give. Nor does it cover the window after a DNS change of a database name: the new address is blocked
+only from the next scope read, and a running command, with any process it left in the worker, keeps the old rules.
+**External databases must use password or certificate authentication.**
+
 WebFetch is checked in every agent role (planner, worker, main agent, chat). It is
 always on; there is no flag to turn it off. The tool's name, schema and description
 are unchanged. Before any connection, the initial URL and every redirect hop (at most
