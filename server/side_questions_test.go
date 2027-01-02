@@ -421,8 +421,8 @@ func TestSideRejectsDeletedOrChangedCachedProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.m.pg.DeleteProfile(id) })
-	cfg, ok := f.s.loadProfileConfig(id)
-	if !ok {
+	cfg, _, err := f.s.loadProfileConfig(id)
+	if err != nil {
 		t.Fatal("profile unavailable")
 	}
 	f.s.provByProfile = map[int64]*provEntry{id: {prov: f.provider, cfg: cfg}}

@@ -111,7 +111,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.LLMProfileID != nil {
-		if _, ok := s.loadProfileConfig(*req.LLMProfileID); !ok {
+		if _, _, err := s.loadProfileConfig(*req.LLMProfileID); err != nil {
 			writeErr(w, 400, "The specified LLM profile does not exist or is not usable (no API key for the key-requiring formats)")
 			return
 		}
@@ -144,7 +144,7 @@ func (s *Server) pgUpdateConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.LLMProfileID != nil {
-		if _, ok := s.loadProfileConfig(*req.LLMProfileID); !ok {
+		if _, _, err := s.loadProfileConfig(*req.LLMProfileID); err != nil {
 			writeErr(w, 400, "The specified LLM profile does not exist or is not usable (no API key for the key-requiring formats)")
 			return
 		}
@@ -420,8 +420,8 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// conversation's chosen profile before falling back to the global config, so a
 	// conversation that picked a valid LLM is not rejected just because no global
 	// config is active.
-	if s.resolveChatAgent(c) == nil {
-		writeErr(w, 503, s.chatUnavailableReason())
+	if _, err := s.chatAgentFor(c); err != nil {
+		writeErr(w, 503, err.Error())
 		return
 	}
 
@@ -616,9 +616,12 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	// A trigger-created conversation acts only for the tasks that fired it, on every turn (GHSA-g669).
 	ctx = s.withConversationTaskScope(ctx, c)
 	// precedence: the conversation agent's own binding → this conversation's pin → global.
-	ca := s.resolveChatAgent(c)
-	if ca == nil {
-		finishReason = s.chatUnavailableReason()
+	ca, err := s.chatAgentFor(c)
+	if err != nil {
+		// Said in the transcript too: triggered and detection runs have no send precheck to report it.
+		finishReason = err.Error()
+		_, _ = s.m.pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
+			Summary: "(error: " + err.Error() + ")", Detail: err.Error()})
 		return
 	}
 	pg := s.m.pg
@@ -687,7 +690,12 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 // merging by task / all / none); parallel → run each fire in its own concurrent
 // conversation up to trigger_max_parallel. Distinct agents always run concurrently.
 func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
-	if s.m.pg == nil || s.chatAgentRef() == nil {
+	if s.m.pg == nil {
+		return
+	}
+	// Per agent, not the global engine: an agent bound to a usable profile runs while the global one is stopped.
+	if _, err := s.chatAgentFor(&db.Conversation{AgentKey: agentKey}); err != nil {
+		log.Printf("[trigger] agent %q not run: %v", agentKey, err)
 		return
 	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)

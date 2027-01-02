@@ -344,10 +344,32 @@ proxy's handling of target certificates, are unchanged.
   member, over that member's own route. Correct or clear the proxy to recover.
   The task LLM view shows such a profile as unavailable, and a task that depends on it is not started: this includes a
   task whose LLM chain is headed by it, which therefore does not move on to the next chain member.
-- **A failed read of the active LLM profile at start-up no longer falls back to the environment config** *(#842)*. The
-  global LLM engine stays idle, and the LLM page and `GET /api/llm` (`load_error`) say why, until a profile is saved or
-  activated or the server is restarted. An active profile that can be read but has no API key still falls back to the
-  environment config, which replaces its endpoint and proxy, as before.
+- **An explicitly chosen LLM profile never falls back to another endpoint, key or proxy** *(#1024)*. **Check before
+  upgrading:** the active profile, every profile an agent is bound to, and every profile pinned to a conversation or
+  task must have an API key (Ollama profiles run without one), and `detection_llm_profile_id`, if set, must name a
+  usable profile.
+  - **Active profile without a key, or one that cannot be read or initialised:** the global LLM engine stops, both at
+    start-up and when a profile or setting is saved or activated. The environment config is not used in its place and
+    the previous provider is not kept; before this release one of the two happened. The LLM page and `GET /api/llm`
+    (`load_error`) say why. Enter the key or activate another profile to recover. The environment config still serves
+    while no profile is active.
+  - **Failover pool off (default):** as above. **Pool on, with at least one other usable member:** a keyless active
+    profile stays selected and heads the chain as a member that refuses every call without sending anything; chat
+    turns and runs already going move on to the next member, over that member's own endpoint, key and proxy. As with
+    an unusable proxy, a task that depends on that profile is not started. **Pool on, no other usable member:** the
+    engine stops.
+  - **Agent binding, conversation or task pin:** a profile that is keyless or cannot be read is an error on that
+    agent, conversation or task. Before this release a bound agent or a pinned conversation silently ran on the task
+    chain, the active profile or the environment config. A failed read of the agent's binding is an error too. Only
+    with the pool **and** binding fall-back on does a keyless bound profile (or a conversation's pinned one) move on
+    to the chain; a task chain entry never does, and admission still treats the bound profile as unavailable.
+  - **Finding detection:** the engine takes `detection_llm_profile_id`, else the task's profile, else the active one,
+    and fails the run with `no_profile` when that one cannot be used, without trying the next. An agent-path start is
+    refused when the model route cannot be read, or when any proxy it can take (selected or active profile, running
+    engine, pool members) is the traffic recording proxy.
+  - **Connection test and model listing** for a stored profile send nothing when that profile cannot be read.
+  - **Rollback:** nothing is migrated and no stored value is changed; an older version applies its old fall-backs to
+    the same rows.
 - **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
   saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
   Otherwise the server still starts, logs an error, and refuses every request that depends on the proxy: captured

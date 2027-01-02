@@ -79,10 +79,7 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 			return taskLLMResolution{}, fmt.Errorf("load agent LLM profile: %w", err)
 		}
 		if p != nil {
-			resolved := s.resolutionFromProfile(p, "agent_binding")
-			if resolved.Available || resolved.Reason == reasonUnusableProxy {
-				return resolved, nil
-			}
+			return s.resolutionFromProfile(p, "agent_binding"), nil
 		}
 	}
 	state := t.llmStateSnapshot()
@@ -101,10 +98,7 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 		return taskLLMResolution{}, fmt.Errorf("load global LLM profile: %w", err)
 	}
 	if p != nil {
-		resolved := s.resolutionFromProfile(p, "global_profile")
-		if resolved.Available || resolved.Reason == reasonUnusableProxy {
-			return resolved, nil
-		}
+		return s.resolutionFromProfile(p, "global_profile"), nil
 	}
 	s.cfgMu.Lock()
 	on, name, cfg := s.llmOn, s.llmProf, s.llmCfg

@@ -114,8 +114,8 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if s.resolveChatAgent(&db.Conversation{AgentKey: a.Key}) == nil {
-		writeErr(w, 503, s.chatUnavailableReason())
+	if _, err := s.chatAgentFor(&db.Conversation{AgentKey: a.Key}); err != nil {
+		writeErr(w, 503, err.Error())
 		return
 	}
 	if s.ctx.Err() != nil {

@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 
@@ -30,21 +31,22 @@ func (s *Server) startDetectionAgent(w http.ResponseWriter, r *http.Request, fin
 		writeErr(w, 409, "the detection agent runs under a fixed tool profile and cannot use bound tools, skills or MCP servers; unbind: "+strings.Join(foreign, ", "))
 		return
 	}
-	if s.resolveChatAgent(&db.Conversation{AgentKey: a.Key}) == nil {
-		writeErr(w, 503, s.chatUnavailableReason())
+	if _, err := s.chatAgentFor(&db.Conversation{AgentKey: a.Key}); err != nil {
+		writeErr(w, 503, err.Error())
 		return
 	}
-	proxy := ""
-	if eff := s.effectiveProfileForAgent(a.Key, nil); eff != nil {
-		if cfg, ok := s.loadProfileConfig(*eff); ok {
-			proxy = cfg.Proxy
+	proxies, err := s.detectionLLMProxies(a.Key)
+	if err != nil {
+		// An unread route may be the recording proxy, which would record the key and the prompts: refuse.
+		log.Printf("[detect] the model route of agent %q could not be checked: %v", a.Key, err)
+		writeErr(w, 503, "the LLM route of the detection agent could not be checked; nothing was started")
+		return
+	}
+	for _, proxy := range proxies {
+		if proxyIsRecording(proxy, s.det.recordingProxy()) {
+			writeErr(w, 409, "the LLM profile routes through the traffic recording proxy and cannot be used for detection")
+			return
 		}
-	} else if p, _ := pg.ActiveProfile(); p != nil {
-		proxy = p.Proxy
-	}
-	if proxyIsRecording(proxy, s.det.recordingProxy()) {
-		writeErr(w, 409, "the LLM profile routes through the traffic recording proxy and cannot be used for detection")
-		return
 	}
 	if s.ctx.Err() != nil {
 		writeErr(w, 503, "server is shutting down")
@@ -76,4 +78,45 @@ func (s *Server) startDetectionAgent(w http.ResponseWriter, r *http.Request, fin
 		s.runConversation(c, db.DetectionInitialMessage(findingID, notes), busyKey)
 	}
 	writeJSON(w, code, run)
+}
+
+// detectionLLMProxies is every proxy a model call of agentKey's conversation can take: the selected profile's, or the
+// running engine's and the active profile's, plus the failover pool members' where the pool applies.
+func (s *Server) detectionLLMProxies(agentKey string) ([]string, error) {
+	eff, err := s.effectiveProfileForAgent(agentKey, nil)
+	if err != nil {
+		return nil, err
+	}
+	var proxies []string
+	pooled := s.m.LLMPoolEnabled()
+	if eff != nil {
+		// A profile without a key gets this far only with the binding fall-back, whose members are checked below.
+		cfg, _, err := s.loadProfileConfig(*eff)
+		if err != nil && !errors.Is(err, errLLMProfileNoKey) {
+			return nil, err
+		}
+		proxies = append(proxies, cfg.Proxy)
+		pooled = pooled && s.m.LLMPoolBindFallback()
+	} else {
+		p, err := s.m.pg.ActiveProfile()
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
+			proxies = append(proxies, p.Proxy)
+		}
+		if _, cfg, ok := s.globalProvider(); ok {
+			proxies = append(proxies, cfg.Proxy)
+		}
+	}
+	if pooled {
+		members, err := s.m.pg.PoolProfiles()
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range members {
+			proxies = append(proxies, p.Proxy)
+		}
+	}
+	return proxies, nil
 }

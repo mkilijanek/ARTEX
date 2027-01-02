@@ -391,7 +391,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if id != nil { // bind: validate the target profile
-			if _, ok := s.loadProfileConfig(*id); !ok {
+			if _, _, err := s.loadProfileConfig(*id); err != nil {
 				writeErr(w, 400, "the specified LLM profile does not exist or is invalid")
 				return
 			}
@@ -461,12 +461,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	// web search). Rebuild them even when no global profile is configured.
 	s.invalidateTaskAgents()
 	// rebuild the live agents so the new max_turns/run_seconds/binding apply without a restart.
-	s.cfgMu.Lock()
-	cfg, on := s.llmCfg, s.llmOn
-	s.cfgMu.Unlock()
-	if on {
-		_ = s.applyLLM(cfg)
-	}
+	_ = s.rebuildLLM()
 	resp := map[string]any{"ok": true}
 	if req.MaxTurns != nil {
 		resp["max_turns"] = *req.MaxTurns
@@ -2213,10 +2208,14 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var profileUA string
 	var stored *db.LLMProfile
 	if req.ProfileID != nil {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			stored = p
-			profileUA = strings.TrimSpace(p.UserAgent)
+		// Without the row the request would leave on another proxy than the profile's: refuse (#1024).
+		p, err := s.m.pg.ProfileByID(*req.ProfileID)
+		if err != nil || p == nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "the selected LLM profile could not be read; nothing was sent"})
+			return
 		}
+		stored = p
+		profileUA = strings.TrimSpace(p.UserAgent)
 	}
 	// The forms show stored proxies masked (GHSA-vh6w): the profile's, else the current LLM's.
 	storedProxy := ""

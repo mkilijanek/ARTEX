@@ -316,7 +316,7 @@ func TestLegacyLLMKeyBoundToEndpoint(t *testing.T) {
 	if p.APIKey != "" || p.APIKeyHint != "" {
 		t.Fatalf("stored key survived the endpoint change (base=%s format=%s)", p.BaseURL, p.Format)
 	}
-	if cfg, ok := s.loadLLMConfig(); !ok || cfg.APIKey != "" || cfg.BaseURL != other.URL+"/v1" {
+	if cfg, ok, _ := s.readActiveLLMConfig(); !ok || cfg.APIKey != "" || cfg.BaseURL != other.URL+"/v1" {
 		t.Fatalf("active config after switch: ok=%v base=%s keySet=%v", ok, cfg.BaseURL, cfg.APIKey != "")
 	}
 	// test endpoint, by profile id and with the new base typed into the form

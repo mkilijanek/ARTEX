@@ -316,7 +316,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			// LLM profile resolution: explicit id > inherit parent's pin > active(nil).
 			var pin *int64
 			if id := parseProfileID(a.LLMProfileID); id > 0 {
-				if _, ok := s.loadProfileConfig(id); !ok {
+				if _, _, err := s.loadProfileConfig(id); err != nil {
 					return actool.Errorf(fmt.Sprintf("LLM profile #%d not found or not usable (no API key for the key-requiring formats)", id)), nil
 				}
 				pin = &id

@@ -191,8 +191,8 @@ func (s *Server) sideProvider(model sidequestion.Model) (llm.Provider, error) {
 	var ok bool
 	if model.ProfileID > 0 {
 		// Validate the persisted reference even if a previous provider is cached.
-		current, exists := s.loadProfileConfig(model.ProfileID)
-		if !exists || sideModel(current, model.ProfileID, model.Name).Identity != model.Identity {
+		current, _, err := s.loadProfileConfig(model.ProfileID)
+		if err != nil || sideModel(current, model.ProfileID, model.Name).Identity != model.Identity {
 			return nil, errors.New("the model profile was deleted or changed; run the main Agent first to refresh the context")
 		}
 		p, cfg, ok = s.providerForProfile(model.ProfileID)
