@@ -241,6 +241,9 @@ type DeleteTaskResult struct {
 	FindingsDeleted   int64  `json:"findings_deleted"`
 	LLMRecordsDeleted int64  `json:"llm_records_deleted"`
 	CleanupWarning    string `json:"cleanup_warning,omitempty"`
+	// ToolStop is what the delete could confirm about the processes the task's tools left running (#940). It is set
+	// with ARTEX_SANDBOX=off only; no state claims that none is running.
+	ToolStop *ToolStop `json:"tool_stop,omitempty"`
 	// RetestWorkspacesKept counts the retest workspaces (tasks/retest-<id>) a files delete
 	// kept because the runner could not remove their sandboxes. The start sweep removes the
 	// sandboxes only; the workspaces stay on disk until removed by hand (docs/SANDBOX.md).

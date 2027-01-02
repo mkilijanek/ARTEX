@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,7 +53,11 @@ type Isolation struct {
 	on     bool
 	lab    bool // EnvAdminLab=1, read once at activation (deployment.go)
 	leases *Leases
-	logf   func(string, ...any)
+	killer Killer
+	// groupsUnmapped is set by CheckTaskGroups (C13): the task groups cannot exist in this user namespace, so a stop
+	// by group can never be confirmed (#940).
+	groupsUnmapped atomic.Bool
+	logf           func(string, ...any)
 
 	permsIn   PermsInput
 	permsSeen string // the problems of the last pass, to log a change only
@@ -257,7 +262,13 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 	if killer == nil {
 		killer = ProcKiller{Layout: l}
 	}
-	iso := &Isolation{layout: l, on: on, lab: labFromEnv(probe.Getenv, cfg.Logf), logf: cfg.Logf, pre: pre}
+	// The task mark is per tool environment, never the server's own: a value the operator left in the server's
+	// environment would mark every chain spawn as that task's (#940).
+	if os.Getenv(EnvToolTask) != "" {
+		cfg.Logf("[isolation] %s was set in the server's environment and is removed", EnvToolTask)
+	}
+	_ = os.Unsetenv(EnvToolTask)
+	iso := &Isolation{layout: l, on: on, lab: labFromEnv(probe.Getenv, cfg.Logf), logf: cfg.Logf, pre: pre, killer: killer}
 	iso.status, iso.view = ComputeStatus(pre, nil)
 	userLeft, userClear, userFailure := opt.OnLeftover, opt.OnClear, opt.OnFailure
 	opt.OnLeftover = func(n int) {
@@ -361,6 +372,7 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 		if c, bad := linkProtection(l.ProcRoot); bad {
 			failed = append(failed, c)
 		}
+
 		iso.mu.Lock()
 		iso.failed = append(iso.failed, failed...)
 		iso.recompute()
@@ -744,3 +756,83 @@ func (k ProcKiller) KillAll(ctx context.Context) error {
 func (k ProcKiller) Left(context.Context) (int, error) {
 	return CountToolProcesses(k.Layout.ProcRoot, ToolUID)
 }
+
+// killTaskTimeout bounds one KillTask: the helper's grace period and kill rounds, plus the start of the chain.
+var killTaskTimeout = 15 * time.Second
+
+// ErrTaskProcessesLeft is a per-task kill that ended with processes of the task still running.
+var ErrTaskProcessesLeft = errors.New("processes of the task are still running after the kill")
+
+// TaskKiller is the part of a Killer that ends the processes of one task (#940). ProcKiller has it.
+type TaskKiller interface {
+	KillTask(ctx context.Context, key string) error
+}
+
+// KillTask runs `__astool -- artex __killtask <gid>` for the task key (a task id, or "retest-<id>"). The helper is
+// started without a task mark, so it is not one of the processes it ends. Exit 3 is ErrTaskProcessesLeft; any other
+// failure, or running out of killTaskTimeout, is an error: nothing is known then, and the caller reports it.
+func (k ProcKiller) KillTask(ctx context.Context, key string) error {
+	gid, err := TaskGID(key)
+	if err != nil {
+		return err
+	}
+	tctx, cancel := context.WithTimeout(ctx, killTaskTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, k.Layout.Artex, CmdAstool, "--", k.Layout.Artex, CmdKilltask, strconv.FormatUint(uint64(gid), 10))
+	cmd.Env = withoutEnv(os.Environ(), EnvToolTask)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	if cerr := tctx.Err(); cerr != nil {
+		return fmt.Errorf("kill the processes of task %s: not finished in %s: %w", key, killTaskTimeout, cerr)
+	}
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &ee) && ee.ExitCode() == 3:
+		return fmt.Errorf("task %s: %w (%s)", key, ErrTaskProcessesLeft, firstLine(string(out)))
+	}
+	return fmt.Errorf("kill the processes of task %s: %w (%s)", key, err, firstLine(string(out)))
+}
+
+// withoutEnv drops every entry named name from environ.
+func withoutEnv(environ []string, name string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		if !strings.HasPrefix(kv, name+"=") {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// KillTask ends the processes of one task's tools through the drop chain (#940). It needs isolation on: without it
+// tools carry no group, see KillUnisolatedTask.
+func (i *Isolation) KillTask(ctx context.Context, key string) error {
+	if !i.On() {
+		return errors.New("tool isolation is off: tool processes carry no task group")
+	}
+	k, ok := i.killer.(TaskKiller)
+	if !ok {
+		return errors.New("the configured killer cannot end the processes of one task")
+	}
+	return k.KillTask(ctx, key)
+}
+
+// CheckTaskGroups runs check C13 (#940). The server calls it when ARTEX_SANDBOX=off, the only mode whose Pause and
+// Stop use the per-task groups; with the runner sandbox required the groups are not used and a host that does not
+// map them is not degraded for it.
+func (i *Isolation) CheckTaskGroups() {
+	if !i.On() {
+		return
+	}
+	if c, bad := taskGroupsMapped(i.layout.ProcRoot); bad {
+		i.groupsUnmapped.Store(true)
+		i.setCheck(c)
+		i.logf("[isolation] %s: %s", c.ID, c.Detail)
+	}
+}
+
+// TaskGroupsUnmapped reports that check C13 failed: the task groups cannot be mapped here, so no stop of a task's
+// tool processes by group can be confirmed (#940).
+func (i *Isolation) TaskGroupsUnmapped() bool { return i != nil && i.groupsUnmapped.Load() }

@@ -40,6 +40,13 @@ func newActEnv(t *testing.T) *actEnv {
 			t.Fatal(err)
 		}
 	}
+	// the user namespace of a rootful container maps every group (C13)
+	if err := os.MkdirAll(filepath.Join(l.ProcRoot, "self"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.ProcRoot, "self", "gid_map"), []byte("         0          0 4294967295\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	e := &actEnv{probe: goodProbe(), killer: &fakeKiller{}, out: goodOutput}
 	e.probe.l = &l
 	e.cfg = Config{

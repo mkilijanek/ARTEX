@@ -183,7 +183,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &committed) {
 			// PostgreSQL is already gone. Complete runtime teardown and return the
 			// auditable counts together with the post-commit cleanup warning.
-			s.engine.StopTask(id)
+			result.ToolStop = s.stopDeletedTask(r, id)
 			s.taskAgentMu.Lock()
 			delete(s.taskAgents, id)
 			s.taskAgentMu.Unlock()
@@ -197,7 +197,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	// Manager has removed the task from the registry, so no new API operation can
 	// resolve it. Now stop and join every task-owned Engine goroutine and clear its
 	// lifecycle maps before releasing the delete barrier.
-	s.engine.StopTask(id)
+	result.ToolStop = s.stopDeletedTask(r, id)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, id)
 	s.taskAgentMu.Unlock()
@@ -2502,4 +2502,20 @@ func templateFields(t *template.Template) []string {
 		walk(t.Tree.Root)
 	}
 	return out
+}
+
+// stopDeletedTask stops a task that a delete removed, audits the outcome of its tool processes (#940) and returns it
+// for the response.
+func (s *Server) stopDeletedTask(r *http.Request, id string) *ToolStop {
+	stop := s.engine.StopTask(id)
+	s.auditToolStop(operatorSubject(r), "delete", id, stop)
+	return deleteToolStop(stop)
+}
+
+// deleteToolStop is the outcome a delete or pause response carries: none when the runner sandbox (required mode) owns the stop.
+func deleteToolStop(s ToolStop) *ToolStop {
+	if s.State == StopNotApplicable {
+		return nil
+	}
+	return &s
 }

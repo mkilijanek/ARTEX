@@ -7,9 +7,11 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 const maxBatchControlIDs = 100
@@ -19,6 +21,10 @@ type taskControlResult struct {
 	Paused bool   `json:"paused"`
 	Queued bool   `json:"queued"`
 	Status string `json:"status"`
+	// ToolStop is set for a pause with ARTEX_SANDBOX=off: what the kill found of the processes the task's tools left
+	// running (#940). Paused is true either way (the task will not continue); neither none_found nor not_confirmed
+	// claims that no process is running.
+	ToolStop *ToolStop `json:"tool_stop,omitempty"`
 }
 
 type intentControlResult struct {
@@ -67,6 +73,8 @@ type batchControlItem struct {
 	Status string `json:"status,omitempty"`
 	Queued bool   `json:"queued,omitempty"`
 	Error  string `json:"error,omitempty"`
+	// ToolStop is taskControlResult.ToolStop of a pause.
+	ToolStop *ToolStop `json:"tool_stop,omitempty"`
 }
 
 func (s *Server) resumeAdmissionMode(t *Task) string {
@@ -101,7 +109,11 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	switch action {
 	case "pause":
 		s.concMu.Lock()
-		defer s.concMu.Unlock()
+		// With ARTEX_SANDBOX=off the kill takes seconds: the barrier and the persisted pause happen under the lock,
+		// the kill after it. A resume in between settles the kill before it admits anything (holdForAdmission).
+		unlock := sync.OnceFunc(s.concMu.Unlock)
+		defer unlock()
+		off := s.engine.sandboxMode == sandbox.ModeOff
 		current, exists := s.m.Task(t.ID)
 		if !exists || current != t || s.engine.IsDeleting(t.ID) {
 			return out, fmt.Errorf("task is being deleted, control unavailable")
@@ -115,15 +127,38 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			return out, fmt.Errorf("cannot pause a task in a terminal state")
 		}
 		if lifecycle.Paused {
-			return out, fmt.Errorf("task is already paused")
+			if !off {
+				return out, fmt.Errorf("task is already paused")
+			}
+			// ARTEX_SANDBOX=off: a stop may not have been confirmed, so a second pause runs the kill again (#940).
+			// The pause itself is already persisted; nothing else changes.
+			if pauseCause == nil {
+				pauseCause = agent.AbortPausedByUser
+			}
+			n := s.engine.pauseKillLater(t.ID, pauseCause)
+			unlock()
+			out.Paused, out.Status, out.ToolStop = true, "paused", deleteToolStop(s.engine.runKill(t.ID, n, true))
+			log.Printf("[task] #%s already paused, ran the tool process kill again", t.ID)
+			return out, nil
 		}
 		wasQueued := lifecycle.Queued
 		wasEnginePaused := s.engine.IsPaused(t.ID)
 		if pauseCause == nil {
 			pauseCause = agent.AbortPausedByUser
 		}
-		s.engine.Pause(t.ID, pauseCause)
+		stop, owed := ToolStop{State: StopNotApplicable}, uint64(0)
+		if off {
+			owed = s.engine.pauseKillLater(t.ID, pauseCause)
+		} else {
+			stop = s.engine.Pause(t.ID, pauseCause)
+		}
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
+			if off {
+				// The kill is not dropped with the failed save: it runs while the barrier is still up, is recorded on the
+				// task, and its outcome goes back with the error (#940).
+				out.ToolStop = deleteToolStop(s.engine.runKill(t.ID, owed, true))
+				err = fmt.Errorf("the pause was not saved: %w. %s", err, out.ToolStop.summary())
+			}
 			if !wasEnginePaused && !wasQueued {
 				s.engine.Resume(t)
 			}
@@ -133,8 +168,12 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		// after the persistent pause commits, so a failed control request is fully
 		// compensated and does not lose an otherwise valid conversation turn.
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
-		out.Paused, out.Status = true, "paused"
 		go s.reconcileConcurrency()
+		if off {
+			unlock()
+			stop = s.engine.runKill(t.ID, owed, true)
+		}
+		out.Paused, out.Status, out.ToolStop = true, "paused", deleteToolStop(stop)
 	case "resume":
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
@@ -262,27 +301,39 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("task_ids count must be 1-%d", maxBatchControlIDs))
 		return
 	}
-	items := make([]batchControlItem, 0, len(taskIDs))
-	for _, parsed := range taskIDs {
+	items := make([]batchControlItem, len(taskIDs))
+	control := func(i int) {
+		parsed := taskIDs[i]
 		item := batchControlItem{ID: parsed.id}
+		defer func() { items[i] = item }()
 		if !parsed.valid {
 			item.Error = "bad task id"
-			items = append(items, item)
-			continue
+			return
 		}
 		t, ok := s.m.Task(parsed.id)
 		if !ok {
 			item.Error = "task not found"
-			items = append(items, item)
-			continue
+			return
 		}
 		result, err := s.applyTaskControl(t, req.Action)
 		if err != nil {
-			item.Error = err.Error()
+			item.Error, item.ToolStop = err.Error(), result.ToolStop
 		} else {
-			item.OK, item.Status, item.Queued = true, result.Status, result.Queued
+			item.OK, item.Status, item.Queued, item.ToolStop = true, result.Status, result.Queued, result.ToolStop
 		}
-		items = append(items, item)
 	}
+	// A pause with ARTEX_SANDBOX=off spends seconds in each task's kill, outside concMu: run several at once. Resume
+	// stays serial, in request order, because it admits into the FIFO; so does required mode.
+	limit := 1
+	if req.Action == "pause" && s.engine.sandboxMode == sandbox.ModeOff {
+		limit = stopKillParallelism
+	}
+	forEachBounded(len(taskIDs), limit, control, func(i int) {
+		items[i] = batchControlItem{ID: taskIDs[i].id, Error: "internal error while controlling the task; see the server log"}
+		if req.Action == "pause" && s.engine.sandboxMode == sandbox.ModeOff {
+			stop := s.engine.reportKillPanic(taskIDs[i].id)
+			items[i].ToolStop = &stop
+		}
+	})
 	writeJSON(w, 200, map[string]any{"items": items})
 }

@@ -230,7 +230,14 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		log.Printf("[task-archive] task %s: %s", taskID, warning)
 		_ = s.m.pg.AppendTaskArchiveWarning(job.ID, warning)
 	}
-	s.engine.StopTask(taskID)
+	// The archive runs in a worker: the outcome goes on the job, which the archive API returns, and into the audit
+	// log (#940). The task's activity is already compacted, so nothing is written there.
+	if stop := s.engine.StopTask(taskID); stop.State != StopNotApplicable {
+		s.auditToolStop("archive-worker", "archive", taskID, stop)
+		if err := s.m.pg.AppendTaskArchiveWarning(job.ID, stop.summary()+" ["+string(stop.State)+"]"); err != nil {
+			log.Printf("[task-archive] task %s: record the tool stop %s: %v", taskID, stop.State, err)
+		}
+	}
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, taskID)
 	s.taskAgentMu.Unlock()

@@ -18,6 +18,8 @@ func runStage(name string, args []string) (code int, ok bool) {
 		return runToolenv(args), true
 	case sandbox.CmdKillall:
 		return runKillall(args), true
+	case sandbox.CmdKilltask:
+		return runKilltask(args), true
 	case sandbox.CmdToolfs:
 		return runToolfs(args), true
 	case sandbox.CmdMigrateWorkspaces:

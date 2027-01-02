@@ -206,6 +206,7 @@ func run() int {
 		}
 	} else {
 		server.LogSandboxOffBanner()
+		iso.CheckTaskGroups() // C13: Pause and Stop in off mode end a task's processes by its group (#940)
 	}
 
 	options := []server.Option{server.WithControlPlane(*addr, *proxy), server.WithEnvLLM(envLLM, envLLMOK)}

@@ -367,10 +367,15 @@ func (s *Server) toolPauseTask() actool.CoreTool {
 			if t == nil {
 				return actool.Errorf("task not found: " + a.TaskID), nil
 			}
-			if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByOrchestrator); err != nil {
+			res, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByOrchestrator)
+			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return actool.Text("task paused: " + a.TaskID), nil
+			reply := "task paused: " + a.TaskID
+			if res.ToolStop != nil {
+				reply += ". " + res.ToolStop.summary()
+			}
+			return actool.Text(reply), nil
 		})
 }
 
