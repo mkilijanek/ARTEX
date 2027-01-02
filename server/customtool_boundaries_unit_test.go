@@ -55,7 +55,7 @@ func (p *stubPolicy) MatchCall(tools []string, inputs [][]byte) (intercept.Decis
 	for sub, action := range p.rules {
 		for _, in := range inputs {
 			if strings.Contains(string(in), sub) {
-				return intercept.Decision{Action: action, Message: "stub rule " + sub, RuleName: "stub:" + sub}, true, nil
+				return intercept.Decision{Action: action, Message: "stub rule " + sub, RuleName: "stub:" + sub, RuleID: 1}, true, nil
 			}
 		}
 	}

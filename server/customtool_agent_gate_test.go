@@ -281,3 +281,55 @@ func TestAgentHTTPCallMethodOverrideIsIntercepted(t *testing.T) {
 		}
 	})
 }
+
+// gateRule adds an intercept rule for one test.
+func gateRule(t *testing.T, s *Server, pg *db.DB, action, pattern string, priority int) {
+	t.Helper()
+	r, err := pg.CreateInterceptRule(uniq("ctg-"+action), "tool_input", "regex", pattern, action, "", priority, true, true, 1, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.m.interceptor.Invalidate()
+	t.Cleanup(func() {
+		_ = pg.DeleteInterceptRule(r.ID)
+		s.m.interceptor.Invalidate()
+	})
+}
+
+// A fail-closed decision on the call's own input is not the one on the rendered command, although both carry no
+// rule id and the same name: an approval of the first does not run the second. The key is a shell name, so the
+// guard's view is decoded too.
+func TestAgentCustomCallFailClosedDecisionIsNeverAlreadyEnforced(t *testing.T) {
+	s, pg := agentGateServer(t)
+	gateRule(t, s, pg, "ask", `ZZ_NEVER_ZZ`, 1000001)
+	gateRule(t, s, pg, "deny", `\bcurl\b`, 1000000)
+	in := json.RawMessage(`{"command":"$X"}`)
+	gd, gm := s.m.interceptor.Match("shell_open", in)
+	if !gm || gd.RuleID != 0 || gd.Action != "ask" || !s.m.interceptor.IsToolEnabled("shell_open") {
+		t.Fatalf("the guard's view is not a fail-closed ask, so the test proves nothing: %+v %v", gd, gm)
+	}
+	exec := json.RawMessage(`{"command":"curl http://t.invalid/a; $TOOL"}`)
+	if got := s.gateCustomCall(context.Background(), "shell_open", "command", in, exec, map[string]any{"command": "$X"}); got == "" {
+		t.Fatal("the rendered command ran on the approval of the call's own input")
+	}
+}
+
+// The gate decodes a command template like Bash: an unquoted $OPTS of a program a rule restricts is refused,
+// although the rule's text is not in the template; a literal command is not.
+func TestAgentCustomCommandTemplateIsDecoded(t *testing.T) {
+	s, pg := agentGateServer(t)
+	gateRule(t, s, pg, "deny", `ctgzz\s+-x`, 1000000)
+	call := func(command string) string {
+		exec, err := json.Marshal(map[string]string{"command": command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.gateCustomCall(context.Background(), "ctg_tool", "command", json.RawMessage(`{}`), exec, map[string]any{})
+	}
+	if got := call(`ctgzz $OPTS ./a`); !strings.Contains(got, "expanded outside quotes") {
+		t.Errorf("unquoted $OPTS: refusal %q", got)
+	}
+	if got := call(`ctgzz -v ./a`); got != "" {
+		t.Errorf("literal command refused: %q", got)
+	}
+}

@@ -471,3 +471,6 @@ The text carries, as method lines, the method override forms of common framework
 or `_method` key of a JSON object body, so the built-in DELETE rule matches them. An override that is encoded
 otherwise (XML, multipart, nested JSON) or that only the origin defines is not seen by a rule; do not rely on the
 DELETE rule alone where an origin honours such overrides.
+
+An agent's call of a `command` custom tool is now decoded like `Bash`, so some templates that used to run are refused
+or ask for approval.

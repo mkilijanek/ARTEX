@@ -768,7 +768,9 @@ func (s *Server) gateCustomCall(ctx context.Context, key, kind string, in, execR
 			log.Printf("[customtool] call refused: intercept rules unavailable")
 			return callRefusal(errCallPolicyUnavailable.Error())
 		}
-		if gm && gd.RuleID == dec.RuleID && gd.RuleName == dec.RuleName {
+		// A fail-closed decision is no rule (RuleID 0, one name for all): two of them may come from different rules
+		// and inputs, so it never counts as already enforced.
+		if gm && dec.RuleID != 0 && gd.RuleID == dec.RuleID && gd.RuleName == dec.RuleName {
 			return ""
 		}
 	}
