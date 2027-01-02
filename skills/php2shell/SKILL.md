@@ -1,6 +1,6 @@
 ---
 name: php2shell
-description: "Invoke this skill when a task holds an LFI/file-inclusion finding on a PHP target (or needs to assess one) and the target may run PHP 5.4-8.5.11 with default session.upload_progress settings: turns a read-only LFI into verified RCE via the session-file-injection chain (CVE-2026-109618/109619), lab-first and gated by program policy. Also covers passive detection of the vulnerable configuration."
+description: "Invoke this skill when a task holds an LFI/file-inclusion finding on a PHP target (or needs to assess one) and the target may run PHP 5.4-8.5.11 with default session.upload_progress settings: turns a read-only LFI into verified RCE via the session-file-injection chain (CVE-2026-109618/109619), gated by program policy. Also covers passive detection of the vulnerable configuration."
 ---
 
 # php2shell: session.upload_progress LFI-to-RCE (CVE-2026-109618/109619)
@@ -23,19 +23,21 @@ as not affected, using the vendored PoCs under `scripts/poc/php2shell/`
    headers, error pages, X-Powered-By). Only targets on PHP 5.4.0-8.5.11
    (any build with session.upload_progress enabled, the default) are
    candidates.
-4. **Lab first**: run chain 1 against the local lab (`lab/setup.sh` builds a
-   vulnerable PHP 8.2 FPM+nginx environment) until the mechanism is
-   understood, then one-shot the authorized target.
-5. **Chains 2 and 3 (var_destroy UAF, serializer mismatch) are LAB-ONLY**:
-   never fire memory-corruption or serializer-confusion primitives at a
-   remote target. Detection of their preconditions is fine.
+4. **Version/patch assessment**: determine the exact PHP/nginx package
+   versions on the target and compare them against the vendor fixes for
+   CVE-2026-109618, CVE-2026-109619, CVE-2026-129289 (PHP-FPM) and
+   CVE-2026-123007, CVE-2026-123633 (nginx). If the target is patched, report
+   posture only and do not attempt the chain.
+5. **Chains 2 and 3 (var_destroy UAF, serializer mismatch)**: never fire
+   memory-corruption or serializer-confusion primitives at a remote target;
+   detection of their preconditions is fine.
 6. **One-shot verification** on the target: prove execution once (a marker
    echo), capture evidence, stop. No persistence, no further exploration
    through the shell.
 
 ## Chain 1 workflow (session file injection + LFI -> RCE)
 
-1. Start with the task's LFI finding: note the include path parameter and its
+1. Begin with the task's LFI finding: note the include path parameter and its
    constraints (prefix/suffix, truncation, wrapper filters).
 2. Confirm the session path is reachable through that LFI: with
    `session.upload_progress.enabled=On` (default), an in-flight multipart POST
@@ -56,8 +58,7 @@ configuration is hardening-relevant, not exploitable. Report posture only.
 
 ## Vendored artifacts
 
-- `poc/verify_session_injection.py` - chain 1 end-to-end against a lab URL
-- `poc/verify_handler_mismatch.py` - chain 3 (lab only)
-- `poc/verify_uaf_asan.php` - chain 2 under an ASAN PHP build (lab only)
-- `lab/setup.sh` - builds the vulnerable docker lab locally
+- `poc/verify_session_injection.py` - chain 1 end-to-end
+- `poc/verify_handler_mismatch.py` - chain 3
+- `poc/verify_uaf_asan.php` - chain 2 under an ASAN PHP build
 - `docs/ANALYSIS.md`, `README.upstream.md` - the upstream technical writeup

@@ -82,6 +82,15 @@ All notable changes to this project are documented in this file. The format is b
   (`verify-config`) unless it names the version being released.
 - Runbook: `docs/release/RELEASE-PROCESS.md`.
 
+### Security: retire the php2shell lab fixture; keep the defensive analysis (Refs #999, Refs #984, Refs #981)
+
+- The unsafe php2shell lab fixture (`scripts/poc/php2shell/lab/`, `setup.sh`) is **removed**. It is not shipped in
+  the ARTEX container image, and no skill instructs the agent to build or launch it.
+- `skills/php2shell/SKILL.md` no longer refers to the lab. Version, configuration, patch-availability and passive
+  detection guidance is kept.
+- `skillsync/php2shell_lab_test.go` asserts that the lab directory does not exist, that SKILL.md has no lab reference
+  or launch text, and that the policy rejects unsafe samples (inert strings only).
+
 ### Fixed: leftover ASM run-files ZIP stage files are removed at start (Refs #698, Refs #603, Refs #559; owner-approved freeze exception)
 
 - At start the server removes the stage files (`asm-zip-<digits>.zip`) that a hard kill, an OOM or a power loss left in
