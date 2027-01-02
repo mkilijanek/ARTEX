@@ -355,7 +355,8 @@ scope entries or allow rules. Porting the approval record is a follow-up.
 
 **The panel's database host is never reachable from a task**, on any port, even when a scope CIDR, domain or allow
 rule admits it (#1017 C1): the DSN's hosts, and every address their names have resolved to since the server started,
-are block entries of every task scope. A database also reachable under an address or name the DSN does not give (a
+are block entries of every task scope. When such a name gains a new address, the task's egress proxy is recreated on
+the next command and a running retest of the task is refused (start a new one). A database also reachable under an address or name the DSN does not give (a
 second interface, a load balancer, another DNS view inside the proxy) is not covered, so keep password or certificate
 authentication on an external database.
 
