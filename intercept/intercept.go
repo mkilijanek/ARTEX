@@ -293,7 +293,7 @@ func (i *Interceptor) loadLocked() error {
 		names = nil
 		i.enabledAll = true
 	}
-	m := make(map[string]bool, len(names)+len(custom))
+	m := make(map[string]bool, len(names))
 	for _, n := range names {
 		m[n] = true
 	}
@@ -681,7 +681,7 @@ func (i *Interceptor) MatchCall(toolNames []string, inputs [][]byte) (Decision, 
 
 // decodeCall decodes every rendering as every name of the call would run it (see decodeShell).
 func decodeCall(toolNames []string, inputs [][]byte) []*shellForms {
-	out := make([]*shellForms, 0, len(toolNames)*len(inputs))
+	out := make([]*shellForms, 0, len(inputs))
 	for _, n := range toolNames {
 		for _, in := range inputs {
 			out = append(out, decodeShell(n, in))

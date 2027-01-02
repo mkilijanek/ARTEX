@@ -2340,8 +2340,7 @@ func resolveAlts(words []word, b *budget) ([][]word, error) {
 					if b.spend((len(w)+len(a))*chSize+len(ws)*24) != nil {
 						return false
 					}
-					nw := make(word, 0, len(w)+len(a))
-					nw = append(nw, w[:j]...)
+					nw := append(word{}, w[:j]...)
 					nw = append(nw, a...)
 					nw = append(nw, w[j+1:]...)
 					next := append(append(append([]word(nil), ws[:i]...), nw), ws[i+1:]...)
@@ -2466,8 +2465,7 @@ func braceExpand(w word, n int, b *budget) ([]word, error) {
 			if err := b.spend(need*2*chSize + 96); err != nil {
 				return append(out, w), err
 			}
-			nw := make(word, 0, need)
-			nw = append(nw, w[:i]...)
+			nw := append(word{}, w[:i]...)
 			nw = append(nw, a...)
 			nw = append(nw, w[end+1:]...)
 			sub, err := braceExpand(nw, n+len(out), b)
