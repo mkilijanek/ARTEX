@@ -492,7 +492,7 @@ proxy's handling of target certificates, are unchanged.
   stored values stay as they are, and a historical row stored as `unknown` with no rule and a `[model]` reason is
   read as `model`; listing, filtering and archive restore use the same expression. The classification is a label
   only and plays no part in authorization. Migration `5026` stays the last migration of this release.
-- **Unreadable AI judge settings fail closed** *(PENDING #NNN at `<head>`; #1038)*. Before this release a failed database read
+- **Unreadable AI judge settings fail closed** *(PENDING #1043 at `d29f6131`)*. Before this release a failed database read
   could switch the judge off or make it allow without a verdict. Now:
   - `llm_judge_enabled` cannot be read, or holds something other than `true`/`1` or `false`/`0` (any letter case):
     the judge counts as enabled, so the call is sent to the judge model even if the operator meant it to be off.
