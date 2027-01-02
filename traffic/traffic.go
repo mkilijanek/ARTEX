@@ -5,7 +5,10 @@
 // Authorization or Cookie), target HTTP only. Hop-by-hop headers are not
 // forwarded to the target; the stored request head is the observed request
 // with only proxy-authentication material (Proxy-Authorization,
-// Proxy-Authentication-Info) removed (see hopheaders.go and httphead, #656).
+// Proxy-Authentication-Info) removed (see hopheaders.go and httphead, #656),
+// and the configured headers of an HTTP custom tool replaced by a marker
+// (redact.go). Each exchange records the task it was captured for, and agents
+// read only their own task's exchanges (task_scope.go).
 package traffic
 
 import (
@@ -29,6 +32,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -199,6 +203,18 @@ type Traffic struct {
 	// stopping() treats as "not closing".
 	closed    chan struct{}
 	closeOnce sync.Once
+	// taskKey authenticates task attribution markers (task_scope.go). Random
+	// per Open and never stored, so a marker is valid for this process only.
+	taskKey []byte
+	// connTask maps a client connection (ClientConn.Id) whose CONNECT carried a
+	// valid marker to its task, for the requests inside its tunnel.
+	connTask sync.Map
+	// readScope names the task an agent read acts for (SetReadScope).
+	readScope atomic.Pointer[TaskScope]
+	// protected holds request header values never to be stored (redact.go).
+	protected protectedHeaders
+	// calls maps a custom-tool call id to its protection (BeginToolCall).
+	calls sync.Map
 	// pass is the set of hostnames explicitly marked for transparent,
 	// unrecorded tunneling (no expiry; nothing in the server sets it today).
 	// Each tunneled connection is counted and logged (passthrough.go).
@@ -252,7 +268,11 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{})}
+	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), taskKey: make([]byte, 32)}
+	if _, err := rand.Read(t.taskKey); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
@@ -357,6 +377,9 @@ func (t *Traffic) initIndex() error {
 		log.Printf("[traffic] index database does not have incremental vacuum enabled (auto_vacuum=%d): deleting traffic will not shrink index.sqlite; run one storage compaction to convert it", mode)
 	}
 	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
+		return err
+	}
+	if err := ensureExchangeTaskID(ctx, conn); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
@@ -533,7 +556,8 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 		f.UseSeparateClient = true // GHSA-q37j: never on another host's connection (separate_client.go)
 	}
 	if f.Request != nil && f.Request.Header != nil {
-		s.observed.Store(f.Id, observedHeaders(f.Request))
+		// The task is read before the strip removes Proxy-Authorization.
+		s.observed.Store(f.Id, observedFlow{header: observedHeaders(f.Request), mark: s.t.flowTask(f)})
 		go func() {
 			<-f.Done()
 			s.observed.Delete(f.Id)
@@ -542,19 +566,35 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	}
 }
 
-// takeObserved returns and forgets the observed headers of f, or nil.
-func (s *sink) takeObserved(f *mproxy.Flow) http.Header {
+// observedFlow is what Requestheaders keeps for record(): the observed
+// headers and the task the request is recorded for (0 = none).
+type observedFlow struct {
+	header http.Header
+	mark   mark
+}
+
+// takeObserved returns and forgets the observed headers and task of f.
+func (s *sink) takeObserved(f *mproxy.Flow) (http.Header, mark) {
 	if v, ok := s.observed.LoadAndDelete(f.Id); ok {
-		return v.(http.Header)
+		o := v.(observedFlow)
+		return o.header, o.mark
 	}
-	return nil
+	return nil, mark{}
+}
+
+// ClientDisconnected forgets the connection's task attribution.
+func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
+	if c != nil {
+		s.t.connTask.Delete(c.Id)
+	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
 	}
-	s.t.recordObserved(f, s.takeObserved(f))
+	h, m := s.takeObserved(f)
+	s.t.recordMarked(f, h, m)
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -566,13 +606,52 @@ func (s *sink) RequestError(f *mproxy.Flow, err error) { s.t.maybePassthrough(f,
 // record persists one exchange entirely in SQLite: metadata, bodies and the
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
-func (t *Traffic) record(f *mproxy.Flow) { t.recordObserved(f, nil) }
+func (t *Traffic) record(f *mproxy.Flow) { t.recordObserved(f, nil, 0) }
 
 // recordObserved is record with the client's request header map as it arrived
 // (sink.observed), already filtered by the evidence policy; nil when no
 // Requestheaders hook ran, in which case f.Request.Header is used and filtered
-// the same way.
-func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header) {
+// the same way. taskID is the task the exchange is attributed to (0 = none).
+func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header, taskID int64) {
+	t.recordMarked(f, observed, mark{task: taskID})
+}
+
+// recordMarked is recordObserved for the task and custom-tool call a connection's
+// marker names (task_scope.go, redact.go).
+func (t *Traffic) recordMarked(f *mproxy.Flow, observed http.Header, m mark) {
+	taskID := m.task
+	if t.dropForMaintenance() {
+		return
+	}
+	// Redaction runs before the write lock: a custom-tool response is decoded and scanned,
+	// and the target decides how much work that is. It uses only this flow and the call.
+	ct := f.Response.Header.Get("Content-Type")
+	if observed == nil {
+		observed = observedHeaders(f.Request)
+	}
+	t.redactProtected(observed) // custom-tool secrets (ProtectRequestHeaders)
+	// A custom-tool call's secrets are removed from what is stored and indexed, before any
+	// of it is written: the URL, the request line and headers, and the bodies (blob store
+	// and full-text index included). Nothing is decided after this point.
+	ru, reqBody, respBody := f.Request.URL, f.Request.Body, f.Response.Body
+	respHeader := f.Response.Header
+	if m.call != "" {
+		// The slot is held until the exchange is written: the decoded bodies live that
+		// long. Nothing that holds the write lock waits for a slot.
+		release, ok := redactionSlot()
+		defer release()
+		var x recordedExchange
+		if p := t.callProtection(m.call); ok {
+			redactionStarted()
+			x = p.redactExchange(ru, observed, respHeader,
+				f.Request.Header.Get("Content-Type"), strings.Join(f.Request.Header.Values("Content-Encoding"), ","), reqBody, respBody)
+		} else {
+			log.Printf("[traffic] too many exchanges being redacted: keeping only the metadata of one from %s", f.Request.URL.Hostname())
+			x = p.redactMetadata(ru, observed, respHeader, len(reqBody), len(respBody))
+		}
+		ru, observed, respHeader, reqBody, respBody, ct = x.url, x.reqHead, x.respHead, x.reqBody, x.respBody, x.contentType
+	}
+	// Maintenance may have begun meanwhile.
 	if t.dropForMaintenance() {
 		return
 	}
@@ -582,20 +661,16 @@ func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header) {
 	defer t.wmu.Unlock()
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
-	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	now := exchangeClock()
-
-	ct := f.Response.Header.Get("Content-Type")
-	url := f.Request.URL.String()
-	if observed == nil {
-		observed = observedHeaders(f.Request)
-	}
-	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request, observed)))
-	respHead := sanitizeResponseHead(fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header)))
+	respHeaderText := headerLines(respHeader)
+	url := ru.String()
+	tmpl := db.TemplatePath(ru.EscapedPath())
+	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, ru.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request, observed)))
+	respHead := sanitizeResponseHead(fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, respHeaderText))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
-	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	respB := t.spill(f.Response.Body, ct)
+	reqB := t.spill(reqBody, f.Request.Header.Get("Content-Type"))
+	respB := t.spill(respBody, ct)
 
 	tx, err := t.db.Begin()
 	if err != nil {
@@ -612,10 +687,10 @@ func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header) {
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get). A plain
 	// INSERT: an existing exchange is never replaced (GHSA-j734, newExchangeID).
-	res, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
+	res, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body))
+		len(f.Request.Body), len(f.Response.Body), taskID)
 	if err != nil {
 		log.Printf("[traffic] failed to record %s (writing index): %v", url, err)
 		return
@@ -657,6 +732,10 @@ VALUES(?,?,?,?,?,?,?)`,
 		log.Printf("[traffic] failed to record %s (committing): %v", url, err)
 	}
 }
+
+// redactionStarted runs before a marked exchange is redacted. Tests use it to hold a
+// redaction open and check that it does not hold the write lock.
+var redactionStarted = func() {}
 
 // exchangeClock is the time an exchange is recorded at (its ts and the second
 // of its id). Tests pin it to issue ids inside one second deterministically.
@@ -747,13 +826,13 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
 	if err := os.MkdirAll(blobDir, 0o755); err != nil {
 		log.Printf("[traffic] failed to create blob directory: %v", err)
-		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+		return storedBody{inline: incompletePreview(body), index: indexText()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
-	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
+	if !t.holdsBlob(h, int64(len(body))) {
 		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
 			log.Printf("[traffic] failed to write blob %s: %v", h, err)
-			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+			return storedBody{inline: incompletePreview(body), index: indexText()}
 		}
 	}
 	sb := storedBody{hash: h, index: indexText()}
@@ -763,6 +842,34 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		sb.inline = []byte(binaryTag(contentType, body))
 	}
 	return sb
+}
+
+// holdsBlob reports whether the blob stored under hash is the whole size-byte body. A write
+// that failed can leave only its beginning under that name; it must be written again, not
+// referenced.
+func (t *Traffic) holdsBlob(hash string, size int64) bool {
+	f, n, err := t.Blob(hash)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if n != size {
+		return false
+	}
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err != nil {
+		return false
+	}
+	return hex.EncodeToString(sum.Sum(nil)) == hash
+}
+
+// bodyIncomplete ends the preview of a body the blob store could not take. Evidence
+// refuses such a body (ReadEvidence): its lengths alone cannot tell, since redaction and
+// decoding change them.
+const bodyIncomplete = "\n[body incomplete: ARTEX could not store it; this is only its beginning]"
+
+func incompletePreview(body []byte) []byte {
+	return append(slices.Clone(clipBytes(body, blobPreview)), bodyIncomplete...)
 }
 
 // binaryTypes are content-type prefixes whose bodies are never worth indexing or
@@ -2333,6 +2440,12 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 // substring. Default page size is intentionally small (3) to keep tool results
 // lightweight and capped at 10; page is 0-based (page*limit offset).
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+	return t.queryTask(nil, host, contains, bodyContains, page, limit)
+}
+
+// queryTask is query restricted to the exchanges recorded for tasks; nil is the
+// unscoped internal path. Agent tools always pass their call's tasks.
+func (t *Traffic) queryTask(tasks []int64, host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
 	if limit <= 0 {
 		limit = 3
 	}
@@ -2344,6 +2457,11 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	}
 	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
 	args := []any{}
+	if tasks != nil {
+		cond, ids := taskIn("task_id", tasks)
+		q += ` AND task_id>0 AND ` + cond
+		args = append(args, ids...)
+	}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
 		if err != nil {
@@ -2460,7 +2578,11 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			tasks, err := t.toolTasks(ctx)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			var a struct {
 				Host, Contains string
 				BodyContains   string `json:"body_contains"`
@@ -2471,7 +2593,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if strings.TrimSpace(a.Host) == "" {
 				return actool.Errorf("host is a required parameter: specify a bare host, host:port, or full URL to avoid a full-database scan."), nil
 			}
-			rows, err := t.query(a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
+			rows, err := t.queryTask(tasks, a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -2505,9 +2627,16 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			tasks, err := t.toolTasks(ctx)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			var a struct{ ID string }
 			_ = json.Unmarshal(in, &a)
+			if err := t.exchangeInTask(a.ID, tasks); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			req, resp, err := t.Get(a.ID)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -2530,13 +2659,20 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			tasks, err := t.toolTasks(ctx)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			var a struct {
 				Hash   string
 				Offset int64
 				Length int64
 			}
 			_ = json.Unmarshal(in, &a)
+			if err := t.blobInTask(a.Hash, tasks); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			if a.Length <= 0 || a.Length > maxBlobRead {
 				a.Length = maxBlobRead
 			}

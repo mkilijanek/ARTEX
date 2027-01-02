@@ -31,6 +31,11 @@ type ExternalExchange struct {
 // indistinguishable from proxy-captured ones on the Traffic page and in
 // full-text search.
 func (t *Traffic) RecordExternal(e ExternalExchange) error {
+	return t.recordExternal(e, 0)
+}
+
+// recordExternal is RecordExternal attributed to taskID (0 = none).
+func (t *Traffic) recordExternal(e ExternalExchange, taskID int64) error {
 	u, err := url.Parse(e.URL)
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("invalid url %q", e.URL)
@@ -61,7 +66,7 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 
 	now := exchangeClock()
 
-	if err := t.insertExchange(now, host, method, db.TemplatePath(u.EscapedPath()), u.String(), status, respCT, len(e.RequestBody), len(e.ResponseBody), reqHead, reqB, respHead, respB); err != nil {
+	if err := t.insertExchange(now, taskID, host, method, db.TemplatePath(u.EscapedPath()), u.String(), status, respCT, len(e.RequestBody), len(e.ResponseBody), reqHead, reqB, respHead, respB); err != nil {
 		log.Printf("[traffic] failed to ingest %s: %v", u.String(), err)
 		return err
 	}
@@ -71,7 +76,7 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 // insertExchange writes the index row, the body row, blob references and the
 // FTS entry inside one transaction. record() and RecordExternal share it so
 // both capture paths stay byte-identical in storage layout.
-func (t *Traffic) insertExchange(now time.Time, host, method, urlTemplate, rawURL string, status int, contentType string, reqLen, respLen int, reqHead string, reqB storedBody, respHead string, respB storedBody) error {
+func (t *Traffic) insertExchange(now time.Time, taskID int64, host, method, urlTemplate, rawURL string, status int, contentType string, reqLen, respLen int, reqHead string, reqB storedBody, respHead string, respB storedBody) error {
 	tx, err := t.db.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)
@@ -83,9 +88,9 @@ func (t *Traffic) insertExchange(now time.Time, host, method, urlTemplate, rawUR
 	if err != nil {
 		return fmt.Errorf("choosing an id: %w", err)
 	}
-	res, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		id, now.Unix(), host, method, urlTemplate, rawURL, status, contentType, reqLen, respLen)
+	res, err := tx.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`,
+		id, now.Unix(), host, method, urlTemplate, rawURL, status, contentType, reqLen, respLen, taskID)
 	if err != nil {
 		return fmt.Errorf("writing index: %w", err)
 	}

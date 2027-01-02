@@ -445,6 +445,50 @@ proxy's handling of target certificates, are unchanged.
   stored values stay as they are, and a historical row stored as `unknown` with no rule and a `[model]` reason is
   read as `model`; listing, filtering and archive restore use the same expression. The classification is a label
   only and plays no part in authorization. Migration `5026` stays the last migration of this release.
+- **Recorded traffic belongs to a task** *(#842, GHSA-g4mw-cg56-22h8 / CVE-2026-162817, GHSA-j734-qc49-62qv)*. The
+  agent tools `traffic_search`, `traffic_get` and `traffic_blob` read the whole traffic store, and evidence binding
+  accepted any exchange id, so an agent of one task could read another task's exchanges, including the configured
+  headers of HTTP custom tools sent through the recording proxy. Each exchange now records the task it was captured
+  for, and an agent acting for a task reads and binds only that task's exchanges. **Action / behaviour change:**
+  - What a task's WebFetch and HTTP custom tools record is attributed to that task. Exchanges that no task can be
+    shown to own are not visible to any agent: everything recorded before the upgrade, the shared browser MCP,
+    asset enrichment probes, chat conversations, and traffic recorded after a rollback to v0.8.9m. The Traffic page
+    still shows all of them.
+  - An agent tool call that acts for no task (a chat conversation) gets an error from the traffic tools.
+  - The configured headers of an HTTP custom tool with `use_recording_proxy` (except `Accept*`, `Content-Type`,
+    `Content-Length`, `Host`, `User-Agent`) are stored as `[REDACTED by ARTEX: custom tool secret]`.
+  - **Secrets in the URL and the body of such a call are removed before they are stored or indexed.** The call is
+    marked on its recording-proxy connection (redirect hops included; the marker never reaches the target or the
+    store), and for its exchanges the recorder replaces: URL userinfo, the value of every query parameter whose name
+    is a credential name (the list the chat bridge masking uses, `chatbridge.IsSecretName`: password, passwd, token,
+    secret, api key, authorization, ...), the same in URLs inside headers (`Referer`, `Location`, ...; their fragment
+    is dropped), the value of those names in a form or JSON request body, the `Authorization` header `net/http` derives
+    from userinfo, and the registered secret values (configured header values, the userinfo password, the stored
+    credentials of every task the run acts for, retests and trigger conversations included). A compressed response
+    (`gzip`, `deflate`, `br`, `zstd`) is decoded before it is searched and, if it holds a secret, stored decoded.
+    A request body of another content type is not stored. The wire is unchanged: the target receives exactly what
+    the tool sent, and the tool gets the response unchanged. A call the recorder cannot mark is refused
+    (`RECORDER_UNAVAILABLE`), never sent unprotected.
+  - **When a secret cannot be removed safely, the exchange keeps only safe metadata**: method, host, status, sizes,
+    content type, and the path if it holds no secret; no query, no other headers, no bodies. That happens when a
+    registered secret shorter than 8 characters occurs in the URL or a body, when a secret is still readable after
+    replacement (looked for after undoing percent, JSON, HTML and UTF-16 escaping), or when a response cannot be
+    decoded (unknown or damaged coding, more than 2 content codings, more than 16 MiB decoded over all layers,
+    more than 2 seconds of decoding, UTF-16/32). At most 4 exchanges are decoded and searched at once; one that
+    gets no turn within 2 seconds also keeps only metadata. **Trade-off:** this over-drops on
+    purpose. A short credential or configured header value that is also a common string (`admin`, `1`) empties every
+    recorded exchange of the call that contains it; use credentials and header values of 8 characters or more where
+    the recorded evidence matters. Transformations other than the ones listed (base64, hashes, ...) are not detected.
+  - **Not covered:** exchanges that are not a custom-tool call (the agent's own WebFetch, shell tools through the
+    proxy, browser MCP) are recorded as before, so a password an agent tries against a target stays evidence;
+    response bodies of custom-tool calls are redacted only for registered secret values; rows stored before the
+    upgrade are not rewritten (no migration); the stored credentials of a task are registered only for its custom-tool calls.
+  - Storage: `exchanges.task_id` is added to the server's own traffic index (`data/traffic/_index/index.sqlite`) at
+    start, in place; it is not a PostgreSQL migration. v0.8.9m ignores the column, so a rollback keeps working, and
+    rows it writes stay unattributed. Task archives carry the attribution; older archives restore unattributed.
+  - An exchange id that repeats (a restart inside one second) no longer replaces the stored exchange, and full-text
+    index rows of deleted exchanges left by earlier versions are removed at the first start (measured: about 45 ms
+    per 100k rows).
 
 ## Other fixes in scope
 

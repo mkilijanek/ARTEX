@@ -109,7 +109,7 @@ func TestOtherUpstream(t *testing.T) {
 			cc.ServerConn = &mproxy.ServerConn{Address: c.upstream}
 		}
 		f := &mproxy.Flow{Request: &mproxy.Request{Method: c.method, URL: u, Header: http.Header{}}, ConnContext: cc}
-		(&sink{}).Requestheaders(f)
+		(&sink{t: &Traffic{}}).Requestheaders(f)
 		if f.UseSeparateClient != c.want {
 			t.Errorf("%s: UseSeparateClient = %v, want %v", c.name, f.UseSeparateClient, c.want)
 		}

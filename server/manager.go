@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -461,6 +462,9 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 			if err := tr.PublishCA(filepath.Join(dir, "public")); err != nil {
 				log.Printf("[traffic] the CA certificate could not be published for tools: %v", err)
 			}
+			// Agent reads act for the task of their run, or of the finding
+			// that triggered them (GHSA-g4mw-cg56-22h8).
+			tr.SetReadScope(trafficReadTask)
 			m.traffic = tr
 			applyRecorderUpstream(tr, gp)
 			// Direct dials stay refused until the server installs the control-plane
@@ -856,6 +860,60 @@ func (m *Manager) ProxyAddr() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.globalProxy
+}
+
+// TaskProxyAddr is ProxyAddr for the in-process tools of taskID: with capture on
+// it carries the task's attribution marker, so what they record is visible to
+// that task's agents (traffic.TaskProxyAddr). It holds a credential of this
+// process and must not be logged or shown to a model.
+func (m *Manager) TaskProxyAddr(taskID int64) string {
+	if m.traffic != nil && m.TrafficEnabled() {
+		return m.traffic.TaskProxyAddr(taskID)
+	}
+	return m.ProxyAddr()
+}
+
+// BeginToolCall registers a custom-tool call of taskID with the traffic recorder, which
+// then removes the call's secrets from what it stores and indexes (traffic.BeginToolCall).
+// marked is false when capture is off: nothing is recorded, so there is nothing to
+// protect. With marked true, addr is the proxy address the call must use; it is "" when
+// the recorder could not mark the call, which the caller must treat as a refusal.
+// addr holds a credential of this process and must not be logged or shown to a model.
+func (m *Manager) BeginToolCall(taskID int64, c traffic.ToolCall) (addr string, end func(), marked bool) {
+	if m.traffic != nil && m.TrafficEnabled() {
+		addr, end = m.traffic.BeginToolCall(taskID, c)
+		return addr, end, true
+	}
+	return "", func() {}, false
+}
+
+// isRecorderProxy reports whether proxyStr (a proxy URL, with or without a marker) is the
+// address of the traffic recorder.
+func (m *Manager) isRecorderProxy(proxyStr string) bool {
+	if m == nil || m.traffic == nil {
+		return false
+	}
+	norm := func(raw string) string {
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		return strings.ToLower(u.Host)
+	}
+	a, b := norm(proxyStr), norm(m.traffic.ProxyAddr())
+	return a != "" && a == b
+}
+
+// trafficReadTask names the tasks an agent read of the traffic store acts for: the
+// caller task scope of the run (delegateCallerTasks: its own task, a retest's, or
+// the tasks recorded for a trigger-created conversation, on every turn of it).
+// A scoped run with no task reads nothing; an unscoped one (operator
+// conversation) is refused by the agent tools and reads evidence like the panel.
+func trafficReadTask(ctx context.Context) ([]int64, bool) {
+	return delegateCallerTasks(ctx)
 }
 
 // ToolProxyAddr returns the proxy address tool processes get, as ProxyAddr but never the operator's
