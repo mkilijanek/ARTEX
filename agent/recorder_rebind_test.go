@@ -4,6 +4,7 @@ import (
 	"context"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"io/fs"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -235,7 +237,7 @@ func TestRecorderNameRefusalHasNoSwitch(t *testing.T) {
 			t.Errorf("recorder_rebind.go reads %s", banned)
 		}
 	}
-	writes := map[string]int{}
+	writes := map[string][]string{} // file -> the expressions assigned to the flag
 	fset := token.NewFileSet()
 	err = filepath.WalkDir("..", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -257,14 +259,15 @@ func TestRecorderNameRefusalHasNoSwitch(t *testing.T) {
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch v := n.(type) {
 			case *ast.AssignStmt:
-				for _, l := range v.Lhs {
+				for i, l := range v.Lhs {
 					if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == "RecorderUpstreamRemote" {
-						writes[filepath.ToSlash(path)]++
+						rhs := v.Rhs[min(i, len(v.Rhs)-1)]
+						writes[filepath.ToSlash(path)] = append(writes[filepath.ToSlash(path)], exprSource(fset, rhs))
 					}
 				}
 			case *ast.KeyValueExpr:
 				if id, ok := v.Key.(*ast.Ident); ok && id.Name == "RecorderUpstreamRemote" {
-					writes[filepath.ToSlash(path)]++
+					writes[filepath.ToSlash(path)] = append(writes[filepath.ToSlash(path)], exprSource(fset, v.Value))
 				}
 			}
 			return true
@@ -274,7 +277,19 @@ func TestRecorderNameRefusalHasNoSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(writes) != 2 || writes["../server/target_policy.go"] != 1 || writes["recorder_rebind.go"]+writes["../agent/recorder_rebind.go"] != 1 {
-		t.Fatalf("writers of RecorderUpstreamRemote: %v", writes)
+	want := map[string][]string{
+		"../server/target_policy.go":  {"agent.GlobalProxyRemote(context.Background(), cp, m.GlobalProxy())"},
+		"../agent/recorder_rebind.go": {"false"},
 	}
+	if !reflect.DeepEqual(writes, want) {
+		t.Fatalf("writers of RecorderUpstreamRemote: %q", writes)
+	}
+}
+
+func exprSource(fset *token.FileSet, e ast.Expr) string {
+	var b strings.Builder
+	if err := printer.Fprint(&b, fset, e); err != nil {
+		return err.Error()
+	}
+	return b.String()
 }

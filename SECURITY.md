@@ -231,7 +231,8 @@ These are not fixed, and the destination checks above do not cover them:
 - **Proxied requests.** Through any proxy (the default in-process recording proxy,
   a per-tool proxy, a global or environment proxy) the addresses are checked only
   when the check runs. The proxy resolves the name again, so DNS rebinding and
-  IP allow-rule pinning are not enforced on that path. Through a global or
+  IP allow-rule pinning are not enforced on that path (for the recording proxy see the
+  next item). Through a global or
   environment proxy, a name that does not resolve locally gets name checks only.
 - **Loopback through the recording proxy (restricted, Q-RECORDER-REBIND, #559).** The
   recorder resolves a name again and checks the address it dials against the control-plane

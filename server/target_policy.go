@@ -26,6 +26,10 @@ func (s *Server) registerTargetPolicy() {
 	s.registerTargetPolicyLocked()
 }
 
+// applyGlobalProxy stores and applies a new global proxy; tests wrap it to observe the moment
+// the recorder switches upstream.
+var applyGlobalProxy = (*Manager).SetGlobalProxy
+
 // setGlobalProxy applies a new global proxy and registers the policy that matches it. The
 // recorder switches upstream before the new policy exists, so its verified-remote state is
 // withdrawn first; the lock keeps another registration from restoring it in between.
@@ -34,7 +38,7 @@ func (s *Server) setGlobalProxy(raw string, apply bool) (err error) {
 	defer s.tpRegMu.Unlock()
 	if apply {
 		agent.DistrustGlobalProxy()
-		err = s.m.SetGlobalProxy(raw)
+		err = applyGlobalProxy(s.m, raw)
 	}
 	s.registerTargetPolicyLocked() // the direct retry follows the proxy even if a later step failed
 	return err

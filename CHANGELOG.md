@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
-### Security: panel tools refuse loopback and their own subnets at their destination check (the recorder's dial is not covered); the proxy never reaches the Docker host's gateways; scope changes bind the next request (follow-ups to GHSA-x658, GHSA-2356; Refs #842 #559 #900 #901 #937)
+### Security: panel tools refuse loopback and their own subnets at their destination check (the recorder path takes no host name without a remote global proxy); the proxy never reaches the Docker host's gateways; scope changes bind the next request (follow-ups to GHSA-x658, GHSA-2356; Refs #842 #559 #900 #901 #937)
 
 - **Panel loopback.** The destination check of WebFetch and the custom http tools, and their direct dials, refuse
   loopback, the subnet of every address on the panel's interfaces (their gateways included), 0.0.0.0/8, link-local,
@@ -24,7 +24,8 @@ All notable changes to this project are documented in this file. The format is b
   are still fetched and recorded; nothing is recorded less and nothing bypasses the recorder; shell and browser
   traffic is unchanged. No setting turns this off. Not covered: a remote global proxy that can route back to the
   panel's host or subnets, a proxy name that later resolves to a local address, task IP allow rules at the
-  recorder's dial, and a global proxy changed between the tool's check and the dial. The origin-ticket design is
+  recorder's dial, a global proxy changed between the tool's check and the dial, and the panel's asset
+  auto-completion probes, which also use the recorder without this check. The origin-ticket design is
   deferred to before v1.0.0.
 - **Docker host gateways.** Before it creates a task's egress proxy the runner lists the Docker networks and adds the
   gateway address of each (the host's own address on that bridge, where published ports and host services answer) to

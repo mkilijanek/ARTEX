@@ -110,6 +110,14 @@ func rebindChat() context.Context {
 	return agent.WithRunInfo(context.Background(), agent.RunInfo{SessionID: "conv-rebind"})
 }
 
+func rebindTask() context.Context {
+	return agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 7})
+}
+
+func rebindRetest() context.Context {
+	return agent.WithRulesTaskID(rebindChat(), 7)
+}
+
 func runRecorded(t *testing.T, s *Server, ctx context.Context, rawURL string) (string, bool) {
 	t.Helper()
 	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": rawURL, "use_recording_proxy": true})
@@ -143,9 +151,11 @@ func TestRecorderPathRefusesNamesFollowingTheSettings(t *testing.T) {
 	refused := func(when string) {
 		t.Helper()
 		before := len(rec.seen())
-		out, isErr := runRecorded(t, s, rebindChat(), name)
-		if !isErr || !strings.Contains(out, "TARGET_RECORDER_NAME") {
-			t.Errorf("%s: custom tool: want TARGET_RECORDER_NAME, got %s", when, out)
+		for mode, ctx := range map[string]context.Context{"chat": rebindChat(), "task": rebindTask(), "retest": rebindRetest()} {
+			out, isErr := runRecorded(t, s, ctx, name)
+			if !isErr || !strings.Contains(out, "TARGET_RECORDER_NAME") {
+				t.Errorf("%s: custom tool (%s): want TARGET_RECORDER_NAME, got %s", when, mode, out)
+			}
 		}
 		if err := checkAt(recorder, name); err == nil || !strings.Contains(err.Error(), "TARGET_RECORDER_NAME") {
 			t.Errorf("%s: WebFetch guard: want TARGET_RECORDER_NAME, got %v", when, err)
