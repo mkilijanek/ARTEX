@@ -355,6 +355,100 @@ scope entries or allow rules. Porting the approval record is a follow-up.
 
 ## Known limits
 
+- **Intercept command rules are a guard against accidents and naive obfuscation, not a security boundary.** The
+  deny and ask rules on `Bash`, `shell_*` and `Monitor` commands are matched against the command text and against
+  forms decoded from it (quoting, brace expansion, wrappers, values assigned or derivable in the command itself,
+  though not every assignment made inside a function body).
+  A command whose program or script is only known at run time is refused; one with an argument only known at run
+  time is refused when a deny or ask rule names its program (the default; the stricter mode refuses any such
+  argument, `intercept.IncompleteArgs`, a build-time switch, not an operator setting). They cannot see what an interpreter or a script file does: `python3
+  x.py`, `node -e "..."`, a script written with `Write` and then run, a config file read by the program (`curl -K
+  file`) or an action spelled as an option (`find / -delete`) pass unless a rule names them. The boundary is the
+  task sandbox (`ARTEX_SANDBOX=required`: the worker container), its egress proxy and the task scope. An `ask`
+  rule shares these limits: a command the decoder does not read may run without the approval prompt. The mandatory
+  approvals are the ones built in code: platform-tool approval, goal approval (`server/goal_approval.go`) and global
+  asset approval (`server/trigger_asset_guard.go`); see [SECURITY.md](../SECURITY.md). When a rule cannot evaluate a command, a deny rule further down
+  that matches it refuses the call, also past a matching allow or ask ranked between them. Only an allow or ask
+  ranked above the rule that could not evaluate the command decides instead.
+
+  **Warning for `allow` rules.** An `allow` rule matches raw text anywhere in the call. If an operator ranks an
+  `allow` above a `deny`, the model can satisfy the `allow` with a comment or a description field, for example
+  `rm -rf ./d # git status`, and so suppress the `deny` for another part of the command. Keep `allow` rules below
+  the built-in denies (new rules default to priority 0), and avoid broad `allow` patterns.
+
+  *Contract of the decoder (proposed wording, awaiting the owner, #887).* A command that spells a ruled program or
+  pattern literally, or through the decode classes the decoder lists (quoting and escapes, brace expansion, values
+  assigned or derivable in the command (not every assignment made inside a function body), command substitutions
+  including those inside arithmetic and `${...}`
+  operands, here-documents and here-strings, `bash -c`/`eval`/`find -exec`/`xargs`, the wrappers and remote or
+  container runners it knows, and what a `shell_send` call types into a line editor), is matched. Anything the
+  decoder cannot fully resolve is refused with the rule's own action. The decode cost is strictly bounded (input
+  of at most 32 KiB, 32 MiB of charged work, about 500 ms, nesting and value-length caps); a command that reaches a
+  bound is refused, never truncated. Everything else is outside the contract and is covered by the sandbox, the
+  egress proxy and the task scope.
+
+  *Accepted as a filter-only limitation (owner decision, #1018).* `PS4` with `set -x`: octal escapes in the value
+  are taken as clean, so the decoder does not see the command they spell. The fix is deferred.
+
+  *Not covered (unresolved, awaiting the owner).* These run a command that the decoder does not read. They are
+  listed so that nobody mistakes them for covered; none of them is accepted as residual risk by this change, and
+  the owner decides whether to close them (a wider wrapper table, a re-decode of every argument that contains
+  blanks, or a deny by default) or to accept them:
+  - programs that run a command given in an option or an argument of their own: `git -c alias.x='!cmd' x`, `git
+    rebase --exec`, `git bisect run`, `git filter-branch --tree-filter`, `ssh -o ProxyCommand=...`, `rsync -e`,
+    `gdb -batch -ex 'shell cmd'`, `tmux new|run-shell|send-keys`, `screen -dm`, `systemd-run`, `at`, `crontab -`,
+    `bwrap`, `numactl`, `cpulimit`, `valgrind`, `perf`, `faketime`, `fd -x`;
+  - text that runs later or elsewhere: `PS0`, `PS1`, `PROMPT_COMMAND`, `BASH_ENV`, `bind -x`;
+  - an alias defined on an earlier line of a command (`shopt -s expand_aliases`, newline, `alias x=rm`, newline, `x
+    ...`); the one-line form is decoded;
+  - a command split over several `shell_send` calls (a line typed in pieces, edited by a later call, or recalled
+    by a later `up`/`enter`): the per-call decoder sees one call at a time (the guard's line tracking, #975, is the
+    separate change);
+  - terminal state that an earlier call sets up and a later call uses (this is the same "split over several calls"
+    class, named here because each piece looks harmless on its own): readline key macros (`bind '"\C-t":"..."'`,
+    not only `bind -x`; a `bind` that changes a binding is refused in `shell_send`, but `~/.inputrc` written
+    by a file tool is not read), lines loaded with `history -r` or `history -n` and recalled by a later call (refused in
+    `shell_send`), kill and yank (`Ctrl-U` in one call, `Ctrl-Y` in the next: a `Ctrl-Y` that submits in the same call is
+    refused), and `histchars` or `set -o histexpand` set through a path the decoder does not read (`shell_send`
+    refuses the spellings it decodes: `histchars`, `set -H`, `set -o history`);
+  - a program run under another path or name: through the dynamic loader (`/lib64/ld-linux-x86-64.so.2 /bin/rm`),
+    as a copy, link or moved binary (`cp /bin/rm zz; ./zz`), or named by a glob (`/bin/r?`);
+  - a value assigned inside a function body that reaches another sink (`f(){ c=rm; }; c=ls; f; bash -c "$c x"`);
+  - text a program reads at run time: interpreters, script files written and then run, config files, and commands
+    that content-only rules (SQL, Redis, MongoDB, HTTP DELETE in Python) would match when the text is built at run
+    time in the default incomplete-argument mode (`psql -c "$Q"`); the stricter mode refuses them.
+
+  *Values the decoder does not know (owner decision for #904: variant (i), fix the known sinks and allow-list the
+  rest; #887).* Command rules are an additional layer, not a boundary: the boundaries are the sandbox, system
+  isolation, authorisation, the task scope and egress control. Bash evaluates data as code in more places than can
+  be listed (arithmetic, subscripts, variable names, indirection, prompts), so the decoder does not list them. A
+  value is *tainted* when it is not fully known at decode time (input of `read` and `mapfile`, output of `$(...)`,
+  the environment, positional parameters, a bash shell variable), when it holds `$(`, a backtick or `[`, or when
+  it names a tainted variable; taint does not depend on the order of the text. A tainted value may only be:
+
+  - a double-quoted bare expansion (`"$x"`, `"${x}"`, `"$1"`, `"$(cmd)"`, also with literal text around it) in an
+    argument of an external command, of `echo`, of the data of `printf`, of `export NAME=`, in a `for`/`select`
+    list, or in a here-string of `read`;
+  - a bare expansion in the value of a plain assignment to a name that is not a bash shell variable.
+
+  Text that bash takes from the file system or the environment while it expands a word is a value of the same
+  kind: an unquoted `*`, `?` or `[...]`, an extended glob when `shopt` is mentioned, `~` and `$"..."`. External
+  commands may take such a word (`ls *.txt`); a builtin or a program name may not, so `cd ~/proj`,
+  `test -d ~/x`, `[ -f ~/x ]` and `source ~/.profile` are refused (write the path out). A builtin argument or a
+  command word spelled by a brace expansion is refused too. The prefixes `time`, `command`, `builtin`, `exec`,
+  `env`, `nice`, `timeout`, `stdbuf`, `setsid`, `nohup`, `xargs`, `sudo` and `!` are looked through; an option of
+  theirs that the decoder does not know is refused.
+
+  Every other use is refused, among them: an unquoted `$VAR`, `[`/`test`/`[[`/`case`/`cd` with a tainted value,
+  operators (`${x:-d}`, `${#x}`, `${x#p}`, array elements of an unknown array), redirection targets, here-documents
+  that expand it, and arithmetic on it. `declare`/`typeset`/`local -i` and `-I` are refused. These refusals apply
+  in both incomplete-argument modes, and they are broad: on the corpus of this repository's skill and documentation
+  commands, review probes and typical task commands the refused share went from 14% to 29%. The rule is checked
+  against bash by `cmdpolicy/testdata/difffuzz/run.sh` (fixed seed and budget; verified with bash 5.2.15 of
+  Debian bookworm, which must be re-checked when the release images are built). Decoding stays a guard, not a
+  boundary: what it does not read is listed above. Policy enforcement where processes are executed, independent of
+  this decoder, is a separate issue before v1.0.0.
+
 - **One installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner adopts every
   container labelled `artex.managed_by=artex-runner` on its daemon at start, and task container names
   (`artex-worker-<id>`, `artex-egress-<id>`) are unique only per daemon. Two installations on one daemon interfere with
@@ -384,3 +478,7 @@ The text carries, as method lines, the method override forms of common framework
 or `_method` key of a JSON object body, so the built-in DELETE rule matches them. An override that is encoded
 otherwise (XML, multipart, nested JSON) or that only the origin defines is not seen by a rule; do not rely on the
 DELETE rule alone where an origin honours such overrides.
+
+An agent's call of a `command` custom tool is now decoded like `Bash`, so some templates that used to run are refused
+or ask for approval. An approval of the call's parameters does not cover the rendered operation: an `ask` rule that matches both
+asks twice.

@@ -172,7 +172,10 @@ The custom http tool passes the same checks, and adds the following:
 whole call is refused and nothing is inserted.
 
 The operator's guard intercept rules and judge still run first for worker and chat
-sessions. The destination checks are a separate check inside the tool.
+sessions. The destination checks are a separate check inside the tool. An `ask` rule is not a security boundary: a
+command the decoder does not read may run without the approval prompt. The mandatory approvals are the ones built in
+code: the platform-tool approval above, goal approval (`server/goal_approval.go`) and global asset approval
+(`server/trigger_asset_guard.go`); see [docs/SANDBOX.md](docs/SANDBOX.md), "Known limits".
 
 ### Prompt-injection hardening of host-built messages
 

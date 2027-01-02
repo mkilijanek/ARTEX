@@ -91,16 +91,16 @@ func TestAgentCustomCallGateDecisions(t *testing.T) {
 			t.Fatalf("logged=%q asked=%q", p.logged, p.asked)
 		}
 	})
-	t.Run("an enabled key: the rule the guard already enforced on the parameters is not applied again", func(t *testing.T) {
+	t.Run("an enabled key: an approval of the parameters does not stand for the rendered operation", func(t *testing.T) {
 		lab.Reset()
 		// The parameter value and the rendered body both hold the text: one rule matches the call's own input (the
 		// guard's view) and the rendered operation (the gate's view). The guard asked and was approved before Call.
-		p := &stubPolicy{rules: map[string]string{"param-ask-me": "ask"}, enabled: true}
+		p := &stubPolicy{rules: map[string]string{"param-ask-me": "ask"}, enabled: true, askOK: true}
 		s := stubGateServer(t, p)
 		got := customToolCall(t, s, ctx, "gate_tool", "http", map[string]any{"method": "POST", "url": lab.URL() + "/echo", "body": "{v}"}, gateSchema("v"), map[string]any{"v": "param-ask-me"})
 		requireRan(t, got)
-		if len(p.asked) != 0 {
-			t.Fatalf("the gate asked again for a rule the guard already enforced: %q", p.asked)
+		if len(p.asked) != 1 || !strings.HasPrefix(p.asked[0], "gate_tool ") {
+			t.Fatalf("the rendered operation was not asked about: %q", p.asked)
 		}
 	})
 	t.Run("an enabled key: a different rule that only the rendered operation hits still applies", func(t *testing.T) {

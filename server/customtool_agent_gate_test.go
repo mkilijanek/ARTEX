@@ -281,3 +281,148 @@ func TestAgentHTTPCallMethodOverrideIsIntercepted(t *testing.T) {
 		}
 	})
 }
+
+// gateRule adds an intercept rule for one test.
+func gateRule(t *testing.T, s *Server, pg *db.DB, action, pattern string, priority int) {
+	t.Helper()
+	r, err := pg.CreateInterceptRule(uniq("ctg-"+action), "tool_input", "regex", pattern, action, "", priority, true, true, 1, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.m.interceptor.Invalidate()
+	t.Cleanup(func() {
+		_ = pg.DeleteInterceptRule(r.ID)
+		s.m.interceptor.Invalidate()
+	})
+}
+
+// A fail-closed decision on the call's own input is not the one on the rendered command, although both carry no
+// rule id and the same name: an approval of the first does not run the second. The key is a shell name, so the
+// guard's view is decoded too.
+func TestAgentCustomCallFailClosedDecisionIsNeverAlreadyEnforced(t *testing.T) {
+	s, pg := agentGateServer(t)
+	gateRule(t, s, pg, "ask", `ZZ_NEVER_ZZ`, 1000001)
+	gateRule(t, s, pg, "deny", `\bcurl\b`, 1000000)
+	in := json.RawMessage(`{"command":"$X"}`)
+	gd, gm := s.m.interceptor.Match("shell_open", in)
+	if !gm || gd.RuleID != 0 || gd.Action != "ask" || !s.m.interceptor.IsToolEnabled("shell_open") {
+		t.Fatalf("the guard's view is not a fail-closed ask, so the test proves nothing: %+v %v", gd, gm)
+	}
+	exec := json.RawMessage(`{"command":"curl http://t.invalid/a; $TOOL"}`)
+	if got := s.gateCustomCall(context.Background(), "shell_open", "command", in, exec, map[string]any{"command": "$X"}); got == "" {
+		t.Fatal("the rendered command ran on the approval of the call's own input")
+	}
+}
+
+// The gate decodes a command template like Bash: an unquoted $OPTS of a program a rule restricts is refused,
+// although the rule's text is not in the template; a literal command is not.
+func TestAgentCustomCommandTemplateIsDecoded(t *testing.T) {
+	s, pg := agentGateServer(t)
+	gateRule(t, s, pg, "deny", `ctgzz\s+-x`, 1000000)
+	call := func(command string) string {
+		exec, err := json.Marshal(map[string]string{"command": command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.gateCustomCall(context.Background(), "ctg_tool", "command", json.RawMessage(`{}`), exec, map[string]any{})
+	}
+	if got := call(`ctgzz $OPTS ./a`); !strings.Contains(got, "expanded outside quotes") {
+		t.Errorf("unquoted $OPTS: refusal %q", got)
+	}
+	if got := call(`ctgzz -v ./a`); got != "" {
+		t.Errorf("literal command refused: %q", got)
+	}
+}
+
+// A deny rule that matches the rendered command refuses it although a higher ask rule could not evaluate it: no
+// approval is asked for, so none can let the command run.
+func TestAgentCustomCallDenyBeatsAFailClosedAsk(t *testing.T) {
+	s, pg := agentGateServer(t)
+	gateRule(t, s, pg, "ask", `ZZ_NEVER_ZZ`, 1000001)
+	gateRule(t, s, pg, "deny", `\bcurl\b`, 1000000)
+	before, err := pg.ListPendingIntercepts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := json.RawMessage(`{"command":"curl http://t.invalid/a; $TOOL"}`)
+	got := s.gateCustomCall(context.Background(), "my_tool", "command", json.RawMessage(`{}`), exec, map[string]any{})
+	if got == "" || strings.Contains(got, "manual approval") || !strings.Contains(got, "ctg-deny") {
+		t.Fatalf("want the deny rule's refusal, got %q", got)
+	}
+	after, err := pg.ListPendingIntercepts()
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("an approval was asked for: %d pending, was %d (%v)", len(after), len(before), err)
+	}
+}
+
+// The gate's verdicts on a command template: a deny that only the decoded command matches wins over a raw allow
+// ranked below it, and a fail-closed deny is refused without asking, on the agent's call and on the test endpoint.
+func TestCustomToolGatesDecodedAndFailClosedDeny(t *testing.T) {
+	s, pg := agentGateServer(t)
+	gateRule(t, s, pg, "deny", `ctgrm\s+-rf`, 1000001)
+	gateRule(t, s, pg, "allow", `ctgallow`, 1000000)
+	for _, command := range []string{`ctgallow; ctg""rm -r""f ./d`, `ctgallow; $TOOL -rf ./d`} {
+		exec, err := json.Marshal(map[string]string{"command": command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, err := pg.ListPendingIntercepts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := s.gateCustomCall(context.Background(), "my_tool", "command", json.RawMessage(`{}`), exec, map[string]any{})
+		if got == "" || strings.Contains(got, "manual approval") {
+			t.Errorf("gate %q: %q", command, got)
+		}
+		test, err := s.gateTestTool(context.Background(), "command", exec, map[string]any{})
+		if err != nil || test == "" || strings.Contains(test, "manual approval") {
+			t.Errorf("test endpoint %q: %q %v", command, test, err)
+		}
+		if after, err := pg.ListPendingIntercepts(); err != nil || len(after) != len(before) {
+			t.Errorf("%q: an approval was asked for (%v)", command, err)
+		}
+	}
+}
+
+// The guard decides on the call's own input; the gate decides again on the rendered operation. An approval of the
+// input, by a real rule, never runs the rendered command: not for a shell-named key, whose input the guard decodes,
+// nor for another one whose input the same rule matches.
+func TestAgentCustomCallApprovalOfTheInputDoesNotCoverTheRendering(t *testing.T) {
+	s, pg := agentGateServer(t)
+	gateRule(t, s, pg, "ask", `ctgsame`, 1000000)
+	own := uniq("ctg_own")
+	if err := pg.CreateCustomTool(&db.Tool{Key: own, Kind: "command", Description: "d", Exec: json.RawMessage(`{"command":"x"}`), Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM tools WHERE key=$1`, own) })
+	s.m.interceptor.Invalidate()
+	for _, c := range []struct{ key, in string }{
+		{"shell_open", `{"command":"ctg\"\"same"}`},
+		{own, `{"command":"ctgsame"}`},
+	} {
+		if d, ok := s.m.interceptor.Match(c.key, json.RawMessage(c.in)); !ok || d.Action != "ask" || d.RuleID == 0 || !s.m.interceptor.IsToolEnabled(c.key) {
+			t.Fatalf("%s: the guard's view is not the real ask, so the test proves nothing: %+v %v", c.key, d, ok)
+		}
+		exec := json.RawMessage(`{"command":"ctgsame --rendered"}`)
+		// Nobody answers the gate's own approval: it times out and denies.
+		got := s.gateCustomCall(context.Background(), c.key, "command", json.RawMessage(c.in), exec, map[string]any{})
+		if !strings.Contains(got, "manual approval not granted") {
+			t.Errorf("%s: the rendered command ran on the approval of the input: %q", c.key, got)
+		}
+	}
+}
+
+// The test endpoint asks about the rendered operation, every time: one approval does not cover another rendering.
+func TestTestEndpointApprovalIsOfTheRenderedOperation(t *testing.T) {
+	p := &stubPolicy{rules: map[string]string{"ctg-run": "ask"}, askOK: true}
+	s := stubGateServer(t, p)
+	exec := json.RawMessage(`{"command":"ctg-run {v}"}`)
+	for _, v := range []string{"first", "second"} {
+		if got, err := s.gateTestTool(context.Background(), "command", exec, map[string]any{"v": v}); err != nil || got != "" {
+			t.Fatalf("%s: %q %v", v, got, err)
+		}
+	}
+	if len(p.asked) != 2 || !strings.Contains(p.asked[0], "first") || !strings.Contains(p.asked[1], "second") || !strings.Contains(p.asked[1], "ctg-run") {
+		t.Fatalf("approval records: %q", p.asked)
+	}
+}

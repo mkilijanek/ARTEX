@@ -760,3 +760,73 @@ func TestUpdateSkillFileWritesInsideAfterApproval(t *testing.T) {
 		}
 	}
 }
+
+// An intercept rule that allows the call does not stand in for the human: the approval
+// inside the tool never asks Match (the judge is covered above).
+func TestPlatformToolsAllowRuleStillNeedsApproval(t *testing.T) {
+	e := newPlatEnv(t)
+	rule, err := e.m.pg.CreateInterceptRule(uniq("allow-all"), "tool_input", "regex", ".*", "allow", "", 1000000, true, false, 0, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.m.interceptor.Invalidate()
+	t.Cleanup(func() {
+		_ = e.m.pg.DeleteInterceptRule(rule.ID)
+		e.m.interceptor.Invalidate()
+	})
+	for _, c := range platCases() {
+		t.Run(c.tool, func(t *testing.T) {
+			e.t = t
+			in := c.input(e)
+			raw, _ := json.Marshal(in)
+			if dec, ok := e.m.interceptor.Match(c.tool, raw); !ok || dec.Action != "allow" {
+				t.Fatalf("the allow rule does not match, so the test proves nothing: %+v %v", dec, ok)
+			}
+			// start returns only once HandleAsk has recorded a pending approval.
+			call := e.start(context.Background(), c.call(e), c.tool, in)
+			if !call.stillBlocked() || c.did(e, in) {
+				t.Fatal("the call went through without a human (allow rule)")
+			}
+			if res := call.decide(false); !res.IsError || c.did(e, in) {
+				t.Fatalf("a rejected call must change nothing: %s", res.Flatten())
+			}
+		})
+	}
+}
+
+// An intercept ask rule that times out to allow does not become the platform approval: the
+// call stays blocked past the rule's timeout, until a human decides.
+func TestPlatformToolsAskRuleDoesNotDecideApproval(t *testing.T) {
+	e := newPlatEnv(t)
+	rule, err := e.m.pg.CreateInterceptRule(uniq("ask-all"), "tool_input", "regex", ".*", "ask", "", 1000000, true, true, 1, "allow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.m.interceptor.Invalidate()
+	t.Cleanup(func() {
+		_ = e.m.pg.DeleteInterceptRule(rule.ID)
+		e.m.interceptor.Invalidate()
+	})
+	for _, c := range platCases() {
+		t.Run(c.tool, func(t *testing.T) {
+			e.t = t
+			in := c.input(e)
+			raw, _ := json.Marshal(in)
+			if dec, ok := e.m.interceptor.Match(c.tool, raw); !ok || dec.Action != "ask" || dec.TimeoutAction != "allow" {
+				t.Fatalf("the ask rule does not match, so the test proves nothing: %+v %v", dec, ok)
+			}
+			call := e.start(context.Background(), c.call(e), c.tool, in)
+			select {
+			case r := <-call.done:
+				t.Fatalf("returned without a human (ask rule timeout): error=%v written=%v", r.IsError, c.did(e, in))
+			case <-time.After(3 * time.Second): // past the rule's 1 s timeout
+			}
+			if c.did(e, in) {
+				t.Fatal("the change was applied while the approval was pending")
+			}
+			if res := call.decide(false); !res.IsError || c.did(e, in) {
+				t.Fatalf("a rejected call must change nothing: %s", res.Flatten())
+			}
+		})
+	}
+}

@@ -79,3 +79,4 @@ benchmark-results/
 skills/.artex-shipped.json
 skills/.shipped/
 skills/.artex-sync/
+*.test

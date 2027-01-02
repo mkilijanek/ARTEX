@@ -1,0 +1,159 @@
+# Legitimate task commands of the independent review of #904: allow, or why the
+# default policy refuses it: denied-raw (a seeded rule matches the literal text, as
+# before this change), refused-runtime-arg (a run-time argument of a program a
+# rule names; the default incomplete-argument mode), refused-runtime-program (the
+# program itself is only known at run time), refused-runtime-taint (a value not known at
+# decode time is used where the taint rule does not allow it).
+allow	nmap -sS -sV -p- --min-rate 1000 -T4 10.10.10.5 -oA /tmp/scan/full
+allow	nmap -Pn -p 80,443 --script http-title,ssl-cert 10.0.0.0/24
+allow	nuclei -u https://target.example -severity critical,high -o /tmp/nuclei.txt
+allow	nuclei -l hosts.txt -t cves/ -rl 50 -json -o out.json
+allow	cat hosts.txt | httpx -silent -status-code -title -tech-detect -o live.txt
+allow	httpx -l subs.txt -mc 200,301,302 -threads 50
+allow	subfinder -d example.com -silent | httpx -silent | nuclei -t exposures/
+refused-runtime-arg	curl -sk -H "Authorization: Bearer $TOKEN" https://t/api/v1/users | jq '.[] | .id'
+allow	curl -s -o /dev/null -w "%{http_code}\n" https://t/
+allow	curl -X POST -H 'Content-Type: application/json' -d '{"user":"admin","pass":"x"}' https://t/login
+allow	ffuf -w /usr/share/wordlists/dirb/common.txt -u https://t/FUZZ -mc 200,204,301,302,307,401,403 -o ffuf.json
+allow	ffuf -w params.txt:FUZZ -u 'https://t/page?FUZZ=1' -fs 4242
+allow	sqlmap -u "https://t/item.php?id=1" --batch --level 3 --risk 2 --dbs
+allow	sqlmap -r req.txt -p id --batch --random-agent --threads 4 --output-dir=/tmp/sqlmap
+allow	python3 exploit.py --target https://t --port 443
+allow	python3 - <<'EOF'\Nimport requests\Nr = requests.get("https://t/")\Nprint(r.status_code)\NEOF
+allow	python3 -c 'import socket; s=socket.socket(); s.connect(("10.0.0.5",80)); print(s.recv(10))'
+allow	for p in 80 443 8080; do nc -zv 10.0.0.5 $p; done
+refused-runtime-arg	for i in $(seq 1 10); do curl -s "https://t/api/item/$i" | jq .name; sleep 1; done
+allow	for i in {1..5}; do echo $((i*2)); done
+allow	echo $((1+2))
+allow	sleep $((RANDOM % 3))
+allow	[ -f out.txt ] && cat out.txt
+allow	[[ -d /tmp/scan ]] || mkdir -p /tmp/scan
+allow	test -d /tmp/scan || mkdir -p /tmp/scan
+refused-runtime-taint	if [ -z "$TARGET" ]; then echo none; fi
+allow	while read -r h; do httpx -u "$h"; done < hosts.txt
+allow	TARGET=10.0.0.5; nmap -sV $TARGET
+refused-runtime-taint	export PATH=$PATH:~/go/bin && nuclei -version
+refused-runtime-taint	$HOME/go/bin/nuclei -version
+allow	~/go/bin/httpx -version
+refused-runtime-program	"${PYTHON:-python3}" scan.py
+refused-runtime-program	$PY scan.py
+allow	cd /tmp/work && ./run.sh
+allow	bash ./recon.sh example.com
+allow	gobuster dir -u https://t -w /usr/share/wordlists/dirb/common.txt -t 50
+allow	hydra -l admin -P rockyou.txt ssh://10.0.0.5 -t 4
+allow	wpscan --url https://t --enumerate u,vp
+allow	whatweb -a 3 https://t
+allow	dig +short example.com A
+allow	whois example.com | grep -i registrar
+allow	openssl s_client -connect t:443 -servername t </dev/null 2>/dev/null | openssl x509 -noout -dates
+allow	grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' scan.txt | sort -u
+allow	awk '{print $1}' access.log | sort | uniq -c | sort -rn | head
+allow	sed -n '1,20p' report.md
+allow	jq -r '.results[] | "\(.host) \(.status)"' out.json
+allow	tar -czf /tmp/results.tgz /tmp/scan
+denied-raw	rm -rf /tmp/scan
+allow	rm -r ./build
+allow	mkdir -p out && cd out && wget -q https://t/robots.txt
+allow	curl -s https://t/api/users?filter[name]=x
+allow	echo "case: $(date +%F)"
+refused-runtime-arg	x=$(curl -s https://t/csrf | grep -oP 'token=\K\w+'); curl -d "token=$x" https://t/form
+allow	masscan -p1-65535 10.0.0.0/24 --rate 1000 -oL masscan.out
+allow	arjun -u https://t/endpoint
+allow	echo 'it'"'"'s'
+allow	printf '%s\n' a b c | xargs -I{} curl -s https://t/{}
+allow	python3 -c "print('a'*100)" | nc 10.0.0.5 9999
+allow	time nmap -sV 10.0.0.5
+refused-runtime-taint	echo ${#arr[@]}
+denied-raw	ls /tmp/clear
+allow	curl https://t/api/cache/flush-stats
+## round 3 (shell_send editing keys and history characters that are not a risk)
+allow	RAW-shell_send|>{"session_id":"s","text":"lss\u007f -la","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"echo oops\u0015echo ok","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","keys":["ctrl+c"]}
+allow	RAW-shell_send|>{"session_id":"s","keys":["enter"]}
+allow	RAW-shell_send|>{"session_id":"s","keys":["up","down"]}
+allow	RAW-shell_send|>{"session_id":"s","paste":"echo a\necho b\n"}
+allow	RAW-shell_send|>{"session_id":"s","paste":"echo\ta\tb\r\n"}
+allow	RAW-shell_send|>{"session_id":"s","text":"echo done!","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"[ a != b ] && echo 'wow!'","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"if ! grep -q x f; then echo no; fi","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"echo \\!rm","submit":true}
+allow	ssh host -t 'uptime'
+allow	ssh -p 22 host -o BatchMode=yes 'ls -la'
+allow	docker compose -f c.yml exec svc ls
+allow	docker -H tcp://h:2375 ps
+allow	kubectl -n ns exec p -- ls -la
+allow	sudo -i 'ls -la'
+allow	runuser -l postgres -c 'psql -c "select 1"'
+allow	echo ./d | xargs -0r ls
+allow	echo "x" | xargs -e ls
+allow	x=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; echo "$x" | wc -c
+allow	podman-compose exec svc ls
+allow	incus exec c -- ls -la
+allow	RAW-shell_send|>{"session_id":"s","text":"echo 'wow!' done","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","keys":["ctrl+c","enter"]}
+## round 4 (spellings that stay allowed)
+allow	env -S 'FOO=bar ls -la'
+allow	printf -- '%s\N' a b | xargs echo
+allow	x=5; echo $((x+1))
+allow	i=1; (( i++ )); echo $i
+allow	n=3; [[ $n -eq 3 ]] && echo yes
+refused-runtime-taint	declare -i n=2; n=n+1; echo $n
+allow	x=abc; echo ${x@Q}
+allow	RAW-Bash|>{"command":"bash <<-EOF\n\tls -la\n\tEOF"}
+allow	RAW-shell_send|>{"session_id":"s","text":"set +H","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"bind -l","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"history | tail -3","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"r\"\"m -r -f ./d\u0015"}
+allow	i=0; i=$((i+1)); i=$((i+1)); echo $i
+allow	[ $# -eq 0 ] && echo none
+allow	false; [ $? -ne 0 ] && echo failed
+refused-runtime-taint	[ "$(id -u)" -eq 0 ] && echo root
+allow	set -- a b; n=$#; echo $((n+1))
+allow	x=5; if (( x > 3 )); then echo big; fi
+allow	x=5; while (( x > 0 )); do x=$((x-1)); done
+allow	a=(1 2 3); echo ${a[1]}
+allow	compgen -c | head -3
+refused-runtime-taint	mapfile -t lines < f; echo ${#lines[@]}
+allow	env -S '-- ls -la'
+refused-runtime-taint	x=5 bash -c 'echo $((x+1))'
+## round 6 (names with literal subscripts and prompts with brackets stay allowed)
+refused-runtime-taint	read -p '[y/n] ' ans <<< y; echo $ans
+allow	read 'a[1]' <<< 1
+allow	printf -v 'a[2]' %s 1
+allow	declare -n n=arr; n=x
+allow	test -v HOME
+refused-runtime-taint	echo ${!arr[@]}
+allow	getopts ab opt
+allow	i=1; let i=i+1
+refused-runtime-taint	(( a[1]=3 ))
+## round 7 (expansions with literal subscripts, patterns and defaults that are not references)
+refused-runtime-taint	a=(1 2 3); echo ${#a[@]} ${a[1]:-d} ${a[*]} ${!a[@]}
+allow	f=file.txt; echo ${f%[.]txt} ${f//[a-z]/x} ${f:-[none]}
+refused-runtime-taint	a=(1 2 3); echo ${a[0]#1} ${a[2]@Q} ${#a[1]}
+## round 8: special variables with literal values, trap with plain actions
+allow	b=(one two); OPTIND=1; RANDOM=42; local_fn() { local OPTIND; }
+allow	trap 'echo bye' EXIT
+allow	trap - INT
+allow	trap -l
+allow	b=(one two); echo ${b[1]}
+## round 9A
+refused-runtime-taint	declare -i n; for n in 1 2 3; do :; done
+refused-runtime-taint	declare -i n; read -r n <<< 5
+refused-runtime-taint	y=HOME; echo ${!y:-none}; echo ${!BASH@}
+refused-runtime-taint	n=3; cat <<E\N${n} ${HOME:-x}\NE
+allow	ls *.txt
+allow	grep -n TODO *.go
+allow	rm -f ./out/*.log
+allow	cat ~/notes.txt
+allow	for f in *.txt; do cat "$f"; done
+allow	mkdir -p out/{scans,loot}
+allow	time -p ls -la
+allow	command -v nmap
+allow	for i do echo "$i"; done
+allow	{fd}>log; echo ok
+allow	ls > >(tee out.txt)
+allow	while read -r l; do echo "$l"; done < <(ls)
+allow	eval -- 'ls -la'
+allow	setarch x86_64 -R ls
+allow	prlimit --nofile=1024 ls

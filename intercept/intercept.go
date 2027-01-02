@@ -24,6 +24,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/mkilijanek/artex/cmdpolicy"
 	"github.com/mkilijanek/artex/db"
 )
 
@@ -82,7 +83,38 @@ func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 type compiledRule struct {
 	db.InterceptRule
 	re *regexp.Regexp
+	// programs are the program names a tool_input regex rule is anchored on
+	// (cmdpolicy.RulePrograms); empty for content rules.
+	programs []string
 }
+
+// IncompleteArgPolicy says what a deny/ask tool_input rule does with a shell command
+// one of whose arguments is only partly known before it runs (an environment
+// variable, a substitution whose output cannot be derived from the command text).
+// Concrete candidate values (an unset variable as empty, ${v:-w} as w, a value
+// assigned earlier in the command, ...) are always matched; this decides the
+// remaining, unknown part.
+type IncompleteArgPolicy int
+
+const (
+	// FailClosedOnIncompleteArg refuses (with the rule's action) whenever any
+	// argument is incomplete and a deny/ask tool_input rule is in force.
+	FailClosedOnIncompleteArg IncompleteArgPolicy = iota
+	// FailClosedWhenProgramNamed refuses only when a deny/ask rule names the
+	// program the command runs (cmdpolicy.RulePrograms: rm, dd, curl, kill, ...)
+	// and an argument of that command is incomplete. Rules that name no program
+	// (SQL keywords inside a script, endpoint paths) stay content matches on the
+	// decoded forms.
+	FailClosedWhenProgramNamed
+)
+
+// IncompleteArgs is the policy in force: a single switch, pending the owner's
+// decision on the trade-off between the two modes (#887).
+var IncompleteArgs = FailClosedWhenProgramNamed
+
+// undecodedRuleName names fail-closed refusals in the audit log: the reason is the
+// command, not the rule whose evaluation was incomplete.
+const undecodedRuleName = "[fail-closed] shell command could not be fully decoded"
 
 // pendingManager tracks in-flight "ask" requests via per-request channels.
 type pendingManager struct {
@@ -129,9 +161,14 @@ type Interceptor struct {
 	mu           sync.RWMutex
 	cached       []compiledRule  // sorted by priority DESC; nil means not loaded yet
 	enabledTools map[string]bool // nil means not loaded yet
-	pending      *pendingManager
-	reviewer     Reviewer // nil = LLM fallback judge not wired
-	onPending    func(PendingInfo)
+	// enabledAll gates every tool: the saved intercept_enabled_tools setting could not
+	// be parsed, so the scope is unknown and fails closed (GHSA-3gwj).
+	enabledAll bool
+	// enabledMCP gates every MCP tool (mcp__server__tool); set whenever the scope loaded.
+	enabledMCP bool
+	pending    *pendingManager
+	reviewer   Reviewer // nil = LLM fallback judge not wired
+	onPending  func(PendingInfo)
 }
 
 // PendingInfo describes a request that now waits for a person: what an approval push to a chat app needs, and no more.
@@ -171,13 +208,34 @@ func (i *Interceptor) SetReviewer(r Reviewer) {
 	i.mu.Unlock()
 }
 
+func compileRule(r db.InterceptRule) (compiledRule, error) {
+	cr := compiledRule{InterceptRule: r}
+	if r.MatchType == "regex" {
+		re, err := regexp.Compile(r.Pattern)
+		if err != nil {
+			return cr, err
+		}
+		cr.re = re
+		if r.MatchTarget == "tool_input" {
+			cr.programs = cmdpolicy.RulePrograms(r.Pattern)
+		}
+	}
+	return cr, nil
+}
+
 // defaultEnabledTools is the hard-coded set of tools that enter the intercept
-// rule system when no intercept_enabled_tools setting has been saved.
+// rule system when no intercept_enabled_tools setting has been saved. Every MCP
+// tool (mcp__*) and every custom tool is gated in addition, with the default and
+// with a saved list alike (GHSA-3gwj): they run code or reach targets the same way
+// the built-ins do.
 var defaultEnabledTools = []string{
 	"Bash", "WebFetch", "web_search",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
+	"Monitor", "ExecuteExtraTool",
 }
+
+const mcpToolPrefix = "mcp__"
 
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
 // first use.
@@ -205,38 +263,44 @@ func (i *Interceptor) loadLocked() error {
 		if !r.Enabled {
 			continue
 		}
-		cr := compiledRule{InterceptRule: r}
-		if r.MatchType == "regex" {
-			re, err := regexp.Compile(r.Pattern)
-			if err != nil {
-				continue // skip rules with bad regex rather than crashing
-			}
-			cr.re = re
+		cr, err := compileRule(r)
+		if err != nil {
+			continue // skip rules with bad regex rather than crashing
 		}
 		out = append(out, cr)
 	}
 	i.cached = out
 
 	// Load enabled-tools set from settings, falling back to hard-coded defaults.
-	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
-	if !ok {
-		m := make(map[string]bool, len(defaultEnabledTools))
-		for _, n := range defaultEnabledTools {
-			m[n] = true
-		}
-		i.enabledTools = m
-	} else {
-		var names []string
-		if json.Unmarshal([]byte(val), &names) != nil {
-			i.enabledTools = map[string]bool{}
-		} else {
-			m := make(map[string]bool, len(names))
-			for _, n := range names {
-				m[n] = true
-			}
-			i.enabledTools = m
-		}
+	val, ok, err := i.db.GetSetting("intercept_enabled_tools")
+	if err != nil {
+		return err
 	}
+	// MCP tools and custom tools are always gated, whatever list was saved
+	// (GHSA-3gwj): the saved list is a set of built-in tool names, and a save from
+	// the tool-config page must not drop tools it never listed.
+	custom, err := i.db.ListCustomTools()
+	if err != nil {
+		return err
+	}
+	var names []string
+	i.enabledAll, i.enabledMCP = false, true
+	if !ok {
+		names = defaultEnabledTools
+	} else if json.Unmarshal([]byte(val), &names) != nil {
+		// An unreadable scope must not switch gating off: gate every tool.
+		log.Printf("[intercept] intercept_enabled_tools setting is not a JSON list of tool names: every tool call is gated until it is saved again")
+		names = nil
+		i.enabledAll = true
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	for _, t := range custom {
+		m[t.Key] = true
+	}
+	i.enabledTools = m
 	return nil
 }
 
@@ -273,7 +337,7 @@ func (i *Interceptor) Ready() error {
 func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.RLock()
 	if i.enabledTools != nil {
-		v := i.enabledTools[name]
+		v := i.toolEnabledLocked(name)
 		i.mu.RUnlock()
 		return v
 	}
@@ -282,9 +346,17 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.enabledTools == nil {
-		_ = i.loadLocked()
+		if err := i.loadLocked(); err != nil {
+			// Unknown scope: gate the call, and Match then refuses it (GHSA-3gwj).
+			log.Printf("[intercept] intercept configuration could not be loaded (%s): tool %s is gated", errClass(err), logSafe(name))
+			return true
+		}
 	}
-	return i.enabledTools[name]
+	return i.toolEnabledLocked(name)
+}
+
+func (i *Interceptor) toolEnabledLocked(name string) bool {
+	return i.enabledAll || i.enabledTools[name] || (i.enabledMCP && strings.HasPrefix(name, mcpToolPrefix))
 }
 
 // GetEnabledTools returns the ordered list of tool names that are currently
@@ -302,7 +374,7 @@ func (i *Interceptor) GetEnabledTools() ([]string, error) {
 	}
 	var names []string
 	if err := json.Unmarshal([]byte(val), &names); err != nil {
-		return []string{}, nil
+		return nil, errors.New("intercept_enabled_tools setting is malformed; every tool call is gated until the list is saved again")
 	}
 	return names, nil
 }
@@ -544,9 +616,15 @@ func judgeActionLabel(action string) string {
 
 // Match evaluates the rule list (priority DESC) against a tool call.
 // Returns (Decision, true) for the first matching enabled rule, or
-// (Decision{}, false) if no rule matches.
+// (Decision{}, false) if no rule matches. A rule set that cannot be read denies.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
-	dec, ok, _ := i.MatchCall([]string{toolName}, [][]byte{input})
+	dec, ok, err := i.MatchCall([]string{toolName}, [][]byte{input})
+	if err != nil {
+		// The rules cannot be read, so no rule can be evaluated: refuse rather than
+		// let the call run unchecked (GHSA-3gwj).
+		log.Printf("[intercept] intercept rules could not be loaded (%s): tool %s denied", errClass(err), logSafe(toolName))
+		return Decision{Action: "deny", Message: "intercept rules could not be loaded, so this call cannot be checked and is refused"}, true
+	}
 	return dec, ok
 }
 
@@ -554,8 +632,12 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 // tool's own key and the built-in tool its operation equals) and every rendering of its input (the JSON the tool
 // receives, and the decoded text of its structured fields, see HTTPCallText). A rule matches when it matches any
 // name (target tool_name) or any rendering (target tool_input); rules are tried in priority order and the first
-// match decides, exactly as Match does. With no name or no rendering nothing can match. Unlike Match, a rule set
-// that cannot be read is returned as an error, so a caller that must fail closed can refuse (Match treats it as no match).
+// match decides, exactly as Match does. A deny or ask rule on the input also sees the decoded shell command of every
+// rendering a shell name would run. With no name or no rendering nothing can match. Unlike Match, a rule set that
+// cannot be read is returned as an error: the caller must refuse.
+//
+// One case is not decided by the first match: the ask of a rule that could not evaluate the command (fail closed) is
+// no operator's rule, so a deny rule further down that does match refuses the call.
 func (i *Interceptor) MatchCall(toolNames []string, inputs [][]byte) (Decision, bool, error) {
 	rules, err := i.rules()
 	if err != nil {
@@ -564,25 +646,79 @@ func (i *Interceptor) MatchCall(toolNames []string, inputs [][]byte) (Decision, 
 	if len(rules) == 0 {
 		return Decision{}, false, nil
 	}
+	var forms []*shellForms // decoded lazily, only when a restrictive rule needs it
+	var unsure *Decision    // the first decision, when it is a fail-closed ask
 	for _, r := range rules {
-		if ruleMatchesCall(r, toolNames, inputs) {
-			msg := r.Message
-			if msg == "" {
-				msg = defaultMessage(r.Action, r.Name)
+		if unsure != nil && r.Action != "deny" {
+			continue
+		}
+		dec, ok, closed := Decision{}, ruleMatchesCall(r, toolNames, inputs), false
+		if ok {
+			dec = ruleDecision(r, "")
+		} else if r.MatchTarget == "tool_input" && r.Action != "allow" {
+			// Deny and ask rules also see the decoded shell command, so quoting, brace
+			// expansion, padding and wrappers cannot move a command out of their reach.
+			// Allow rules keep matching the raw input only: a decoded form must never
+			// turn a call that a lower rule would stop into an allowed one.
+			if forms == nil {
+				forms = decodeCall(toolNames, inputs)
 			}
-			configJSON, _ := json.Marshal(r.InterceptRule)
-			return Decision{
-				RuleName: r.Name, ConfigDigest: digestInput(configJSON),
-				Action:         r.Action,
-				Message:        msg,
-				RuleID:         r.ID,
-				TimeoutEnabled: r.TimeoutEnabled,
-				TimeoutSeconds: r.TimeoutSeconds,
-				TimeoutAction:  r.TimeoutAction,
-			}, true, nil
+			dec, ok, closed = matchForms(r, forms)
+		}
+		switch {
+		case !ok:
+		case unsure == nil && closed && dec.Action == "ask":
+			unsure = &dec
+		case unsure == nil || !closed:
+			return dec, true, nil
 		}
 	}
+	if unsure != nil {
+		return *unsure, true, nil
+	}
 	return Decision{}, false, nil
+}
+
+// decodeCall decodes every rendering as every name of the call would run it (see decodeShell).
+func decodeCall(toolNames []string, inputs [][]byte) []*shellForms {
+	out := make([]*shellForms, 0, len(inputs))
+	for _, n := range toolNames {
+		for _, in := range inputs {
+			out = append(out, decodeShell(n, in))
+		}
+	}
+	return out
+}
+
+// matchForms evaluates a deny or ask rule on the decoded shell commands of a call. A match
+// in any of them wins over a fail-closed refusal of another. closed says that the decision is
+// a fail-closed one: the rule could not be evaluated, it did not match.
+func matchForms(r compiledRule, forms []*shellForms) (dec Decision, ok, closed bool) {
+	for _, f := range forms {
+		if f.matches(r) {
+			return ruleDecision(r, ""), true, false
+		}
+	}
+	for _, f := range forms {
+		if f.err != nil {
+			// This rule could not be evaluated against what the command really runs
+			// (a program name only known at run time, a script piped in from an
+			// unknown producer, unbalanced quoting, a work limit): fail closed with the
+			// rule's own action, in the worker and on the host shell alike.
+			return failClosed(r, "the shell command could not be fully decoded ("+f.err.Error()+")"), true, true
+		}
+		if len(f.wild) > 0 {
+			switch IncompleteArgs {
+			case FailClosedWhenProgramNamed:
+				if prog, ok := f.namedProgram(r); ok {
+					return failClosed(r, "an argument of "+prog+" is only known at run time (an unresolved variable or substitution), and intercept rules restrict "+prog), true, true
+				}
+			default:
+				return failClosed(r, "an argument is only known at run time (an unresolved variable or substitution)"), true, true
+			}
+		}
+	}
+	return Decision{}, false, false
 }
 
 func ruleMatchesCall(r compiledRule, toolNames []string, inputs [][]byte) bool {
@@ -598,6 +734,73 @@ func ruleMatchesCall(r compiledRule, toolNames []string, inputs [][]byte) bool {
 			if ruleMatches(r, "", in) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// failClosed refuses a call whose command could not be checked completely, with the
+// action of the deny/ask rule that could not be evaluated (deny, or ask for a person
+// to decide). The decision names the reason, not that rule.
+func failClosed(r compiledRule, reason string) Decision {
+	d := ruleDecision(r, "")
+	d.RuleName = undecodedRuleName
+	d.RuleID = 0 // recorded as no rule (NULL), as for a model verdict
+	// Nobody deciding a fail-closed ask must not let the call run, whatever the
+	// rule's own timeout says.
+	d.TimeoutAction = "deny"
+	d.Message = "the call cannot be checked against the intercept rules: " + reason + ". Rewrite the command with literal values, a literal program name, balanced quoting and no script piped into a shell"
+	return d
+}
+
+func ruleDecision(r compiledRule, msg string) Decision {
+	if msg == "" {
+		msg = r.Message
+	}
+	if msg == "" {
+		msg = defaultMessage(r.Action, r.Name)
+	}
+	configJSON, _ := json.Marshal(r.InterceptRule)
+	return Decision{
+		RuleName: r.Name, ConfigDigest: digestInput(configJSON),
+		Action:         r.Action,
+		Message:        msg,
+		RuleID:         r.ID,
+		TimeoutEnabled: r.TimeoutEnabled,
+		TimeoutSeconds: r.TimeoutSeconds,
+		TimeoutAction:  r.TimeoutAction,
+	}
+}
+
+// shellForms is the decoded form of a shell tool call's command (cmdpolicy.Forms).
+type shellForms struct {
+	forms []string
+	wild  []string // forms with run-time parts (cmdpolicy.Wild)
+	err   error    // non-nil: the command could not be fully decoded
+}
+
+// namedProgram returns the program of a command with incomplete arguments that r
+// is anchored on, if any.
+func (f *shellForms) namedProgram(r compiledRule) (string, bool) {
+	if len(r.programs) == 0 {
+		return "", false
+	}
+	for _, s := range f.wild {
+		if p := cmdpolicy.FormProgram(s); cmdpolicy.NamesProgram(r.programs, p) {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func (f *shellForms) matches(r compiledRule) bool {
+	for _, s := range f.forms {
+		if r.MatchType == "regex" {
+			if r.re != nil && r.re.MatchString(s) {
+				return true
+			}
+		} else if strings.Contains(s, r.Pattern) {
+			return true
 		}
 	}
 	return false

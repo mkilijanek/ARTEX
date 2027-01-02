@@ -89,6 +89,7 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.invalidateInterceptScope()
 	writeJSON(w, 200, map[string]any{"key": req.Key})
 }
 
@@ -150,7 +151,16 @@ func (s *Server) pgDeleteCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.invalidateInterceptScope()
 	writeJSON(w, 200, map[string]any{"deleted": key})
+}
+
+// invalidateInterceptScope reloads the intercept tool scope after a custom tool is
+// added or removed: under the default scope every custom tool is gated (GHSA-3gwj).
+func (s *Server) invalidateInterceptScope() {
+	if s.m != nil && s.m.interceptor != nil {
+		s.m.interceptor.Invalidate()
+	}
 }
 
 // testToolReq is a dry-run request from the editor: run the given (possibly unsaved)
