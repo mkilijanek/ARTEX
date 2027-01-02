@@ -56,9 +56,10 @@ The global "Approval Records", the in-task "Interception Approvals", and the app
 The bundled browser extension (`extension/`) turns your own browsing into agent-visible evidence: log into an authenticated target once (captchas, email OTP and 2FA included), and the captured requests/responses land in ARTEX's traffic store like proxy-recorded traffic, ready to search and bind to findings:
 
 - Load the unpacked extension from `extension/` (Chrome/Edge, Developer Mode → Load unpacked);
-- In the popup, set your ARTEX URL and token, then press **Start capture** on the tab you are browsing;
+- In the popup, set your ARTEX URL, token and the **task ID** the capture is evidence for, open the target in the tab, then press **Start capture**;
+- Capture scope: only requests to the tab's host at Start (with its subdomains) and to the hosts listed under "Additional hosts" are captured; other sites and ARTEX's own requests never are. ARTEX keeps only exchanges whose host is in the task's scope (`task_scope`), stores nothing while traffic capture is off (the extension then stops), and replaces credential headers, credential-named values and known secrets with a marker (an exchange it cannot redact safely keeps only metadata);
 - Use the site normally; text requests/responses are batched to `POST /api/traffic/ingest` (authenticated). Binary bodies (images, fonts) are skipped, bodies are truncated at 256 KiB, batches are capped at 50 entries;
-- Press **Stop** when done. Everything stays in your local traffic store.
+- Press **Stop** when done. The captured exchanges belong to the task: its agents can read them, other tasks' agents cannot.
 
 ## Asset sync (ScopeSentry)
 
@@ -186,6 +187,12 @@ cp config.example.json config.json   # fill in the database connection
 > isolation status is `unavailable` and the server warns at every start, every session and in the UI. Use the Docker
 > image to run tools as a separate user ([docs/tool-isolation.md](docs/tool-isolation.md)).
 
+> **LAB mode is not a trust boundary.** In the trusted administrator LAB mode (`ARTEX_INSECURE_ADMIN_LAB=1`) and with
+> `ARTEX_SANDBOX=off`, tools are not isolated from the server's secrets or privileges: tools running in LAB can read
+> the Compose secrets that are present in the environment of PID 1 / `start.sh`, and tools running as root are not
+> contained. LAB is not a protection against tools running as root. See
+> [docs/tool-isolation.md](docs/tool-isolation.md).
+
 ### Option 4: build the single binary from source
 
 ```bash
@@ -292,8 +299,10 @@ daemon. Check the daemon before every install and upgrade, as described in "Inst
 Docker daemon".
 
 Backups hold secrets (the dump has every user's data, `data/` the evidence and transcripts): keep them private.
-`umask 077` makes the files mode 0600; run the backup in a root shell with that umask (`sudo` does not always keep
-the caller's umask). The files and `backups/` then belong to root. By hand:
+`scripts/backup.sh` writes the dump and the data archive with mode 0600 and makes its output directory 0700,
+whatever the caller's umask (the default `backups/` is narrowed to 0700 if an older release left it wider; an existing
+directory named with `--output-dir` keeps its mode, the files in it are still 0600); `umask 077` in the line above also covers
+`backup.log`. The files and `backups/` then belong to root. By hand:
 
 ```bash
 sudo sh -c 'umask 077; scripts/backup.sh --with-data --stop-services'   # root: container-written files in data/ are not readable otherwise
@@ -615,6 +624,16 @@ server {
     }
 }
 ```
+
+**The event streams carry the session token in the URL.** The panel opens `/api/logs/stream`, `/api/exploration/activity/stream` and `/api/side-questions/{id}/events` with `EventSource`, which cannot set a header, so the token travels as `?token=...` (only on `GET`/`HEAD` of these three paths; every other route needs the `Authorization: Bearer` header). ARTEX itself never logs the query and answers these requests with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, but **your proxy sees the URL**. The default nginx `combined` log format writes `$request`, which includes the query, so log the path only:
+
+```nginx
+# $uri is the path without the query string; do not use $request, $request_uri or $args here
+log_format artex '$remote_addr [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent';
+access_log /var/log/nginx/artex.access.log artex;
+```
+
+nginx's `error_log` also prints the full request line (with the query) when an upstream error occurs on a stream, and a cache or CDN in front must not cache these paths; restrict who can read those logs until the streams stop using a URL token (a short-lived, purpose-bound stream ticket is planned as a separate issue after v0.9.0m). Treat a token that reached a log as exposed: changing the password ends every session of the account.
 
 > Only when SSE needs a different origin from the page (e.g. a dedicated subdomain) should you set `NEXT_PUBLIC_SSE_BASE` **at build time** (this variable is baked into the static bundle during `next build`; setting it at container runtime has no effect).
 

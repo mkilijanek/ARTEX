@@ -1,6 +1,8 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    # postgres:16-alpine pinned by its multi-arch index digest (#842, as #886 did for the Dockerfiles);
+    # Dependabot's docker updates move tag and digest together.
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     # The database has no network at all and does not listen on TCP: it is reached only
     # through a Unix socket in the pgsock volume, which the artex service also mounts.
     # There is therefore nothing to publish, and no other container can dial it.
@@ -40,6 +42,9 @@ services:
     # Docker's init as PID 1 reaps zombie processes, including orphaned tool processes and
     # what `docker exec` sessions leave behind. Without it, start.sh as PID 1 reaps them too.
     init: true
+    # A graceful stop is bounded by about 35 s: HTTP requests (5 s), tool processes (15 s), task runs (15 s).
+    # Docker's default of 10 s would kill the server before its stores are closed.
+    stop_grace_period: 45s
     # Upper bound on processes in the container; tool processes are held lower (4096) by the drop chain.
     pids_limit: 8192
     depends_on:

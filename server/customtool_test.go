@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"github.com/mkilijanek/artex/agent"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -123,6 +124,7 @@ func TestRunHTTPTool(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer srv.Close()
+	agent.AllowLocalURLForTest(t, srv.URL)
 
 	execRaw, _ := json.Marshal(map[string]any{
 		"method":  "POST",
@@ -178,6 +180,7 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 		_, _ = w.Write([]byte(big))
 	}))
 	defer srv.Close()
+	agent.AllowLocalURLForTest(t, srv.URL)
 
 	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL})
 	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)

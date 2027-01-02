@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/mkilijanek/artex/guard"
 	"log"
 	"net/http"
 	"net/url"
@@ -210,17 +211,22 @@ func TestWebFetchPolicyControlPlaneAndMetadata(t *testing.T) {
 			"http://10.9.8.7:5432/",                    // resolved DSN host : db port
 			"http://postgres:5432/",                    // DSN host by name
 			"http://10.77.0.5:" + ctl.port + "/",       // interface address : artex port
+			"http://10.77.0.5:8080/",                   // any other port on the panel's own subnet (never-list)
 			"http://169.254.169.254/latest/meta-data/", // metadata
 			"http://169.254.170.2/v2/credentials",      // ECS
 			"http://[::ffff:169.254.169.254]/",         // v4-mapped
 			"http://[64:ff9b::a9fe:a9fe]/",             // NAT64
 			"http://[2002:a9fe:a9fe::1]/",              // 6to4
+			"http://[64:ff9b:1::a9fe:a9fe]/",           // NAT64 local-use (RFC 8215) as /96
+			"http://[64:ff9b:1:a9fe:a9:fe00::]/",       // NAT64 local-use as /48
+			"http://[2001:0:cb00:7101::5601:5601]/",    // Teredo client
+			"http://[::a9fe:a9fe]/",                    // IPv4-compatible
 			"http://[fd00:ec2::254]/",                  // EC2 IPv6
 			"http://[fe80::1]/",                        // link-local
 			"http://100.100.100.200/",                  // Alibaba
 			"http://168.63.129.16/",                    // Azure
 		}
-		allowed := []string{"http://203.0.113.5/ok", "http://postgres:5433/", "http://10.77.0.5:8080/"}
+		allowed := []string{"http://203.0.113.5/ok", "http://postgres:5433/"}
 		out := fetchURLs(t, policyRI, px.URL(), append(append([]string{}, refused...), allowed...)...)
 		for i, u := range refused {
 			t.Run(u, func(t *testing.T) {
@@ -505,7 +511,9 @@ func roleHarnesses(t *testing.T) []roleHarness {
 			return err
 		}},
 		{"chat", func(ctx context.Context, p llm.Provider) error {
-			_, err := NewChatAgent(p, "fixture", dir, nil, 100000).Chat(ctx, "assistant", "sess-1", "message", 4, 0, false, nil)
+			ca := NewChatAgent(p, "fixture", dir, nil, 100000)
+			ca.SetGuard(guard.New()) // as server.go does for every conversation (#842)
+			_, err := ca.Chat(ctx, "assistant", "sess-1", "message", 4, 0, false, nil)
 			return err
 		}},
 	}

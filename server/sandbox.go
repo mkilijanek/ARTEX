@@ -66,6 +66,12 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 			info.ScopeDomains = append(info.ScopeDomains, d)
 		}
 	}
+	addExact := func(h string) {
+		if e := sandbox.ExactDomainEntry(h); e != "" && !seenDom[e] {
+			seenDom[e] = true
+			info.ScopeDomains = append(info.ScopeDomains, e)
+		}
+	}
 	addCIDR := func(c string) {
 		c = strings.TrimSpace(c)
 		if c != "" && !seenCIDR[c] {
@@ -75,8 +81,11 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 	}
 	// Only operator-approved rows grant egress: source 'manual' (operator) and
 	// 'agent' (goal agent from the task text). 'auto' rows are the conservative
-	// scope the worker's own inserted assets imply; granting egress from them
-	// would let the worker widen its own egress. A failure anywhere below leaves
+	// scope the worker's own inserted assets imply, and the scope the planner or
+	// main agent records through add_task_scope; granting egress from them would
+	// let an agent widen its own egress (#842). A stored row broader than the
+	// breadth guard of its source (db.TaskScopeBreadthError; e.g. a row written
+	// before the guard existed) is skipped: that narrows egress, never widens it. A failure anywhere below leaves
 	// the scope unresolved: it is recorded in ScopeErr, the lists are cleared and
 	// every sandbox exec / panel-side fetch of the task is refused (fail closed).
 	fail := func(what string, err error) agent.SandboxRunInfo {
@@ -86,32 +95,42 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 		info.ScopeErr = err
 		return info
 	}
-	rows, err := pg.Query(`SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,'') FROM task_scope WHERE task_id=$1 AND source IN ('agent','manual')`, tid)
+	rows, err := pg.Query(`SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), source FROM task_scope WHERE task_id=$1 AND source IN ('agent','manual')`, tid)
 	if err != nil {
 		return fail("task_scope query", err)
 	}
 	for rows.Next() {
-		var kind, dom, netStr, val string
-		if err := rows.Scan(&kind, &dom, &netStr, &val); err != nil {
+		var kind, dom, netStr, val, src string
+		if err := rows.Scan(&kind, &dom, &netStr, &val, &src); err != nil {
 			_ = rows.Close()
 			return fail("task_scope scan", err)
+		}
+		if kind == "root_domain" || kind == "subdomain" {
+			if dom == "" {
+				dom = val
+			}
+		} else if (kind == "cidr" || kind == "ip") && netStr == "" {
+			netStr = val
+		}
+		if err := db.TaskScopeBreadthError(kind, dom, netStr, src); err != nil {
+			log.Printf("[sandbox] task %s: %s scope row not used for egress: %v", taskID, src, err)
+			continue
 		}
 		switch kind {
 		// Company scope entries grant no egress here: the operator-approval record that
 		// freezes a company's hosts (task_scope_egress upstream) is not part of this
 		// port, and live company assets would let the planner widen egress by itself.
 		case "root_domain", "subdomain":
-			if dom != "" {
-				addDom(dom)
+			// A root domain covers its subdomains; a subdomain entry is "a single
+			// precise subdomain" (add_task_scope) and admits that host only, unless
+			// it is written as a wildcard ("*.x" or ".x"), which names the subdomains.
+			if d := strings.TrimSpace(dom); kind == "subdomain" && !strings.HasPrefix(d, "*.") && !strings.HasPrefix(d, ".") {
+				addExact(dom)
 			} else {
-				addDom(val)
+				addDom(dom)
 			}
 		case "cidr", "ip":
-			if netStr != "" {
-				addCIDR(netStr)
-			} else {
-				addCIDR(val)
-			}
+			addCIDR(netStr)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -119,27 +138,64 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 		return fail("task_scope rows", err)
 	}
 	_ = rows.Close()
-	rows, err = pg.Query(`SELECT kind, pattern FROM task_intercept_rules WHERE task_id=$1 AND enabled=true AND action='allow'`, tid)
+	// Block rules (the task's and the enabled global ones) travel in the CIDR list and
+	// win over the allow scope in every enforcement point (GHSA-2356-2275-mcx4).
+	addDeny := func(kind, pat string) {
+		for _, e := range sandbox.DenyRuleEntries(kind, pat) {
+			addCIDR(e)
+		}
+	}
+	rows, err = pg.Query(`SELECT action, kind, pattern FROM task_intercept_rules WHERE task_id=$1 AND enabled=true`, tid)
 	if err != nil {
 		return fail("task_intercept_rules query", err)
 	}
 	for rows.Next() {
-		var kind, pat string
-		if err := rows.Scan(&kind, &pat); err != nil {
+		var action, kind, pat string
+		if err := rows.Scan(&action, &kind, &pat); err != nil {
 			_ = rows.Close()
 			return fail("task_intercept_rules scan", err)
 		}
+		if action != "allow" {
+			addDeny(kind, pat)
+			continue
+		}
 		switch kind {
-		case "exact_domain", "domain_suffix":
+		case "exact_domain": // the host only, not its subdomains (GHSA-rh6h-27q3-r5hw)
+			addExact(pat)
+		case "domain_suffix":
 			addDom(pat)
 		// The single-address kind is exact_ip; NewEgressPolicy reads a bare address as a host prefix.
 		case "cidr", "ip", "exact_ip":
+			// The breadth guardrail of operator scope lines (db.ParseScopeLine: IPv4 >= /16,
+			// IPv6 >= /32) applies to allow rules too: a rule like 0.0.0.0/0 or ::/0 grants
+			// no egress (it is logged and skipped; the rest of the scope stands).
+			if _, err := db.ParseScopeLine(strings.TrimSpace(pat)); err != nil {
+				log.Printf("[sandbox] task %s: allow rule %q grants no egress: %v", taskID, pat, err)
+				continue
+			}
 			addCIDR(pat)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
 		return fail("task_intercept_rules rows", err)
+	}
+	_ = rows.Close()
+	rows, err = pg.Query(`SELECT kind, pattern FROM asset_intercept_rules WHERE enabled=true`)
+	if err != nil {
+		return fail("asset_intercept_rules query", err)
+	}
+	for rows.Next() {
+		var kind, pat string
+		if err := rows.Scan(&kind, &pat); err != nil {
+			_ = rows.Close()
+			return fail("asset_intercept_rules scan", err)
+		}
+		addDeny(kind, pat)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fail("asset_intercept_rules rows", err)
 	}
 	_ = rows.Close()
 	return info

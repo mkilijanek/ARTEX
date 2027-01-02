@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -278,16 +279,20 @@ type Manager struct {
 	braveKey         string
 	tavilyKey        string
 	webSearchProxy   string
-	// globalProxy is the egress proxy all target traffic routes through
+	// globalProxy is the egress proxy for the target traffic the server sends itself
 	// (http/https/socks5, optional user:pass). Empty = direct. When traffic
 	// capture is on it becomes the MITM's upstream; when capture is off it is
-	// injected into WebFetch directly; tools reach it through the forwarder. See ProxyAddr.
+	// injected into WebFetch directly; local tools reach it through the forwarder. See ProxyAddr.
+	// Commands in sandbox task workers (ARTEX_SANDBOX=required) never use it: they leave through
+	// the task's egress proxy, which connects directly (GHSA-69mv-fq27-cmv9, docs/SANDBOX.md).
 	globalProxy string
 	// egress is the credential-free forwarder tools use while capture is off and a global proxy is
 	// set; egressAddr is the host:port tools are pointed at (the forwarder's address, or the default
 	// when it is disabled or could not start, so tool egress fails visibly). See ToolProxyAddr.
 	egress     *traffic.Forwarder
 	egressAddr string
+
+	engines []*Engine // registered by NewEngine; Close waits for their task routines
 }
 
 // Settings keys the UI toggles at runtime.
@@ -299,8 +304,8 @@ const (
 	settingBraveKey            = "brave_search_api_key"
 	settingTavilyKey           = "tavily_search_api_key"
 	settingWebSearchProxy      = "web_search_proxy"
-	// settingGlobalProxy is the global egress proxy for all target traffic
-	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
+	// settingGlobalProxy is the global egress proxy for server-side target traffic
+	// (http/https/socks5; not sandboxed task commands). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.
 	settingGlobalProxy = "global_proxy"
 	settingWorkers     = "workers"
@@ -426,23 +431,29 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 		log.Printf("[detect] recovered stopped=%d queued=%d", stopped, queued)
 	}
 	m := &Manager{interruptedRetests: interrupted, dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), toolRAG: newToolRAGWriter(pg.InsertToolRAGObservation), egressAddr: traffic.DefaultEgressAddr}
+	// Global egress proxy (default: direct), read before the recorder starts so
+	// it never serves a request without it (GHSA-mrm4-399q-c43x). A failed read
+	// is not "unset": the server starts with the refusing placeholder, as for a
+	// bad stored value, and can be recovered from the settings page.
+	gp, err := loadGlobalProxy(func(string) (string, bool, error) { return readGlobalProxySetting(pg) })
+	if err != nil {
+		log.Printf("[proxy] ERROR: %v", err)
+		gp = unreadGlobalProxy
+	}
+	m.globalProxy = gp
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
-			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
-				if taskID <= 0 {
-					return false, errors.New("archived traffic staging log is missing the task ID")
-				}
-				task, taskErr := pg.GetTask(taskID)
-				if taskErr != nil {
-					return false, taskErr
-				}
-				// Archived/permanently deleted tasks are hidden from GetTask. A
-				// restored task is visible and needs the staged traffic put back.
-				return task == nil, nil
+			err = tr.RecoverHostDeleteStages(func(archiveID, taskID int64) (traffic.ArchiveOutcome, error) {
+				return trafficArchiveOutcome(pg, dir, archiveID, taskID)
 			})
+			if traffic.OnlyRejectedStages(err) {
+				// Refused journals are left in place with their files; nothing was replayed from them.
+				log.Printf("[traffic] start-up recovery refused delete-staging journals: %v", err)
+				err = nil
+			}
 			if err != nil {
 				_ = tr.Close()
 				_ = pg.Close()
@@ -454,7 +465,14 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 			if err := tr.PublishCA(filepath.Join(dir, "public")); err != nil {
 				log.Printf("[traffic] the CA certificate could not be published for tools: %v", err)
 			}
+			// Agent reads act for the task of their run, or of the finding
+			// that triggered them (GHSA-g4mw-cg56-22h8).
+			tr.SetReadScope(trafficReadTask)
 			m.traffic = tr
+			applyRecorderUpstream(tr, gp)
+			// Direct dials stay refused until the server installs the control-plane
+			// denylist (registerTargetPolicy): its inputs are not known yet.
+			tr.SetDialCheck(traffic.DenyAllDials)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -485,25 +503,60 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingTavilyKey); ok {
 		m.tavilyKey = v
 	}
-	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
+	if v, ok, err := readWebSearchProxySetting(pg); err != nil {
+		log.Printf("[proxy] ERROR: reading the stored web search proxy failed: %v", err)
+		m.webSearchProxy = unreadWebSearchProxy
+	} else if ok {
 		m.webSearchProxy = v
 	}
-	// Global egress proxy (default: direct). When capture is on, feed it to the
-	// MITM as its upstream so recorded traffic exits through it; when capture is
-	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
-	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
-		m.globalProxy = strings.TrimSpace(v)
-	}
-	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] global proxy %q invalid, ignored: %v", m.globalProxy, err)
-		}
+	if m.traffic == nil && m.GlobalProxyError() != "" {
+		log.Printf("[proxy] ERROR: %s", m.GlobalProxyError())
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
 	return m, nil
+}
+
+// unreadGlobalProxy stands in for a stored global proxy that could not be read. It never validates,
+// so every path treats it as unusable, and saving the settings form back does not write it.
+const unreadGlobalProxy = "unread-global-proxy-setting"
+
+// readGlobalProxySetting reads the stored global proxy at startup; tests replace it to fail the read.
+var readGlobalProxySetting = func(pg *pgdb.DB) (string, bool, error) { return pg.GetSetting(settingGlobalProxy) }
+
+// unreadWebSearchProxy stands in for a stored web search proxy that could not be read, as
+// unreadGlobalProxy does for the global one.
+const unreadWebSearchProxy = "unread-web-search-proxy-setting"
+
+// readWebSearchProxySetting reads the stored web search proxy at startup; tests replace it to fail the read.
+var readWebSearchProxySetting = func(pg *pgdb.DB) (string, bool, error) { return pg.GetSetting(settingWebSearchProxy) }
+
+// loadGlobalProxy reads the saved global egress proxy ("" = direct). When
+// capture is on it is the recorder's upstream, so recorded traffic exits
+// through it; when capture is off, ProxyAddr hands it to agents directly. A
+// read error is returned: whether a proxy is configured is then unknown, and
+// assuming none would send traffic out directly.
+func loadGlobalProxy(get func(string) (string, bool, error)) (string, error) {
+	v, ok, err := get(settingGlobalProxy)
+	if err != nil {
+		return "", fmt.Errorf("read the global egress proxy setting: %w", err)
+	}
+	if !ok {
+		return "", nil
+	}
+	return strings.TrimSpace(v), nil
+}
+
+// applyRecorderUpstream gives the recorder its upstream before it starts. An
+// invalid saved proxy leaves the recorder refusing requests (fail closed, see
+// traffic.SetUpstreamProxy) until a valid one is saved. The value is not
+// logged: it may carry the proxy's credentials.
+func applyRecorderUpstream(tr *traffic.Traffic, globalProxy string) {
+	if err := tr.SetUpstreamProxy(globalProxy); err != nil {
+		log.Printf("[proxy] the saved global egress proxy is invalid; the recording proxy refuses every request until a valid one is saved in Settings")
+	}
 }
 
 // TrafficEnabled reports whether traffic capture is on (default off). When off,
@@ -608,6 +661,15 @@ func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, proxy stri
 	return m.webSearchOn, backend, m.braveKey, m.tavilyKey, m.webSearchProxy
 }
 
+// WebSearchProxyError says why the stored web search proxy cannot be used, or "".
+func (m *Manager) WebSearchProxyError() string {
+	_, _, _, _, proxy := m.WebSearch()
+	if p := strings.TrimSpace(proxy); p == "" || validWebSearchProxy(p) {
+		return ""
+	}
+	return "the stored web search proxy is unusable: search backends that use it are disabled until it is corrected or cleared in the settings"
+}
+
 // WebSearchOpts returns the config as the agent-package struct the server pushes
 // into each agent. Disabled when off, or when a keyed backend is selected without
 // its key (so a half-configured backend never silently drops the tool at session build).
@@ -621,7 +683,17 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	}
 	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
 	if backend == deepSeekWebSearchBackend {
-		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
+		// The profile key travels only on the profile's own route (GHSA-rp7j), never the web-search proxy.
+		var ok bool
+		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel, o.Proxy, ok = m.deepSeekProfileRoute()
+		if on && !ok {
+			log.Printf("[websearch] disabled: the active LLM profile's proxy is not a valid proxy URL")
+			o.Enabled = false
+		}
+	} else if on && strings.TrimSpace(proxy) != "" && !validWebSearchProxy(strings.TrimSpace(proxy)) {
+		// A stored value that does not parse (saved by an earlier version, or restored) must not silently go direct.
+		log.Printf("[websearch] disabled: the saved web search proxy is not a valid proxy URL")
+		o.Enabled = false
 	}
 	return o
 }
@@ -633,12 +705,12 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 // states the requirement and the user decides. A profile that can't serve it
 // simply fails at search time (or at the settings page's Test button), which is
 // the same feedback every other backend gives for a bad key.
-func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
+func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model, proxy string) {
 	p, err := m.pg.ActiveProfile()
 	if err != nil || p == nil {
-		return "", "", ""
+		return "", "", "", ""
 	}
-	return p.BaseURL, p.APIKey, p.Model
+	return p.BaseURL, p.APIKey, p.Model, p.Proxy
 }
 
 // SetWebSearch persists and applies the web-search settings. braveKey, tavilyKey, and
@@ -646,6 +718,12 @@ func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
 // key/proxy; pass a pointer to "" to clear). Callers must rebuild agents (applyLLM)
 // afterwards so the settings take effect.
 func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, proxy *string) error {
+	// Validate before anything is stored (GHSA-rp7j): an unparseable proxy is refused, not saved.
+	if proxy != nil {
+		if p := strings.TrimSpace(*proxy); p != "" && !validWebSearchProxy(p) {
+			return ErrInvalidWebSearchProxy
+		}
+	}
 	backend = strings.TrimSpace(backend)
 	if backend == "" {
 		backend = defaultWebSearchBackend
@@ -813,7 +891,64 @@ func (m *Manager) ProxyAddr() string {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if globalProxyUnusable(m.globalProxy) {
+		return blockedProxyAddr
+	}
 	return m.globalProxy
+}
+
+// TaskProxyAddr is ProxyAddr for the in-process tools of taskID: with capture on
+// it carries the task's attribution marker, so what they record is visible to
+// that task's agents (traffic.TaskProxyAddr). It holds a credential of this
+// process and must not be logged or shown to a model.
+func (m *Manager) TaskProxyAddr(taskID int64) string {
+	if m.traffic != nil && m.TrafficEnabled() {
+		return m.traffic.TaskProxyAddr(taskID)
+	}
+	return m.ProxyAddr()
+}
+
+// BeginToolCall registers a custom-tool call of taskID with the traffic recorder, which
+// then removes the call's secrets from what it stores and indexes (traffic.BeginToolCall).
+// marked is false when capture is off: nothing is recorded, so there is nothing to
+// protect. With marked true, addr is the proxy address the call must use; it is "" when
+// the recorder could not mark the call, which the caller must treat as a refusal.
+// addr holds a credential of this process and must not be logged or shown to a model.
+func (m *Manager) BeginToolCall(taskID int64, c traffic.ToolCall) (addr string, end func(), marked bool) {
+	if m.traffic != nil && m.TrafficEnabled() {
+		addr, end = m.traffic.BeginToolCall(taskID, c)
+		return addr, end, true
+	}
+	return "", func() {}, false
+}
+
+// isRecorderProxy reports whether proxyStr (a proxy URL, with or without a marker) is the
+// address of the traffic recorder.
+func (m *Manager) isRecorderProxy(proxyStr string) bool {
+	if m == nil || m.traffic == nil {
+		return false
+	}
+	norm := func(raw string) string {
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		return strings.ToLower(u.Host)
+	}
+	a, b := norm(proxyStr), norm(m.traffic.ProxyAddr())
+	return a != "" && a == b
+}
+
+// trafficReadTask names the tasks an agent read of the traffic store acts for: the
+// caller task scope of the run (delegateCallerTasks: its own task, a retest's, or
+// the tasks recorded for a trigger-created conversation, on every turn of it).
+// A scoped run with no task reads nothing; an unscoped one (operator
+// conversation) is refused by the agent tools and reads evidence like the panel.
+func trafficReadTask(ctx context.Context) ([]int64, bool) {
+	return delegateCallerTasks(ctx)
 }
 
 // ToolProxyAddr returns the proxy address tool processes get, as ProxyAddr but never the operator's
@@ -899,6 +1034,28 @@ func (m *Manager) ProxyCACert() string {
 	return m.traffic.CACertPath()
 }
 
+// blockedProxyAddr is what ProxyAddr gives instead of an unusable global proxy. It never resolves
+// (".invalid", port 0), so a client that uses it fails with this name in its error. "" would mean
+// direct, and the stored value could dial a part of its own password as a host.
+const blockedProxyAddr = "http://global-proxy-invalid.invalid:0"
+
+func globalProxyUnusable(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	_, err := traffic.ValidateProxyURL(raw)
+	return err != nil
+}
+
+// GlobalProxyError says why requests through the global proxy are being refused, or "". It never
+// quotes the stored value.
+func (m *Manager) GlobalProxyError() string {
+	if !globalProxyUnusable(m.GlobalProxy()) {
+		return ""
+	}
+	return traffic.ErrUnusableUpstream.Error()
+}
+
 // GlobalProxy returns the configured global egress proxy URL (empty = direct).
 func (m *Manager) GlobalProxy() string {
 	m.mu.RLock()
@@ -933,7 +1090,20 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 	return nil
 }
 
+// Close stops the task routines of this manager's engines and waits for them (bounded), then closes the stores.
 func (m *Manager) Close() error {
+	// First, and without the Manager lock, which the routines take: they still write to the database and the data
+	// directory while they wind down.
+	m.mu.RLock()
+	engines := slices.Clone(m.engines)
+	m.mu.RUnlock()
+	var engineErr error
+	for _, e := range engines {
+		engineErr = errors.Join(engineErr, e.Close(engineCloseTimeout))
+	}
+	if engineErr != nil {
+		log.Printf("[manager] %v", engineErr) // the stores are closed all the same
+	}
 	// The observation writer stops first: it drains into the open database (bounded),
 	// and no insert can run once the pool below is closed. It takes no Manager lock.
 	m.toolRAG.Close()
@@ -945,7 +1115,7 @@ func (m *Manager) Close() error {
 	if m.egress != nil {
 		m.egress.Close()
 	}
-	return m.pg.Close()
+	return errors.Join(engineErr, m.pg.Close())
 }
 
 // isTerminalStatus reports whether a task status is terminal (done/failed/timeout).

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -77,6 +78,8 @@ func TestWebFetchPolicyDeniesEveryDatabaseEndpoint(t *testing.T) {
 			t.Setenv("ARTEX_PG_DSN", dsn)
 			res := newFakeResolver(map[string][]string{dbPrimary: {"203.0.113.10"}, dbStandby: {"203.0.113.11"}})
 			setTestTargetPolicy(t, staticRules(nil, nil), testControlPlane("1", res), false)
+			// Any other loopback port is refused by the never-list; this one listener is the test's own.
+			AllowLocalForTest(t, netip.MustParseAddrPort("127.0.0.1:7000"))
 			for _, dest := range []string{
 				"http://203.0.113.10:5432/",      // primary on its port
 				"http://203.0.113.11:6432/",      // fallback endpoint on its port
@@ -132,11 +135,13 @@ func TestWebFetchPolicySocketDatabaseHostKeepsItsLocalPortDenied(t *testing.T) {
 	clearPGEnv(t)
 	t.Setenv("ARTEX_PG_DSN", "")
 	setTestTargetPolicy(t, staticRules(nil, nil), testControlPlane("1", nil), false)
+	AllowLocalForTest(t, netip.MustParseAddrPort("127.0.0.1:5432"))
 	requireControlPlane(t, "http://127.0.0.1:5432/", false) // no DSN, nothing to protect
 	t.Setenv("ARTEX_PG_DSN", "postgres://artex:pw@/artex?host=/var/run/postgresql&sslmode=disable")
 	setTestTargetPolicy(t, staticRules(nil, nil), testControlPlane("1", nil), false)
 	requireControlPlane(t, "http://127.0.0.1:5432/", true)
 	requireControlPlane(t, "http://10.77.0.5:5432/", true)
+	AllowLocalForTest(t, netip.MustParseAddrPort("127.0.0.1:5433")) // any other loopback port is the never-list's
 	requireControlPlane(t, "http://127.0.0.1:5433/", false)
 	requireControlPlane(t, "http://203.0.113.11:5432/", false) // the socket says nothing about remote hosts
 	t.Setenv("ARTEX_PG_DSN", "postgres://artex:pw@/artex?host=/var/run/postgresql,"+dbStandby+"&port=5432,6432&sslmode=disable")

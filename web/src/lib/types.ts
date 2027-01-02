@@ -343,6 +343,13 @@ export interface WorkspaceEntry {
 export interface WorkspaceListing {
   path: string;
   entries: WorkspaceEntry[];
+  // A listing is bounded (#842): truncated says entries were left out of this reply, total_seen counts the entries
+  // the server looked at (a lower bound when total_exact is false), next_after is the cursor of the following page.
+  // Absent from servers that predate the bound.
+  truncated?: boolean;
+  total_seen?: number;
+  total_exact?: boolean;
+  next_after?: string;
 }
 export interface WorkspaceFile {
   path: string;
@@ -1094,9 +1101,14 @@ export interface Settings {
   tavily_search_api_key?: string;
   // Dedicated egress proxy (http/https/socks5) for reaching search endpoints; unrelated to the MITM proxy that records traffic. Empty = direct.
   web_search_proxy?: string;
-  // Global egress proxy (http/https/socks5, may carry user:pass) that all target traffic goes
-  // through. Acts as the MITM upstream when traffic capture is on; injected directly into the agent's bash/WebFetch when capture is off. Empty = direct.
+  // Global egress proxy (http/https/socks5, may carry user:pass) for the target traffic the server sends itself
+  // (WebFetch; local tools only with ARTEX_SANDBOX=off). Acts as the MITM upstream when traffic capture is on; used directly
+  // when capture is off. Sandboxed task commands never use it (see global-proxy-scope.mjs). Empty = direct.
   global_proxy?: string;
+  /** Why requests through the global proxy are refused, or "". */
+  global_proxy_error?: string;
+  /** Why searches through web_search_proxy are disabled, or "". */
+  web_search_proxy_error?: string;
   python_interpreter?: string; // python interpreter path for custom script tools (empty = detect at runtime)
   workers?: number; // concurrent worker agent count (default 3); applies to tasks started afterwards
   // Task concurrency cap: max simultaneously "running" tasks. Off = unlimited; on, new tasks beyond the limit queue and start automatically when a slot frees up.

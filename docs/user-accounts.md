@@ -53,8 +53,12 @@ before the upgrade keep their stored author.
 
 - The existing account becomes the admin with no action and no data loss (migration `5008_users.sql`; the administrator
   is seeded from the stored password hash). Details and the rollback recipe: [schema-upgrade.md](schema-upgrade.md).
-- Sessions issued before the upgrade stay valid for the admin until they expire (at most 7 days) or until the first
-  admin password change, whichever comes first. They carry no account id, so they are accepted for the admin only.
+- Sessions issued before the upgrade to v0.8.6m (tokens without an account id) are no longer accepted from v0.9.0m
+  (GHSA-wvw6-2jj4-h35g). Sessions issued by v0.8.6m to v0.8.9m carry the account id and stay valid after an upgrade to
+  v0.9.0m until they expire; only an install upgraded straight from v0.8.5m or older asks the admin to log in once.
+- A session token is accepted only when it carries the account id, the token version and its issue time, the issue
+  time is not in the future, and it lives at most 7 days from that time. A token without them, or with a longer
+  lifetime, is refused whoever signed it.
 - The legacy `auth.password_hash` setting is kept in step for one release so a downgrade brings back no old password.
   `reset-password.sh` updates both places.
 - Chats, tasks and findings are shared: every analyst sees every task, chat and finding. Per-user or per-task
@@ -71,6 +75,52 @@ before the upgrade keep their stored author.
   tools are then refused, except in sessions an administrator starts in the trusted administrator LAB mode (see
   `tool-isolation.md`). The
   Archived tab and the Archive actions of the Tasks page are shown to the admin only.
+
+## Ending every session (signing-key rotation)
+
+*(Q-WVW6 variant E, GHSA-wvw6-2jj4-h35g, #874; v0.9.0m.)* A session token is signed with a key derived from **two**
+secrets: `jwt.key` (next to the executable, mode 0600, never in the data directory or in a backup) and a random
+256-bit secret stored in the database, in the `settings` table under the key `auth.signing_secret_v1`. The key is
+HKDF-SHA256 over both (the database secret as input, `jwt.key` as salt, a fixed label for domain separation), so
+neither one alone can sign a token: a leaked `jwt.key`, or a leaked database dump, is not enough. Someone who holds
+**both** (for example root on the server, who can read the file and the database) can still sign a token for any
+account; treat that as a compromise of every account. Disabling, deleting or resetting an account ends that account's
+sessions.
+
+The database secret is created once, at the first start of v0.9.0m, with `crypto/rand`, under the schema lock and with
+insert-if-absent plus a re-read, so two instances starting together end with one secret. It is never logged, never
+returned by an API (`GET /api/settings` lists only named options) and cannot be set through `PUT /api/settings`.
+It **is** in every database dump, because the dump holds the whole `settings` table; protect dumps like the rest of the
+database. If the secret is missing, unreadable or malformed while the server runs, the server refuses to issue and to
+verify tokens (`503` on authenticated requests, on login, on setup and on a password change; the password change checks first, so the password stays unchanged; the log line is written at most once a minute) and never falls back to `jwt.key` alone. It does not
+re-create the secret at run time; restart the server to create a missing one (this ends every session).
+
+To end **all** sessions, including any token signed outside the panel with a stolen key, rotate **either** half:
+
+- *`jwt.key`* (the usual way): stop the panel (`artex`), remove `jwt.key` (`/app/jwt.key` in the container, or recreate
+  the container, which does not keep it), start the panel. It writes a new random key and logs
+  `[auth] new JWT key written to ...`.
+- *The database secret*: stop the panel, run `DELETE FROM settings WHERE key = 'auth.signing_secret_v1';` in
+  PostgreSQL, start the panel; the start creates a new one. Use this if the database (a dump, a backup) may have been
+  read. If you suspect both halves, rotate both.
+
+Every session ends and every user logs in again. The browser device cookie used by the login throttle is signed with
+the same derived key, so after a rotation each browser is throttled by its source address until its next successful
+login.
+
+**Restoring a backup.** A dump holds the database secret of the moment it was taken, and backups do not contain
+`jwt.key`. Restoring an older database therefore brings back the older secret: a token signed under the current secret
+is refused (users log in again), and a token signed under the older secret verifies again if its `jwt.key` is still the
+one in use and the account's `token_version` matches. A kept container keeps its `jwt.key`, so recreate containers
+after a restore (see [schema-upgrade.md](schema-upgrade.md)): the new `jwt.key` ends every session whatever the
+database held.
+
+**Upgrade and rollback.** The first start of v0.9.0m invalidates every session once (the tokens of v0.8.9m are signed
+with `jwt.key` alone): every user logs in again. Rolling back to v0.8.9m ignores the database secret, so tokens issued
+by v0.9.0m are invalid there and users log in again; the row stays in `settings`, is ignored by v0.8.9m and is used
+again when v0.9.0m starts.
+
+A server-side session store with logout (variant D) is planned after v0.9.0m.
 
 ## Limits of the separation
 
@@ -93,7 +143,10 @@ The roles separate the API. They do not make an analyst unable to run code:
    (`create_skill`, `update_skill_file`, `create_custom_tool`, `update_custom_tool`, `create_mcp`, `update_mcp`) stop at
    an approval that only the admin can decide; an analyst sees the item with its content redacted. Because sessions
    have no owner, an analyst can still post into a conversation an admin started, and a model's tool-call arguments
-   for these tools are visible in shared conversations.
+   for these tools are visible in shared conversations. Runs of the custom tool editor's test button are recorded
+   under `custom_tool_test` with the same treatment: the record (command, script or request, with stored
+   credentials masked) is shown to the admin only, an approval for it is decided by the admin only, and it is not
+   offered on a chat bridge.
 4. **Workspace** is limited for analysts to `tasks`, `sessions`, `spill`, `drafts` and `noa`; the admin sees the whole
    data directory.
 5. **LLM Recording and Tool Execution** are visible to analysts and show raw prompts and command lines (the recorder

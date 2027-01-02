@@ -23,7 +23,7 @@ import (
 )
 
 // Adversarial tests of the account model (issue #77): an analyst who tries the admin routes, who tries to raise the
-// role, tokens after delete, disable, password change and a role change, the legacy token, the login throttle, IDOR on
+// role, tokens after delete, disable, password change and a role change, the refused legacy token, the login throttle, IDOR on
 // the account routes, secrets in logs and in analyst-visible responses.
 
 type acctRig struct {
@@ -371,10 +371,14 @@ func TestRoleComesFromTheRowNotTheToken(t *testing.T) {
 	g := newAcctRig(t)
 	id, _, _ := g.analystSession("gina")
 	u := g.userRow(id)
+	sk, err := g.s.sessionKey() // signed with the real (derived) key, so only the claims are what is forged
+	if err != nil {
+		t.Fatal(err)
+	}
 	forged, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub": u.Username, "uid": u.ID, "tv": u.TokenVersion, "role": "admin", "roles": []string{"admin"}, "admin": true,
 		"exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(),
-	}).SignedString(g.s.jwtKey)
+	}).SignedString(sk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,12 +424,17 @@ func TestRoleComesFromTheRowNotTheToken(t *testing.T) {
 func TestLegacyAndMalformedTokens(t *testing.T) {
 	g := newAcctRig(t)
 	if w := g.call("GET", "/api/auth/me", g.adminTok, nil); w.Code != 200 || decodeBody(t, w)["role"] != "admin" {
-		t.Fatalf("the legacy administrator token is refused: %d", w.Code)
+		t.Fatalf("the administrator token is refused: %d", w.Code)
 	}
 	id, _, _ := g.analystSession("hank")
+	sk, err := g.s.sessionKey() // the real key: these tokens are refused for their claims, not for a wrong signature
+	if err != nil {
+		t.Fatal(err)
+	}
 	sign := func(c jwt.MapClaims) string {
+		c["iat"] = time.Now().Unix()
 		c["exp"] = time.Now().Add(time.Hour).Unix()
-		tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString(g.s.jwtKey)
+		tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, c).SignedString(sk)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -433,6 +442,9 @@ func TestLegacyAndMalformedTokens(t *testing.T) {
 	}
 	admin, _ := g.s.m.pg.AdminUser(context.Background())
 	for name, tok := range map[string]string{
+		// GHSA-wvw6-2jj4-h35g: the legacy sub-only token is refused even for the administrator at token version 0,
+		// the state of a fresh or upgraded install (it was accepted until v0.9.0m).
+		"legacy token naming the administrator":  sign(jwt.MapClaims{"sub": "ARTEX"}),
 		"legacy token naming an analyst":         sign(jwt.MapClaims{"sub": "hank"}),
 		"legacy token with another name":         sign(jwt.MapClaims{"sub": "root"}),
 		"legacy admin name in another case":      sign(jwt.MapClaims{"sub": "artex"}),
@@ -449,13 +461,14 @@ func TestLegacyAndMalformedTokens(t *testing.T) {
 			t.Errorf("%s: %d, want 401", name, w.Code)
 		}
 	}
-	// The first administrator password change ends the legacy token; a login gives a token with identity claims.
+	// The first administrator password change ends the administrator's token version 0 session; the response carries a
+	// fresh token.
 	cp := g.call("POST", "/api/auth/change-password", g.adminTok, map[string]string{"old_password": testAdminPassword, "new_password": "Brand-new-admin-1"})
 	if cp.Code != 200 {
 		t.Fatalf("admin change: %d %s", cp.Code, cp.Body.String())
 	}
 	if w := g.call("GET", "/api/auth/me", g.adminTok, nil); w.Code != 401 {
-		t.Fatalf("the legacy token survived the administrator's password change: %d", w.Code)
+		t.Fatalf("the token version 0 token survived the administrator's password change: %d", w.Code)
 	}
 	if w := g.call("GET", "/api/auth/me", decodeBody(t, cp)["token"].(string), nil); w.Code != 200 {
 		t.Fatalf("the fresh admin token: %d", w.Code)

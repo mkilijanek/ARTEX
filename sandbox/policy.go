@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mkilijanek/artex/ipembed"
 )
 
 // Metadata and reserved private prefixes denied by default unless explicitly
@@ -133,16 +135,57 @@ type EgressPolicy struct {
 	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 	Dialer   func(ctx context.Context, network, addr string) (net.Conn, error)
 	Logger   *EgressLogger
+
+	// ExactDomains admit only the name itself (entries given as ExactDomainEntry);
+	// Domains are suffixes that also admit every subdomain.
+	ExactDomains []string
+
+	// Never lists prefixes refused whatever the scope, on top of neverPrefixes
+	// (GHSA-x658); LocalNever, when set, adds prefixes read at decision time (the
+	// egress proxy's own networks) and refuses everything when it fails.
+	Never      []netip.Prefix
+	LocalNever func() ([]netip.Prefix, error)
+	// deny holds the operator block rules (DenyRuleEntries), checked before the scope.
+	deny []denyRule
 }
 
-// NewEgressPolicy parses comma-separated domain suffixes and IP/CIDR entries.
+// ExactDomainPrefix marks a scope domain entry that admits only the name itself,
+// not its subdomains (an exact_domain allow rule). It travels inside the domain
+// list (ARTEX_SCOPE_DOMAINS, the container scope fingerprint), so an exact and a
+// suffix entry for one name differ everywhere. An egress proxy that predates it
+// reads "=host" as a suffix no real host name matches: it denies (fails closed).
+const ExactDomainPrefix = "="
+
+// ExactDomainEntry returns the scope domain entry admitting only host, or "" for
+// an empty host.
+func ExactDomainEntry(host string) string {
+	h := normalizeExactDomain(host)
+	if h == "" {
+		return ""
+	}
+	return ExactDomainPrefix + h
+}
+
+func normalizeExactDomain(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+// NewEgressPolicy parses comma-separated domain suffixes, exact domains
+// (ExactDomainEntry) and IP/CIDR entries.
 func NewEgressPolicy(taskID string, domains, cidrs []string, logger *EgressLogger) (*EgressPolicy, error) {
 	p := &EgressPolicy{
 		TaskID: taskID,
 		Logger: logger,
 	}
 	for _, d := range domains {
-		d = strings.ToLower(strings.TrimSpace(d))
+		d = strings.TrimSpace(d)
+		if rest, ok := strings.CutPrefix(d, ExactDomainPrefix); ok {
+			if h := normalizeExactDomain(rest); h != "" {
+				p.ExactDomains = append(p.ExactDomains, h)
+			}
+			continue
+		}
+		d = strings.ToLower(d)
 		d = strings.TrimPrefix(d, "*.")
 		d = strings.TrimPrefix(d, ".")
 		d = strings.TrimSuffix(d, ".")
@@ -153,6 +196,14 @@ func NewEgressPolicy(taskID string, domains, cidrs []string, logger *EgressLogge
 	for _, raw := range cidrs {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
+			continue
+		}
+		if strings.HasPrefix(raw, DenyPrefix) {
+			r, err := parseDenyEntry(raw)
+			if err != nil {
+				return nil, err
+			}
+			p.deny = append(p.deny, r)
 			continue
 		}
 		if strings.Contains(raw, "/") {
@@ -190,6 +241,11 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 	if h == "" {
 		return false
 	}
+	for _, exact := range p.ExactDomains {
+		if h == exact {
+			return true
+		}
+	}
 	for _, suffix := range p.Domains {
 		if h == suffix || strings.HasSuffix(h, "."+suffix) {
 			return true
@@ -198,8 +254,36 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 	return false
 }
 
+// HostInScope reports whether host, a name or a literal IP, is in the task's
+// scope by its name or CIDRs alone, without resolving it: for checking where
+// already-captured traffic went (the traffic ingest, GHSA-8rf2-rphq-f7j4),
+// never for admitting a connection (CheckURL).
+func (p *EgressPolicy) HostInScope(host string) bool {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return p.ipInScopeCIDR(addr)
+	}
+	return p.domainAllowed(host)
+}
+
+// ipInScopeCIDR reports whether addr is in the scope CIDRs. An IPv6 address in scope
+// that embeds a default-denied IPv4 address (NAT64, 6to4, Teredo, ISATAP, ::a.b.c.d)
+// is in scope only if that IPv4 address is too: scoping 64:ff9b::/96 to reach public
+// IPv4 through NAT64 must not open loopback or metadata through it (GHSA-73vq).
 func (p *EgressPolicy) ipInScopeCIDR(addr netip.Addr) bool {
 	addr = addr.Unmap()
+	if !p.cidrsContain(addr) {
+		return false
+	}
+	for _, f := range ipembed.Forms(addr)[1:] {
+		if isDefaultDeniedAddr(f) && !p.cidrsContain(f) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *EgressPolicy) cidrsContain(addr netip.Addr) bool {
 	for _, pfx := range p.CIDRs {
 		if pfx.Contains(addr) {
 			return true
@@ -261,8 +345,14 @@ func (p *EgressPolicy) AllowedAddrs(host string, addrs []netip.Addr) ([]netip.Ad
 	if h == "" {
 		return nil, errors.New("egress denied: empty host")
 	}
+	if err := p.deniedName(h); err != nil {
+		return nil, err
+	}
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.WithZone("").Unmap()
+		if err := p.refuseAddr(addr); err != nil {
+			return nil, err
+		}
 		if !p.ipInScopeCIDR(addr) {
 			return nil, fmt.Errorf("egress denied: IP %s is not in task scope CIDRs", addr)
 		}
@@ -274,9 +364,15 @@ func (p *EgressPolicy) AllowedAddrs(host string, addrs []netip.Addr) ([]netip.Ad
 	if len(addrs) == 0 {
 		return nil, nil
 	}
+	if err := p.deniedAddrs(addrs); err != nil {
+		return nil, err
+	}
 	var out []netip.Addr
 	for _, a := range addrs {
 		a = a.WithZone("").Unmap()
+		if p.neverAddr(a) != nil {
+			continue
+		}
 		if p.ipInScopeCIDR(a) || !isDefaultDeniedAddr(a) {
 			out = append(out, a)
 		}
@@ -296,10 +392,16 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	if h == "" {
 		return netip.Addr{}, errors.New("egress denied: empty host")
 	}
+	if err := p.deniedName(h); err != nil {
+		return netip.Addr{}, err
+	}
 
 	// Literal IP target: allowed ONLY if explicitly in ARTEX_SCOPE_CIDRS.
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.Unmap()
+		if err := p.refuseAddr(addr); err != nil {
+			return addr, err
+		}
 		if !p.ipInScopeCIDR(addr) {
 			return addr, fmt.Errorf("egress denied: IP %s is not in task scope CIDRs%s", addr, egressScopeHint)
 		}
@@ -315,8 +417,14 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	if err != nil || len(addrs) == 0 {
 		return netip.Addr{}, fmt.Errorf("egress denied: dns lookup failed for %q: %v", h, err)
 	}
+	if err := p.deniedAddrs(addrs); err != nil {
+		return netip.Addr{}, err
+	}
 	for _, addr := range addrs {
 		addr = addr.Unmap()
+		if p.neverAddr(addr) != nil {
+			continue
+		}
 		if p.ipInScopeCIDR(addr) {
 			return addr, nil
 		}
@@ -398,9 +506,15 @@ func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
 	if host == "" {
 		return fmt.Errorf("egress denied: URL %q has no host", rawURL)
 	}
+	if err := p.deniedName(host); err != nil {
+		return err
+	}
 	// Literal IP target: allowed ONLY if explicitly in ScopeCIDRs.
 	if addr, err := netip.ParseAddr(host); err == nil {
 		addr = addr.Unmap()
+		if err := p.refuseAddr(addr); err != nil {
+			return err
+		}
 		if !p.ipInScopeCIDR(addr) {
 			return fmt.Errorf("egress denied: IP %s is not in task scope CIDRs%s", addr, egressScopeHint)
 		}
@@ -412,6 +526,9 @@ func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
 	addrs, err := p.resolve(ctx, host)
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("egress denied: dns lookup failed for %q: %v", host, err)
+	}
+	if err := p.refuseAny(addrs); err != nil {
+		return err
 	}
 	for _, addr := range addrs {
 		addr = addr.Unmap()

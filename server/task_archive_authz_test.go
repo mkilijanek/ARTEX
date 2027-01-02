@@ -226,6 +226,10 @@ func TestTaskArchiveRoutesNeedAToken(t *testing.T) {
 // Agents have no route or tool to archives (#673): the store functions that read, restore or delete an archive are
 // called only by the archive routes and the archive worker. A tool, an orchestration function or another route that
 // starts calling one fails here and needs its own authorization review.
+//
+// Start-up crash recovery of the worker (#941) also reads the archive. Outside the two whole files, a use is allowed
+// only for one (file, outermost top-level function, name), and the recovery's own entry points are guarded like the
+// store. Any mention inside a function counts, so a method value (f := pg.GetTaskArchive) is a use too.
 func TestOnlyTheArchiveRoutesReachTheArchiveStore(t *testing.T) {
 	guarded := map[string]bool{
 		"ListTaskArchives": true, "GetTaskArchive": true, "GetTaskArchiveByTask": true, "ArchivedAggregateStats": true,
@@ -235,8 +239,19 @@ func TestOnlyTheArchiveRoutesReachTheArchiveStore(t *testing.T) {
 		"CompleteTaskArchive": true, "CompleteTaskArchiveRestore": true, "DeleteTaskArchiveStub": true,
 		// archive package files
 		"taskArchiveRoot": true, "taskArchivePath": true, "extractTaskArchivePackage": true,
+		// crash-recovery entry points that read, move or remove an archive's files
+		"readVerifiedArchiveManifest": true, "managedArchivePackage": true, "trafficArchiveOutcome": true,
+		"recoverTaskArchiveStages": true, "recoverTaskArchiveRestoreStages": true, "recoverTaskArchiveDeletePackages": true,
 	}
 	allowed := map[string]bool{"server/task_archives.go": true, "server/task_archive_package.go": true}
+	type use struct{ file, function, name string }
+	allowedUses := map[use]bool{
+		{"server/task_archive_manifest.go", "trafficArchiveOutcome", "GetTaskArchive"}:              true,
+		{"server/task_archive_manifest.go", "trafficArchiveOutcome", "readVerifiedArchiveManifest"}: true,
+		{"server/task_archive_manifest.go", "readVerifiedArchiveManifest", "taskArchivePath"}:       true,
+		{"server/task_archive_manifest.go", "managedArchivePackage", "taskArchivePath"}:             true,
+		{"server/manager.go", "NewManager", "trafficArchiveOutcome"}:                                true,
+	}
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
@@ -262,23 +277,36 @@ func TestOnlyTheArchiveRoutesReachTheArchiveStore(t *testing.T) {
 			return err
 		}
 		checked++
-		ast.Inspect(file, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
+		slashed := filepath.ToSlash(rel)
+		scan := func(function string, n ast.Node) {
+			ast.Inspect(n, func(n ast.Node) bool {
+				id, ok := n.(*ast.Ident)
+				if ok && guarded[id.Name] && !allowed[slashed] && !allowedUses[use{slashed, function, id.Name}] {
+					t.Errorf("%s: %q uses %s: archive access outside the archive routes and worker needs an authorization review (#673)", rel, function, id.Name)
+				}
 				return true
+			})
+		}
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				function := d.Name.Name
+				if d.Recv != nil {
+					function = "method " + function // no allowance is for a method
+				}
+				if d.Body != nil {
+					scan(function, d.Body)
+				}
+			case *ast.GenDecl: // package-level initializers
+				for _, spec := range d.Specs {
+					if v, ok := spec.(*ast.ValueSpec); ok {
+						for _, value := range v.Values {
+							scan("", value)
+						}
+					}
+				}
 			}
-			name := ""
-			switch fn := call.Fun.(type) {
-			case *ast.SelectorExpr:
-				name = fn.Sel.Name
-			case *ast.Ident:
-				name = fn.Name
-			}
-			if guarded[name] && !allowed[filepath.ToSlash(rel)] {
-				t.Errorf("%s calls %s: archive access outside the archive routes and worker needs an authorization review (#673)", rel, name)
-			}
-			return true
-		})
+		}
 		return nil
 	})
 	if err != nil {

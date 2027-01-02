@@ -49,6 +49,7 @@ func newRetestRulesFixture(t *testing.T) *retestRulesFixture {
 		_, _ = w.Write([]byte("rules-marker"))
 	}))
 	t.Cleanup(x.web.Close)
+	agent.AllowLocalURLForTest(t, x.web.URL)
 	task, err := pg.CreateTaskWithOptions("retest-rules-794", "retest target rules goal", db.TaskCreateOptions{})
 	if err != nil {
 		t.Fatal(err)

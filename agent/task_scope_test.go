@@ -104,7 +104,7 @@ func TestTaskScopeGuardURL(t *testing.T) {
 	withScope(t, []string{"in.test"}, []string{"192.0.2.0/24"}, nil)
 	g := scopeGuard(t, map[string][]string{"in.test": {"192.0.2.10"}, "out.test": {"192.0.2.11"}})
 	for name, ctx := range map[string]context.Context{"task": taskCtx(), "retest": retestCtx()} {
-		for _, u := range []string{"http://out.test/", "http://198.51.100.7/", "http://127.0.0.1:8080/"} {
+		for _, u := range []string{"http://out.test/", "http://198.51.100.7/", "http://203.0.113.9:8080/"} {
 			pu, _ := url.Parse(u)
 			_, err := g.Check(ctx, pu)
 			wantScopeDenied(t, err, 0)
@@ -251,7 +251,7 @@ func TestTaskScopeSessionDropsAndHookRefuses(t *testing.T) {
 	var emitted []string
 	info := SessionInfo{Kind: "worker", ID: "w", Emit: func(a db.Activity) { emitted = append(emitted, a.Summary) }}
 	opts := agentcore.Options{Tools: tools, DisableBackgroundTasks: false}
-	s, closeS, err := newSession(taskCtx(), opts, info)
+	s, closeS, err := newSession(withTestGuard(taskCtx()), opts, info)
 	if err != nil {
 		t.Fatal(err)
 	}

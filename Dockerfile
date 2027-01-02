@@ -13,7 +13,8 @@
 # ---------------------------------------------------------------- frontend ---
 # Pinned to the Node 22 line the CI/release workflows use. On the build platform
 # only; the frontend static export is architecture-independent.
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web
+# node:22-bookworm-slim, pinned by its multi-arch index digest (GHSA-h7g8-472j-7hxr); bump tag and digest together.
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --ignore-scripts
@@ -59,7 +60,8 @@ RUN set -eu; \
     echo "/out/artex is static"
 
 # ---------------------------------------------------------------- runtime ---
-FROM python:3.12-slim-bookworm
+# python:3.12-slim-bookworm, pinned by its multi-arch index digest (GHSA-h7g8-472j-7hxr); bump tag and digest together.
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 ARG TARGETARCH
 # Common tools: ripgrep / curl / vim, plus a set of recon staples (add/remove as needed).
 # Node 22.x is the official nodejs.org tarball, unpacked into /usr (the layout the NodeSource package had):
@@ -69,6 +71,14 @@ ARG TARGETARCH
 ARG NODE_VERSION=v22.24.0
 ARG NODE_SHA256_AMD64=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463
 ARG NODE_SHA256_ARM64=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85
+# The npm that the Node tarball bundles (10.9.x) carries vulnerable bundled packages (cross-spawn CRITICAL, #842), so
+# it is replaced by a pinned npm release. npm stays in the image: the Playwright packages below are installed with
+# it, operator-configured stdio MCP rows may use npx, and the RC image checks use `npm root -g`. The sha256 is that of
+# npm-<version>.tgz as served by registry.npmjs.org; when the pin was taken, the same file also matched the
+# registry's published sha512 `dist.integrity` (a different hash, so the two values differ; the build checks the
+# sha256). The tarball bundles every dependency, so nothing else is fetched. A version bump must replace the hash.
+ARG NODE_NPM_VERSION=11.21.3
+ARG NODE_NPM_SHA256=ee5fc68e724c4bdba38db9d96d9c661d4e736e4be7001ae44d2fbbaa52159514
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends upgrade \
     && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
@@ -81,7 +91,14 @@ RUN set -eux; \
     tar -xzf /tmp/node.tgz -C /usr --strip-components=1 --no-same-owner --no-wildcards-match-slash \
       --exclude='node-v*/CHANGELOG.md' --exclude='node-v*/LICENSE' --exclude='node-v*/README.md'; \
     rm -f /tmp/node.tgz; \
-    [ "$(node --version)" = "$NODE_VERSION" ]; npm --version
+    [ "$(node --version)" = "$NODE_VERSION" ]; \
+    curl -fsSL "https://registry.npmjs.org/npm/-/npm-${NODE_NPM_VERSION}.tgz" -o /tmp/npm.tgz; \
+    echo "$NODE_NPM_SHA256  /tmp/npm.tgz" | sha256sum -c -; \
+    rm -rf /usr/lib/node_modules/npm; mkdir /usr/lib/node_modules/npm; \
+    tar -xzf /tmp/npm.tgz -C /usr/lib/node_modules/npm --strip-components=1 --no-same-owner; \
+    rm -f /tmp/npm.tgz; \
+    [ "$(npm --version)" = "$NODE_NPM_VERSION" ]; [ "$(npx --version)" = "$NODE_NPM_VERSION" ]; \
+    [ ! -e /usr/lib/node_modules/npm/node_modules/cross-spawn ]
 # Web-recon toolbox (drost-community take 1, #100): pinned release binaries installed
 # into /usr/local/bin so hunt workers can run them directly through their Bash tool.
 # Versions pinned per tool; upgrade deliberately. sqlmap is a python checkout of a
@@ -364,7 +381,8 @@ RUN --mount=type=bind,source=docker/base/check-tools.sh,target=/mnt/check-tools.
 
 
 # Preinstall Playwright MCP and CLI (globally) so no npx network download is needed at runtime.
-# @playwright/mcp: browser MCP runs directly via `npx @playwright/mcp` (installed globally, no -y/@latest needed).
+# @playwright/mcp: the browser MCP runs the installed binary /usr/bin/playwright-mcp (never npx, which would
+# resolve the package against the registry at start; #842).
 # All three packages are pinned to exact versions; upgrade them together and deliberately.
 # @playwright/cli: provides playwright-cli, verified with --help right after install.
 # Then install playwright (browser management) and preinstall chromium plus its system

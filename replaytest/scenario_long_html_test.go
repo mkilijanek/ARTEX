@@ -103,6 +103,9 @@ func newLab(t *testing.T, ip string, handler http.HandlerFunc) *lab {
 	l.srv.Listener = countingListener{ln, l}
 	l.srv.Start()
 	t.Cleanup(l.srv.Close)
+	// Panel tools never dial loopback (GHSA-x658-jhf8-jxvx), so each lab names its own listener. Also for a lab no
+	// allow rule names: there the egress rules, not the never-list, must be what refuses it.
+	agent.AllowLocalURLForTest(t, l.srv.URL)
 	return l
 }
 

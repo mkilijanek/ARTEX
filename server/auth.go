@@ -303,11 +303,15 @@ func (s *Server) setDeviceCookie(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[auth] could not generate a device id: %v", err)
 		return
 	}
+	key, err := s.sessionKey()
+	if err != nil {
+		return // no cookie without the full key; the source throttle applies
+	}
 	exp := deviceThrottle.now().Add(deviceCookieTTL)
 	payload := hex.EncodeToString(id) + "." + strconv.FormatInt(exp.Unix(), 10)
 	http.SetCookie(w, &http.Cookie{
 		Name:     deviceCookieName,
-		Value:    payload + "." + deviceMAC(s.jwtKey, payload),
+		Value:    payload + "." + deviceMAC(key, payload),
 		Path:     "/",
 		Expires:  exp,
 		MaxAge:   int(deviceCookieTTL / time.Second),
@@ -327,8 +331,12 @@ func (s *Server) deviceID(r *http.Request) (string, bool) {
 	if len(parts) != 3 || len(parts[0]) != 32 {
 		return "", false
 	}
+	key, err := s.sessionKey()
+	if err != nil {
+		return "", false
+	}
 	payload := parts[0] + "." + parts[1]
-	if !hmac.Equal([]byte(parts[2]), []byte(deviceMAC(s.jwtKey, payload))) {
+	if !hmac.Equal([]byte(parts[2]), []byte(deviceMAC(key, payload))) {
 		return "", false
 	}
 	exp, err := strconv.ParseInt(parts[1], 10, 64)
@@ -529,6 +537,9 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
+	if !s.sessionKeyReady(w) {
+		return // nothing is created while no token could be issued for it
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "Password encryption failed")
@@ -553,7 +564,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	s.setupMu.Unlock()
 	tok, err := s.issueToken(u)
 	if err != nil {
-		writeErr(w, 500, "token generation failed")
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"token": tok})
@@ -631,6 +642,9 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sub.throttleSuccess()
+	if !s.sessionKeyReady(w) {
+		return // the password stays as it is: no new token could be issued for it
+	}
 	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "Password encryption failed")
@@ -649,7 +663,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	s.endSessions(u.ID)
 	tok, err := s.issueToken(updated)
 	if err != nil {
-		writeErr(w, 500, "token generation failed")
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	log.Printf("[users] password changed id=%d", u.ID)
@@ -697,6 +711,9 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer sub.release()
+	if !s.sessionKeyReady(w) {
+		return
+	}
 	pwErr := loginCompare(hash, []byte(req.Password))
 	if pwErr != nil || u == nil || u.PasswordHash == "" || !u.Active() {
 		sub.throttleFailure()
@@ -709,7 +726,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, err := s.issueToken(u)
 	if err != nil {
-		writeErr(w, 500, "token generation failed")
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	// Only the administrator's browser gets a device identity: a device cookie moves its holder to a separate failure

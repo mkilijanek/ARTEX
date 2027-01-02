@@ -25,6 +25,10 @@
 #     docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The dump holds password hashes and secrets and the data archive holds data/secrets/: whatever the caller's umask,
+# everything this script creates is readable by its owner only (GHSA-wc3q-x4pj-qp5r). Each file it writes is also
+# made 0600 below, and the output directory 0700 (see there for an existing --output-dir).
+umask 077
 
 usage() { sed -n '2,25p' "$0" | sed 's/^# \?//'; }
 
@@ -77,7 +81,13 @@ if [ "$STOP_SERVICES" -eq 1 ]; then
   scripts/task-containers.sh stop
 fi
 
-mkdir -p "$OUTPUT_DIR"
+# A directory this run creates, and the default backups/ (an older release made it 0755), become 0700. An existing
+# directory the operator named is left as it is (it may be shared, sticky or owned by someone else): the 0600 mode of
+# each file written into it is what protects the backup there.
+if [ ! -d "$OUTPUT_DIR" ] || [ "$OUTPUT_DIR" = backups ]; then
+  mkdir -p "$OUTPUT_DIR"
+  chmod 700 "$OUTPUT_DIR"
+fi
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 DB_OUT="$OUTPUT_DIR/artex-db-$TS.sql.gz"
 if [ -e "$DB_OUT" ]; then
@@ -92,12 +102,15 @@ if ! PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgr
   echo "pg_dump failed (is the stack running?)" >&2
   exit 1
 fi
+chmod 600 "$DB_OUT"
 gzip -t "$DB_OUT"
 echo "wrote $DB_OUT ($(du -h "$DB_OUT" | cut -f1))"
 
 # The JWT signing key is not in data/: the server keeps it next to its executable
 # (/app/jwt.key in the container's writable layer), so it is in neither archive. A
 # recreated container generates a new key and every user logs in again (README, "Backups").
+# The session key also depends on a random secret in the database (settings key
+# auth.signing_secret_v1, Q-WVW6): the dump above contains that half, so protect it like the database.
 if [ "$WITH_DATA" -eq 1 ]; then
   DATA_OUT="$OUTPUT_DIR/artex-data-$TS.tar.gz"
   # data/ contains files written by the container (root); unreadable ones make
@@ -110,6 +123,7 @@ if [ "$WITH_DATA" -eq 1 ]; then
     exit 1
   fi
   rm -f "$OUTPUT_DIR/.tar.err"
+  chmod 600 "$DATA_OUT"
   echo "wrote $DATA_OUT ($(du -h "$DATA_OUT" | cut -f1))"
 fi
 

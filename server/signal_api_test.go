@@ -99,7 +99,11 @@ func newSignalRig(t *testing.T) *signalRig {
 	s := &Server{m: m, jwtKey: key}
 	rt := newRouter(s)
 	s.registerSignalRoutes(rt)
-	return &signalRig{t: t, s: s, pg: pg, h: s.requireAuth(rt.mux), token: subjectTestToken(t, key, "ARTEX", time.Hour), logs: logs}
+	tok, err := signJWT(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &signalRig{t: t, s: s, pg: pg, h: s.requireAuth(rt.mux), token: tok, logs: logs}
 }
 
 func resetSignalRows(t *testing.T, pg *db.DB) {
@@ -1133,7 +1137,11 @@ func TestSignalPasswordCheckLogsAFailedRead(t *testing.T) {
 	closed.Close()
 	orig := g.s.m.pg
 	g.s.m.pg = closed
-	defer func() { g.s.m.pg = orig }()
+	// The signing secret stays readable: without it the request is refused before any account read, with a log line
+	// that is written at most once a minute (TestMissingSecretIs503EverywhereAndChangesNothing).
+	origSecret := g.s.secretSrc
+	g.s.secretSrc = orig.SigningSecret
+	defer func() { g.s.m.pg, g.s.secretSrc = orig, origSecret }()
 	wantSignalCode(t, g.post("/api/notify/signal/link", signalLinkBody()), 503, "")
 	// The account lookup of the authentication layer fails first now (the same database), and it logs that.
 	if !strings.Contains(g.logs.String(), "[auth] account lookup failed") {

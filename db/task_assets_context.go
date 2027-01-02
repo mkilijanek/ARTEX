@@ -75,7 +75,7 @@ context_tasks AS (
 target AS (
   SELECT DISTINCT a.id
   FROM assets a
-  JOIN task_scope ts ON (
+  JOIN task_scope ts ON ((ts.source <> 'auto' AND (
        (ts.kind='company'     AND a.company_id = ts.company_id)
     OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
     OR (ts.kind='subdomain'   AND a.domain = ts.domain)
@@ -84,9 +84,24 @@ target AS (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
        ))
-  )
+  )) OR (ts.source = 'auto' AND ` + autoScopeReadPredicate + `))
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 )`
+
+// autoScopeReadPredicate is how an 'auto' task_scope row (insertAssets' per-asset
+// scope, or scope the planner / main agent recorded through add_task_scope) admits an
+// asset into the task's scoped reads: only the exact asset it names: the host for a
+// subdomain row, the apex asset for a root_domain row, a single address for an ip
+// row. An auto row never admits a whole root domain, network, company or ICP, so an
+// agent cannot widen what it reads by recording scope (#842, GHSA-53wc-rf5h-fgpx).
+// Operator ('manual') and goal-decomposer ('agent') rows keep the full membership
+// predicate. Coverage (contextCoverageCTE, covTargetCTE) still counts every row.
+const autoScopeReadPredicate = `(
+       (ts.kind='subdomain'   AND a.domain = ts.domain)
+    OR (ts.kind='root_domain' AND a.type = 'root_domain' AND a.domain = ts.domain)
+    OR (ts.kind='ip' AND masklen(ts.net) = CASE WHEN family(ts.net) = 4 THEN 32 ELSE 128 END
+        AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
+  )`
 
 // ListTaskScopeWithSources returns the current task's scope followed by the
 // scopes of its direct source tasks. TaskScope.TaskID preserves provenance.
@@ -212,7 +227,7 @@ context_assets AS (
   UNION
   SELECT DISTINCT a.id
   FROM assets a
-  JOIN task_scope ts ON (
+  JOIN task_scope ts ON ((ts.source <> 'auto' AND (
        (ts.kind='company'     AND a.company_id=ts.company_id)
     OR (ts.kind='root_domain' AND a.root_domain=ts.domain)
     OR (ts.kind='subdomain'   AND a.domain=ts.domain)
@@ -221,7 +236,7 @@ context_assets AS (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
        ))
-  )
+  )) OR (ts.source = 'auto' AND `+autoScopeReadPredicate+`))
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 )
 SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')

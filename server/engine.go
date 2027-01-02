@@ -134,6 +134,13 @@ type Engine struct {
 	execCancel map[string]context.CancelCauseFunc
 	execCtx    map[string]context.Context
 
+	// closed is set by Close (under deleteMu): no task routine starts after it. detached counts the runs that live
+	// outside the per-task runtimes (see enter); stopped is cancelled by Close, which cancels their contexts.
+	closed   atomic.Bool
+	detached sync.WaitGroup
+	stopped  context.Context
+	stop     context.CancelFunc
+
 	// Per-work control lets the planner kill a worker and lets the UI pause/cancel
 	// one intent without pausing the whole task. The done channel closes only after
 	// runWorkerStep has stopped writing and committed its final state.
@@ -211,7 +218,16 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Con
 	if e.m != nil {
 		pg = e.m.pg
 	}
-	return agent.WithSandboxRunInfo(ctx, taskSandboxRunInfo(pg, e.sandboxDataDir, taskID))
+	info := taskSandboxRunInfo(pg, e.sandboxDataDir, taskID)
+	dataDir := e.sandboxDataDir
+	// The scope (and with it every block rule) is read again for each exec and each panel-side
+	// check: a rule added while a round or an intent runs binds its next request. The snapshot
+	// above is only what the context starts with.
+	info.Rescope = func(context.Context) ([]string, []string, error) {
+		cur := taskSandboxRunInfo(pg, dataDir, taskID)
+		return cur.ScopeDomains, cur.ScopeCIDRs, cur.ScopeErr
+	}
+	return agent.WithSandboxRunInfo(ctx, info)
 }
 
 // Pause stops a task: marks it paused AND cancels any in-flight planner/worker run
@@ -369,6 +385,11 @@ func (e *Engine) Resume(t *Task) {
 func (e *Engine) execContextFor(parent context.Context, taskID string) context.Context {
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
+	if e.closing() {
+		c, cancel := context.WithCancelCause(parent)
+		cancel(agent.AbortShutdown)
+		return c
+	}
 	if e.IsPaused(taskID) {
 		// never hand out a live context while paused (guards the claim→Execute race)
 		c, cancel := context.WithCancelCause(parent)
@@ -516,10 +537,18 @@ func (e *Engine) ActiveLLMCalls(taskID string) int64 {
 func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix()) }
 
 func NewEngine(m *Manager) *Engine {
-	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
+	e := &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
 		runtimes: map[string]*taskRuntime{}}
+	e.stopped, e.stop = context.WithCancel(context.Background())
+	if m != nil {
+		// Manager.Close stops and waits for this engine's task routines before it closes the database.
+		m.mu.Lock()
+		m.engines = append(m.engines, e)
+		m.mu.Unlock()
+	}
+	return e
 }
 
 // registerWork records the cancel for the work currently running intentID.
@@ -875,6 +904,9 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	if e.closing() {
+		return // before anything below writes
+	}
 	if e.sandboxMode == sandbox.ModeRequired {
 		if e.sandboxClient == nil {
 			log.Printf("[sandbox] refusing to start task %s: runner client unavailable (ARTEX_SANDBOX=required)", t.ID)
@@ -904,7 +936,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	}
 	workers := e.m.Workers()
 	e.deleteMu.RLock()
-	if e.IsDeleting(t.ID) {
+	if e.closing() || e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
 		return
 	}
@@ -988,6 +1020,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			case <-t.notify:
 			case <-timer.C:
 				break drain
+			case <-ctx.Done():
+				timer.Stop()
+				return
 			}
 		}
 		planner, _ := e.snapshotFor(t)
@@ -1062,7 +1097,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		triggers := t.drainTriggers()
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		e.BeginLLMCall(t.ID)
-		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
+		met, reason, err := planner.Plan(taskSessionCtx(ectx, t, "planner", emit), taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
 		switch {
 		case err != nil && ectx.Err() == nil:
@@ -1226,7 +1261,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// the intent still belongs to this work and the task is not paused/killed/cancelled
 	// [and has not entered settlement]; otherwise yield to the matching branch (no retries during settlement, so backoff does not eat into other workers' graceful-settlement window).
 	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
-	for attempt := 1; attempt <= maxRetries &&
+	attempt := 1
+	for ; attempt <= maxRetries &&
 		retryableWorkerModelError(reason, err) &&
 		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
 		log.Printf("[worker %s] task %s intent #%d finished with model_error, retrying after %v (%d/%d)",
@@ -1284,6 +1320,20 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		log.Printf("[worker %s] task %s intent #%d stopped, waiting for cancel cleanup", name, t.ID, intent.ID)
 		e.touch(t.ID)
+		return true
+	}
+	// The process is stopping and cut this run short: the intent goes back to the frontier, as the next start would do
+	// with a running one. A run that reached an outcome of its own, that the planner killed, that the timeout
+	// settlement cancelled or whose task has ended keeps what the branches below record. A retry that the stop
+	// prevented counts as cut short: recorded as blocked it would not run again.
+	retryCut := attempt <= maxRetries && retryableWorkerModelError(reason, err)
+	cut := retryCut || errors.Is(err, context.Canceled) ||
+		reason == harness.ReasonAbortedStreaming || reason == harness.ReasonAbortedTools
+	if cut && e.shutdownAbort(ectx) && !errors.Is(workCause, agent.AbortKilledByPlanner) &&
+		!e.isSettling(t.ID) && !isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+			log.Printf("[worker %s] task %s intent #%d shutdown rollback failed: %v", name, t.ID, intent.ID, err)
+		}
 		return true
 	}
 	// if a pause cancelled this run mid-flight, return the intent to the frontier
@@ -1367,10 +1417,21 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 // task pause/delete/shutdown still stops it). Returns an error if the run could not
 // be started; the intent is left untouched in that case.
 func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64, requestID, message, agentMessage string) error {
+	// The context enter returns is not adopted: execContextFor may cache it as the task's shared exec context, and done
+	// would then cancel the task's other runs. Close cancels this run through the exec context.
+	_, done, ok := e.enter(ctx)
+	if !ok {
+		return errShuttingDown
+	}
+	release := true
+	defer func() {
+		if release {
+			done()
+		}
+	}()
 	if !e.beginTaskOperation(t.ID) {
 		return fmt.Errorf("task is being deleted")
 	}
-	release := true
 	defer func() {
 		if release {
 			e.decInflight(t.ID)
@@ -1403,6 +1464,7 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	e.emitActivity(t, db.Activity{NodeID: &uid, Worker: "user", Kind: "user", Summary: message, Detail: message})
 	release = false // ownership of the admission passes to the goroutine
 	go func() {
+		defer done()
 		defer e.decInflight(t.ID)
 		e.runIntent(ctx, t, "chat", worker, node, requestID, agentMessage)
 	}()

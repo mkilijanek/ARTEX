@@ -2,15 +2,19 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	actool "github.com/mkilijanek/Norma/tool"
@@ -71,6 +75,86 @@ type SandboxRunInfo struct {
 	// context was built (a finding retest, #774). An error refuses the call (fail
 	// closed); release is called once the runner call is over.
 	Admit func(ctx context.Context) (release func(), err error)
+	// Rescope, when set, re-reads the task's egress scope (its allow scope and every operator block
+	// rule). Every sandbox exec and every panel-side check calls it, so a rule added or removed while
+	// a planning round or a worker intent runs binds the next request, not the next intent. The
+	// lists above are only what the context was built with; once Rescope is set they are never used.
+	// An error refuses the call (fail closed): a stale snapshot is never the fallback.
+	Rescope func(ctx context.Context) (domains, cidrs []string, err error)
+	// ScopeStamp orders the scope reads of one task (set by current, sent to the runner).
+	ScopeEpoch string
+	ScopeStamp int64
+}
+
+// scopeReads serialises the scope read and the stamp of one task, so stamps follow read order. An entry
+// lives only while a read of its task is in flight (no growth with the number of tasks ever run).
+var scopeReads = struct {
+	mu sync.Mutex
+	m  map[string]*scopeReadLock
+}{m: map[string]*scopeReadLock{}}
+
+type scopeReadLock struct {
+	mu sync.Mutex
+	n  int
+}
+
+func lockScopeRead(task string) (unlock func()) {
+	scopeReads.mu.Lock()
+	l := scopeReads.m[task]
+	if l == nil {
+		l = &scopeReadLock{}
+		scopeReads.m[task] = l
+	}
+	l.n++
+	scopeReads.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		scopeReads.mu.Lock()
+		if l.n--; l.n == 0 {
+			delete(scopeReads.m, task)
+		}
+		scopeReads.mu.Unlock()
+	}
+}
+
+// scopeEpoch names this panel process; scopeCounter numbers its scope reads. No wall clock is used, so a
+// clock step cannot reorder reads.
+var (
+	scopeEpoch, scopeEpochErr = newScopeEpoch(rand.Read)
+	scopeCounter              atomic.Int64
+)
+
+// newScopeEpoch draws the epoch. It has no fallback: without one the reads cannot be ordered, and
+// current refuses every call that needs one (scopeEpochErr) instead of dropping the ordering.
+func newScopeEpoch(read func([]byte) (int, error)) (string, error) {
+	var b [12]byte
+	if _, err := read(b[:]); err != nil {
+		return "", fmt.Errorf("scope read ordering unavailable: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// current returns info with its scope read now (Rescope), or unchanged when it has no Rescope. A
+// failed read clears the lists and sets ScopeErr, which refuses the call.
+func (info SandboxRunInfo) current(ctx context.Context) SandboxRunInfo {
+	if info.Rescope == nil {
+		return info
+	}
+	defer lockScopeRead(info.TaskID)()
+	if scopeEpochErr != nil {
+		info.ScopeDomains, info.ScopeCIDRs, info.ScopeErr = nil, nil, scopeEpochErr
+		return info
+	}
+	d, c, err := info.Rescope(ctx)
+	info.ScopeEpoch, info.ScopeStamp = scopeEpoch, scopeCounter.Add(1)
+	if err != nil {
+		info.ScopeDomains, info.ScopeCIDRs = nil, nil
+		info.ScopeErr = fmt.Errorf("re-read the egress scope: %w", err)
+		return info
+	}
+	info.ScopeDomains, info.ScopeCIDRs, info.ScopeErr = d, c, nil
+	return info
 }
 
 type sandboxCtxKey struct{}
@@ -113,6 +197,7 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	if !ok || info.TaskID == "" {
 		return sandbox.ExecResponse{}, fmt.Errorf("%w: missing task sandbox context (no local fallback)", sandbox.ErrRunnerUnavailable)
 	}
+	info = info.current(ctx)
 	if info.ScopeErr != nil {
 		return sandbox.ExecResponse{}, fmt.Errorf("sandbox exec refused, egress scope unresolved: %w", info.ScopeErr)
 	}
@@ -137,6 +222,8 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		Env:          sandbox.FilterPanelEnv(env),
 		ScopeDomains: info.ScopeDomains,
 		ScopeCIDRs:   info.ScopeCIDRs,
+		ScopeEpoch:   info.ScopeEpoch,
+		ScopeStamp:   info.ScopeStamp,
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	// A dead caller context (tool timeout, cancel, pause) is a per-call failure, not
@@ -247,6 +334,7 @@ func formatSandboxExecResult(resp sandbox.ExecResponse, tc *actool.ToolContext) 
 // allows no host.
 func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 	info, _ := SandboxRunInfoFromContext(ctx)
+	info = info.current(ctx)
 	admitted := true
 	if info.Admit != nil {
 		release, err := info.Admit(ctx)
@@ -324,20 +412,40 @@ func sandboxScopeDialContext(baseDial func(ctx context.Context, network, addr st
 	}
 }
 
-// sandboxScopeCheckRedirect runs the target policy's redirect check (which rewrites the hop's
-// URL to its canonical authority), then, in ARTEX_SANDBOX=required mode, the task's sandbox
-// scope on that same URL. Through a proxy the sandbox dialer sees only the proxy, so without
-// this a redirect hop's own destination would get one layer's decision. A refusal is a typed
-// SandboxEgressDenied for the hop; a context without task sandbox info allows no host.
+// sandboxScopeCheckURL checks rawURL against the task's sandbox scope in the canonical
+// form the target policy will judge and put on the wire (canonicalizeURL: lowercase,
+// no trailing dot, IDNA). It reports ok=false when the URL has no canonical form; the
+// target policy then refuses it without a lookup. The scope check resolves a name only
+// once the name is in scope, so an out-of-scope name never reaches a resolver.
+func sandboxScopeCheckURL(ctx context.Context, u *url.URL) (ok bool, err error) {
+	c := *u
+	if canonicalizeURL(&c) != nil {
+		return false, nil
+	}
+	return true, SandboxEgressPolicy(ctx).CheckURL(ctx, c.String())
+}
+
+// sandboxScopeCheckRedirect runs, in ARTEX_SANDBOX=required mode, the task's sandbox scope
+// on a redirect hop, then the target policy's redirect check (which rewrites the hop's URL to
+// its canonical authority). The scope goes first, on the canonical form, so the target policy
+// never resolves an out-of-scope hop name (GHSA-xwfw-pfg9-9rrw). Through a proxy the sandbox
+// dialer sees only the proxy, so without this a redirect hop's own destination would get one
+// layer's decision. A refusal is a typed SandboxEgressDenied for the hop; a context without
+// task sandbox info allows no host.
 func sandboxScopeCheckRedirect(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
+		if !SandboxRequired() {
+			return next(req, via)
+		}
+		ok, err := sandboxScopeCheckURL(req.Context(), req.URL)
+		if err != nil {
+			return SandboxRefusal(len(via))
+		}
 		if err := next(req, via); err != nil {
 			return err
 		}
-		if !SandboxRequired() {
-			return nil
-		}
-		if err := SandboxEgressPolicy(req.Context()).CheckURL(req.Context(), req.URL.String()); err != nil {
+		if !ok {
+			// No canonical form, yet the target policy admitted it: refuse (fail closed).
 			return SandboxRefusal(len(via))
 		}
 		return nil
@@ -345,7 +453,9 @@ func sandboxScopeCheckRedirect(next func(*http.Request, []*http.Request) error) 
 }
 
 // sandboxScopeWebFetchTool gates WebFetch inputs against the calling task's egress
-// policy before Norma issues any HTTP request. Outside required mode it is a no-op.
+// policy before the target policy resolves anything and before Norma issues any HTTP
+// request: it wraps policyWebFetch, so an out-of-scope name is refused without a DNS
+// lookup on the panel (GHSA-xwfw-pfg9-9rrw). Outside required mode it is a no-op.
 type sandboxScopeWebFetchTool struct {
 	actool.CoreTool
 }
@@ -361,7 +471,18 @@ func (t *sandboxScopeWebFetchTool) Call(ctx context.Context, input json.RawMessa
 		if _, ok := SandboxRunInfoFromContext(ctx); !ok {
 			return actool.Errorf("Error: sandbox WebFetch blocked: missing task sandbox context (no local fallback)"), nil
 		}
-		if err := SandboxEgressPolicy(ctx).CheckURL(ctx, in.URL); err != nil {
+		u, err := url.Parse(strings.TrimSpace(in.URL))
+		if err != nil {
+			return actool.Errorf(SandboxRefusal(0).Error()), nil
+		}
+		ok, err := sandboxScopeCheckURL(ctx, u)
+		if !ok && u.Scheme != "http" && u.Scheme != "https" {
+			// Not a URL the target policy judges: the scope refuses it by scheme or host.
+			err = SandboxEgressPolicy(ctx).CheckURL(ctx, in.URL)
+		}
+		// An http(s) URL without a canonical form goes on to the target policy, which
+		// refuses it (TargetInvalid) before any lookup.
+		if err != nil {
 			// Typed, fixed reason: the sandbox's text names hosts and resolved addresses.
 			return actool.Errorf(SandboxRefusal(0).Error()), nil
 		}

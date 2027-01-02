@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+
+	"github.com/mkilijanek/artex/db"
 )
 
 func subjectTestToken(t *testing.T, key []byte, sub string, exp time.Duration) string {
@@ -94,21 +96,25 @@ func TestParseTokenRejects(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := map[string]string{
-		"expired":       subjectTestToken(t, key, "ARTEX", -time.Hour),
-		"none":          none,
-		"hs512":         hs512,
-		"no expiry":     noExp,
-		"empty subject": subjectTestToken(t, key, "", time.Hour),
-		"garbage":       "not.a.jwt",
-		"empty":         "",
+		"expired":                               subjectTestToken(t, key, "ARTEX", -time.Hour),
+		"none":                                  none,
+		"hs512":                                 hs512,
+		"no expiry":                             noExp,
+		"empty subject":                         subjectTestToken(t, key, "", time.Hour),
+		"legacy sub-only (GHSA-wvw6-2jj4-h35g)": subjectTestToken(t, key, "ARTEX", time.Hour),
+		"garbage":                               "not.a.jwt",
+		"empty":                                 "",
 	}
 	for name, tok := range cases {
 		if c, ok := parseToken(tok, key); ok || c != nil {
 			t.Errorf("%s: parseToken accepted", name)
 		}
 	}
-	good := subjectTestToken(t, key, "ARTEX", time.Hour)
-	if c, ok := parseToken(good, key); !ok || c.Subject != "ARTEX" {
+	good, err := noDBServer(key).issueToken(&db.User{ID: 1, Username: "ARTEX"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := parseToken(good, testSessionKey(t, key)); !ok || c.Subject != "ARTEX" {
 		t.Errorf("good: ok=%v", ok)
 	}
 }

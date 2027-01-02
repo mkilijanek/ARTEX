@@ -14,6 +14,12 @@ import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import { autoModeNote, DETECTION_AUTO_ATTEMPT_CAP, DETECTION_AUTO_MAX_LIMIT, DETECTION_AUTO_RETRY_DELAY_MINUTES, parseAutoMax } from "@/lib/detection-auto-settings";
+import {
+  GLOBAL_PROXY_COVERS,
+  GLOBAL_PROXY_SANDBOX_EXCEPTION,
+  GLOBAL_PROXY_STATUS_SET,
+  GLOBAL_PROXY_STATUS_UNSET,
+} from "@/lib/global-proxy-scope.mjs";
 import type { Settings } from "@/lib/types";
 import { useDetectionEnabled } from "@/lib/use-detection-enabled";
 
@@ -30,8 +36,10 @@ export default function SystemSettingsPage() {
   const [tavilyKeyInput, setTavilyKeyInput] = React.useState("");
   const [savingTavilyKey, setSavingTavilyKey] = React.useState(false);
   const [proxyInput, setProxyInput] = React.useState("");
+  const [proxyError, setProxyError] = React.useState("");
   const [savingProxy, setSavingProxy] = React.useState(false);
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
+  const [globalProxyError, setGlobalProxyError] = React.useState("");
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
@@ -66,7 +74,9 @@ export default function SystemSettingsPage() {
     setBraveKeySet(!!s.brave_key_set);
     setTavilyKeySet(!!s.tavily_key_set);
     setProxyInput(s.web_search_proxy ?? "");
+    setProxyError(s.web_search_proxy_error ?? "");
     setGlobalProxyInput(s.global_proxy ?? "");
+    setGlobalProxyError(s.global_proxy_error ?? "");
     setPyInterp(s.python_interpreter ?? "");
     setWorkers(String(s.workers ?? 3));
     setInjectPlanner(s.constraints_inject_planner !== false);
@@ -380,11 +390,12 @@ export default function SystemSettingsPage() {
               Global proxy
             </CardTitle>
             <CardDescription>
-              All agents' <b>target traffic</b> egresses through this proxy (hide the source IP / use a jump host). Supports <b>http / https / socks5</b>, optionally with{" "}
-              <code>user:pass</code> authentication. Empty = direct connection.
+              {GLOBAL_PROXY_COVERS} Supports <b>http / https / socks5</b>, optionally with <code>user:pass</code> authentication. Empty = direct connection.
               <br />
-              With <b>traffic capture</b> on, it acts as the recording proxy's <b>upstream</b> (traffic is still stored in full, then egresses through this proxy); with capture off, it is injected directly into
-              the agent's bash / WebFetch egress. Independent of the web search proxy and the LLM proxy.
+              {GLOBAL_PROXY_SANDBOX_EXCEPTION}
+              <br />
+              With <b>traffic capture</b> on, it acts as the recording proxy's <b>upstream</b> for the covered traffic (stored in full, then egresses through this proxy); with capture off, WebFetch
+              uses it directly and local tools reach it through the egress forwarder. Independent of the web search proxy and the LLM proxy.
               <br />
               <b>Note</b>: with <b>capture off</b>, socks5 relies on each CLI tool honoring <code>ALL_PROXY</code> (curl
               works; some tools may ignore it). If you mainly use socks5, enable traffic capture — on that path the MITM
@@ -409,8 +420,13 @@ export default function SystemSettingsPage() {
               </Button>
             </div>
             <p className="text-muted-foreground text-xs">
-              {globalProxyInput.trim() ? "Configured · all target traffic egresses through this proxy" : "Not configured · target traffic egresses directly"}
+              {globalProxyInput.trim() ? GLOBAL_PROXY_STATUS_SET : GLOBAL_PROXY_STATUS_UNSET}
             </p>
+            {globalProxyError && (
+              <p role="alert" className="text-destructive text-xs">
+                {globalProxyError}
+              </p>
+            )}
           </CardContent>
         </Card>
 
@@ -646,6 +662,11 @@ export default function SystemSettingsPage() {
                 <p className="text-muted-foreground text-xs">
                   A dedicated egress proxy used only to reach search endpoints (VPN/SOCKS etc.). Unrelated to the traffic-recording MITM proxy; use it to reach endpoints when the network is blocked.
                 </p>
+                {proxyError && (
+                  <p role="alert" className="text-destructive text-xs">
+                    {proxyError}
+                  </p>
+                )}
               </div>
             )}
 
