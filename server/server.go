@@ -653,9 +653,15 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 // ok=false when the profile is missing or unusable (no api key for the key-requiring
 // formats).
 func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
+	cfg, ok, _ := s.readProfileConfig(id)
+	return cfg, ok
+}
+
+// readProfileConfig is loadProfileConfig that also returns the error of its read.
+func (s *Server) readProfileConfig(id int64) (agent.Config, bool, error) {
 	p, err := s.m.pg.ProfileByID(id)
 	if err != nil || p == nil {
-		return agent.Config{}, false
+		return agent.Config{}, false, err
 	}
 	cfg := agent.ConfigFromEndpoint(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy, p.EndpointMode)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
@@ -668,9 +674,9 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.UserAgent = p.UserAgent
 	s.applyProfileRetry(&cfg, p)
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
-		return cfg, false
+		return cfg, false, nil
 	}
-	return cfg, true
+	return cfg, true, nil
 }
 
 // effectiveProfileForAgent resolves the LLM profile id an agent should run on, by
@@ -722,21 +728,28 @@ func (s *Server) chatUnavailableReason() string {
 // bound/pinned to the same profile shares one provider instance (one rate limiter).
 // ok=false when the profile is missing/invalid → caller falls back to the global pair.
 func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool) {
+	prov, cfg, ok, _ := s.providerForProfileRead(id)
+	return prov, cfg, ok
+}
+
+// providerForProfileRead is providerForProfile that also returns the error of the profile read, when that is why
+// there is no provider.
+func (s *Server) providerForProfileRead(id int64) (llm.Provider, agent.Config, bool, error) {
 	s.provCacheMu.Lock()
 	if e := s.provByProfile[id]; e != nil {
 		s.provCacheMu.Unlock()
-		return e.prov, e.cfg, true
+		return e.prov, e.cfg, true, nil
 	}
 	generation := s.provCacheGen
 	s.provCacheMu.Unlock()
-	cfg, ok := s.loadProfileConfig(id)
+	cfg, ok, err := s.readProfileConfig(id)
 	if !ok {
-		return nil, agent.Config{}, false
+		return nil, agent.Config{}, false, err
 	}
 	prov, err := cfg.NewProvider()
 	if err != nil {
 		log.Printf("[engine] build provider for LLM profile %d failed: %v", id, err)
-		return nil, agent.Config{}, false
+		return nil, agent.Config{}, false, nil
 	}
 	// Wrap with recorder, tagged with this profile's name.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
@@ -746,7 +759,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen {
 		s.provCacheMu.Unlock()
-		return s.providerForProfile(id)
+		return s.providerForProfileRead(id)
 	}
 	if e := s.provByProfile[id]; e != nil { // lost the race → keep the winner
 		prov, cfg = e.prov, e.cfg
@@ -755,7 +768,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		log.Printf("[engine] built provider for LLM profile %d (%s / %s)", id, cfg.Provider(), cfg.Model)
 	}
 	s.provCacheMu.Unlock()
-	return prov, cfg, true
+	return prov, cfg, true, nil
 }
 
 // chatAgentForProfile returns a ChatAgent built from a specific LLM profile, cached

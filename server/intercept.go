@@ -50,13 +50,11 @@ func (s *Server) wireInterceptReviewer() {
 		if profileID == 0 {
 			return intercept.Decision{}, fmt.Errorf("no usable judge model is configured")
 		}
-		prov, _, ok := s.providerForProfile(profileID)
+		// readErr is the error of the very read that failed, so a later successful read cannot excuse it.
+		prov, _, ok, readErr := s.providerForProfileRead(profileID)
 		if !ok {
-			// providerForProfile does not say why; tell a failed read of the followed profile from an unusable one.
-			if followActive {
-				if _, err := s.m.pg.ProfileByID(profileID); err != nil {
-					return intercept.Decision{ProfileID: profileID}, fmt.Errorf("the active LLM profile %d cannot be read: %w", profileID, intercept.ErrJudgeUnreadable)
-				}
+			if followActive && readErr != nil {
+				return intercept.Decision{ProfileID: profileID}, fmt.Errorf("the active LLM profile %d cannot be read: %w", profileID, intercept.ErrJudgeUnreadable)
 			}
 			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("judge model profile %d is unavailable", profileID)
 		}
@@ -475,6 +473,10 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := s.m.interceptor.SetJudgeConfig(req); err != nil {
+		if errors.Is(err, intercept.ErrJudgeSaveWeaker) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -17,6 +18,8 @@ import (
 func TestJudgeFollowActiveProfileUnreadable(t *testing.T) {
 	const noTable = "no_table"
 	const byID = "by_id"
+	// The first read of the row by id fails and every later one succeeds.
+	const byIDOnce = "by_id_once"
 	// The fault injection replaces llm_profiles, so this test uses a database of its own.
 	dsn, _, err := db.DSN()
 	if err != nil {
@@ -41,6 +44,8 @@ func TestJudgeFollowActiveProfileUnreadable(t *testing.T) {
 		{"active_read_deny", noTable, "deny", "deny", true},
 		{"profile_read_allow", byID, "allow", "ask", true},
 		{"profile_read_deny", byID, "deny", "deny", true},
+		{"profile_read_fails_once_allow", byIDOnce, "allow", "ask", true},
+		{"profile_read_fails_once_deny", byIDOnce, "deny", "deny", true},
 		// Readable and empty is not a read failure: the operator's fail action applies.
 		{"no_active_profile_allow", "", "allow", "allow", false},
 	} {
@@ -82,23 +87,31 @@ func TestJudgeFollowActiveProfileUnreadable(t *testing.T) {
 				if _, err := pg.ActiveProfile(); err == nil {
 					t.Fatal("fault injection: ActiveProfile still reads")
 				}
-			case byID:
+			case byID, byIDOnce:
 				// ActiveProfile reads; the read of the same row by id fails.
 				exec(`ALTER TABLE llm_profiles RENAME TO llm_profiles_real`)
 				t.Cleanup(func() {
 					exec(`DROP VIEW IF EXISTS llm_profiles`)
 					exec(`ALTER TABLE llm_profiles_real RENAME TO llm_profiles`)
 				})
-				exec(`DO $$ DECLARE cols text; BEGIN
-SELECT string_agg(CASE WHEN column_name='name' THEN 'CASE WHEN current_query() LIKE ''%WHERE id=$1%'' THEN (length(name)/0)::text ELSE name END AS name' ELSE quote_ident(column_name) END, ',' ORDER BY ordinal_position)
+				fails := "true"
+				if tc.fault == byIDOnce {
+					exec(`DROP SEQUENCE IF EXISTS judge_fault_once`)
+					exec(`CREATE SEQUENCE judge_fault_once`)
+					fails = "nextval('judge_fault_once')=1"
+				}
+				exec(`DO $$ DECLARE cols text; fails text := '` + strings.ReplaceAll(fails, "'", "''") + `'; BEGIN
+SELECT string_agg(CASE WHEN column_name='name' THEN 'CASE WHEN current_query() LIKE ''%WHERE id=$1%'' THEN CASE WHEN ' || fails || ' THEN (length(name)/0)::text ELSE name END ELSE name END AS name' ELSE quote_ident(column_name) END, ',' ORDER BY ordinal_position)
 INTO cols FROM information_schema.columns WHERE table_name='llm_profiles_real' AND table_schema=current_schema();
 EXECUTE 'CREATE VIEW llm_profiles AS SELECT ' || cols || ' FROM llm_profiles_real'; END $$`)
 				p, err := pg.ActiveProfile()
 				if err != nil || p == nil {
 					t.Fatalf("fault injection: ActiveProfile: %v %v", p, err)
 				}
-				if _, err := pg.ProfileByID(p.ID); err == nil {
-					t.Fatal("fault injection: ProfileByID still reads")
+				if tc.fault == byID {
+					if _, err := pg.ProfileByID(p.ID); err == nil {
+						t.Fatal("fault injection: ProfileByID still reads")
+					}
 				}
 			}
 
