@@ -307,3 +307,25 @@ func TestDecodePanicFailsClosed(t *testing.T) {
 		t.Fatalf("want a fail-closed deny, got matched=%v %+v", ok, dec)
 	}
 }
+
+// A custom command tool is judged under its own key and as Bash (MatchCall): the deny
+// rule sees the decoded shell command of that rendering too, and refuses what it cannot
+// decode. The shell name is not the first name of the call.
+func TestMatchCallDecodesTheShellRendering(t *testing.T) {
+	i := interceptorWith(rule("deny", "tool_input", "regex", `rm\s+-rf`))
+	names := []string{"my_tool", "Bash"}
+	for command, want := range map[string]string{
+		`r""m -r""f ./d`: "deny:deny:rm\\s+-rf",
+		`$TOOL -rf ./d`:  "deny:" + undecodedRuleName,
+		`ls -la`:         "",
+	} {
+		dec, ok, err := i.MatchCall(names, [][]byte{jsonOf(t, map[string]any{"command": command})})
+		got := ""
+		if ok {
+			got = dec.Action + ":" + dec.RuleName
+		}
+		if err != nil || got != want {
+			t.Errorf("%q: got %q (%v), want %q", command, got, err, want)
+		}
+	}
+}

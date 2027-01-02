@@ -160,6 +160,31 @@ All notable changes to this project are documented in this file. The format is b
   under `/tmp`. B19 also runs the new live regression `TestDockerWorkerTmpRootKeepsTaskFiles`.
 
 
+### Security: custom tool boundaries, follow-ups (Refs #889, Refs #559)
+
+- **Proxy and url userinfo is masked in every spelling.** The tool list showed the password of a proxy written as
+  `//user:pass@host` or `user:pass@host`. User and password are now masked for every spelling, an `@` that may end a
+  password masks the whole value, and saving a listed tool keeps the stored value.
+- **Behind a proxy an IP-based rule is refused, not treated as name-only (GHSA-9v26).** A proxy (recording, global,
+  environment or a tool's own) resolves the destination name itself, so the address a rule judged is not the address
+  reached. WebFetch and `http` custom tools, and every redirect hop, now refuse a name that only an IP/CIDR allow
+  rule admits, with `TARGET_PROXY_IP_SCOPE`. Domain and url rules, the task scope's domains and literal addresses
+  keep working. The recording proxy does not pin the address either (go-mitmproxy dials by name), so it is treated
+  the same. Block rules, the built-in denylist and the scope's address filter are still judged on the local
+  resolution only behind a proxy.
+- A task-bound run outside `ARTEX_SANDBOX=required` checks a custom tool's own proxy against its task scope (refusal
+  `TASK_SCOPE_DENIED`), as required mode does through the sandbox dialer.
+- Intercept rules see the structured operation of an `http` custom tool: method, url, headers and body are matched as
+  decoded text too, so the built-in DELETE rule matches `"method":"DELETE"` and a newline or quote in a body no
+  longer escapes a rule.
+- The decoded text also carries the effective method: the values of `X-HTTP-Method-Override`, `X-Method-Override`,
+  `X-HTTP-Method` and `X-Method`, `_method` in the query or a form body, and a `method` / `_method` key of a JSON object
+  body each become a method line, so the DELETE rule matches them. Other encodings (XML, multipart, nested JSON, an
+  override only the origin defines) are not read: a rule cannot see them.
+- Every custom tool call is now judged by the intercept rules on the operation it will run (the rendering the test
+  endpoint checks), whether or not its key is on the intercept-enabled list. An unreadable rule set refuses the call.
+  Every edge of that check fails closed (no interceptor, unreadable or failing rule reload). The record under the tool's key, which an approver and an analyst read, names the matched rule, shows a stored tool proxy only as scheme, masked userinfo, host and port (or masks it whole), and holds no stored header, body, url credential, and shows a stored path segment, query value or host label only when it is a short plain word, a version or a short number (default-deny; the fragment is dropped); for a command or script it shows the parameters and says the rendered text is hidden.
+
 ### Security: task scope and task rules in every sandbox mode, for tasks and retests; remote MCP disabled for them (Refs #794, Refs #805, Refs #559)
 
 - **Behaviour change for `ARTEX_SANDBOX=off`** (with or without the administrator LAB mode). A task's authorised scope
