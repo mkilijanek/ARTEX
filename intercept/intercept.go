@@ -368,6 +368,8 @@ type JudgeConfig struct {
 	FailAction        string `json:"fail_action"` // allow|ask|deny
 	AskTimeoutSeconds int    `json:"ask_timeout_seconds"`
 	AskTimeoutAction  string `json:"ask_timeout_action"` // allow|deny
+	// profileErr says why the stored profile selection could not be read; ProfileID 0 then does not mean "active".
+	profileErr error
 }
 
 // judgeConfig reads the judge configuration from settings, applying defaults for
@@ -376,12 +378,12 @@ type JudgeConfig struct {
 func (i *Interceptor) judgeConfig() JudgeConfig {
 	c := JudgeConfig{
 		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
-		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
 		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
 		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
 		AskTimeoutSeconds: i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
 		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 	}
+	c.ProfileID, c.profileErr = i.judgeProfileID()
 	// Prompt: stored value if non-empty, else the built-in template.
 	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
 		c.Prompt = v
@@ -395,6 +397,22 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
 	}
 	return c
+}
+
+// judgeProfileID reads the selected judge profile; 0 with no error means none is selected (follow the active one).
+func (i *Interceptor) judgeProfileID() (int64, error) {
+	v, ok, err := i.db.GetSetting(settingJudgeProfileID)
+	if err != nil {
+		return 0, err
+	}
+	if v = strings.TrimSpace(v); !ok || v == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || id < 0 {
+		return 0, fmt.Errorf("the stored %s is not a profile id", settingJudgeProfileID)
+	}
+	return id, nil
 }
 
 func (i *Interceptor) getSettingInt(key string, def int) int {
@@ -491,6 +509,13 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 		// Invalid current arguments cannot be reviewed faithfully, regardless of
 		// the configured model-failure strategy. A human must resolve the input.
 		out = Decision{Action: "ask", ModelFallback: true, Message: "review context incomplete, manual confirmation required: " + contextErr.Error()}
+	} else if cfg.profileErr != nil {
+		// No model is asked: another profile must not see the call. The failure policy applies, but never "allow".
+		log.Printf("[intercept] the selected judge profile could not be read, no model is asked: %v", cfg.profileErr)
+		if cfg.FailAction == "allow" {
+			cfg.FailAction = "ask"
+		}
+		err = errors.New("the selected judge profile could not be read")
 	} else {
 		modelInput, _ = json.Marshal(input)
 		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)

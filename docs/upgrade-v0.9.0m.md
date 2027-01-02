@@ -368,6 +368,19 @@ proxy's handling of target certificates, are unchanged.
     refused when the model route cannot be read, or when any proxy it can take (selected or active profile, running
     engine, pool members) is the traffic recording proxy.
   - **Connection test and model listing** for a stored profile send nothing when that profile cannot be read.
+  - **Judge profile:** when a selected `llm_judge_profile_id` cannot be read, no model is asked and the judge's
+    failure policy applies, except that `allow` (the default policy) becomes `ask`. An unset value still follows the
+    active profile.
+  - **`spawn_task`** refuses an `llm_profile_id` that is present but is not a profile id.
+  - **Admission with the pool on:** a task that depends on a keyless active or bound profile is not started, even when
+    the pool or binding fall-back would serve calls of that profile.
+  - **Deleting the profile named in `detection_llm_profile_id`** leaves the setting in place: detection then fails with
+    `no_profile` until you change or clear the setting.
+  - **After a key is added** to a profile that was keyless while it headed the failover pool, its circuit breaker may
+    still be open: the pool skips it until the cool-down ends, or until you reset it with "recover now" on the LLM page
+    (`POST /api/llm/pool/reset`).
+  - A profile provider that is already built keeps its endpoint, key and proxy; a profile read error surfaces when the
+    provider is rebuilt.
   - **Rollback:** nothing is migrated and no stored value is changed; an older version applies its old fall-backs to
     the same rows.
 - **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the

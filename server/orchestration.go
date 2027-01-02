@@ -315,7 +315,17 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			}
 			// LLM profile resolution: explicit id > inherit parent's pin > active(nil).
 			var pin *int64
-			if id := parseProfileID(a.LLMProfileID); id > 0 {
+			id := parseProfileID(a.LLMProfileID)
+			// Only an absent, empty or zero id means "not given": anything else that is not a profile id is refused, so that
+			// the subtask never runs on another profile than the one asked for (#1024).
+			if id <= 0 {
+				switch strings.TrimSpace(string(a.LLMProfileID)) {
+				case "", "null", `""`, "0", `"0"`:
+				default:
+					return actool.Errorf("llm_profile_id is not a profile id: pass the id from list_llm_profiles, or leave it empty"), nil
+				}
+			}
+			if id > 0 {
 				if _, _, err := s.loadProfileConfig(id); err != nil {
 					return actool.Errorf(fmt.Sprintf("LLM profile #%d not found or not usable (no API key for the key-requiring formats)", id)), nil
 				}
