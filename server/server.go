@@ -4331,7 +4331,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Deferred: a request refused on a later field still applies what it has already saved to the running engine.
 	changed := false
+	apply := func() {
+		// rebuild agents so the new proxy/tools/prompt/web-search and failover pool take hold. The settings are
+		// saved; an engine that cannot be built stops and says why in load_error.
+		if changed {
+			changed = false
+			s.reapplyActiveProfile()
+		}
+	}
+	defer apply()
 	if req.LLMPoolEnabled != nil {
 		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
 			writeErr(w, 500, err.Error())
@@ -4410,11 +4420,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = true
 	}
-	if changed {
-		// rebuild agents so the new proxy/tools/prompt/web-search and failover pool take hold. The settings are
-		// saved; an engine that cannot be built stops and says why in load_error.
-		s.reapplyActiveProfile()
-	}
+	apply()
 	writeJSON(w, 200, s.settingsPayload())
 }
 

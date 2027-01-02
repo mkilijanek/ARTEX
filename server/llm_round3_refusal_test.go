@@ -233,16 +233,14 @@ func TestUnreadableJudgeSelectionIsShownAndNotOverwritten(t *testing.T) {
 	if got["profile_unreadable"] != true {
 		t.Errorf("GET: %v, want profile_unreadable", got)
 	}
-	body := func(id int) string {
-		return fmt.Sprintf(`{"enabled":true,"profile_id":%d,"prompt":"","timeout_seconds":5,"fail_action":"deny","ask_timeout_seconds":5,"ask_timeout_action":"deny"}`, id)
-	}
-	if w := serverPOST(t, s, "PUT", "/api/intercept/judge", body(0)); w.Code != 200 {
+	// an untouched form sends the flag back; a chosen profile does not
+	if w := serverPOST(t, s, "PUT", "/api/intercept/judge", judgeSave(0, true)); w.Code != 200 {
 		t.Fatalf("PUT: %d %s", w.Code, w.Body)
 	}
 	if v := stored(); v != "7x" {
 		t.Errorf("stored selection became %q", v)
 	}
-	if w := serverPOST(t, s, "PUT", "/api/intercept/judge", body(4)); w.Code != 200 || stored() != "4" {
+	if w := serverPOST(t, s, "PUT", "/api/intercept/judge", judgeSave(4, false)); w.Code != 200 || stored() != "4" {
 		t.Errorf("a chosen profile must replace it: %d, stored %q", w.Code, stored())
 	}
 	if got := serverGET(t, s, "/api/intercept/judge"); got["profile_unreadable"] == true {

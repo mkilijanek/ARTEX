@@ -372,7 +372,7 @@ function JudgeCard() {
                     </SelectContent>
                   </Select>
                   {cfg.profile_unreadable && (
-                    <p role="alert" className="text-xs text-destructive">
+                    <p role="alert" className="text-destructive text-xs">
                       The stored judge model cannot be read, so no model is asked. Select a profile and save to replace it.
                     </p>
                   )}

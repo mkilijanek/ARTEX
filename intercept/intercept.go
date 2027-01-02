@@ -455,15 +455,9 @@ func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
 // SetJudgeConfig persists the judge configuration. An empty Prompt clears the
 // override (the built-in template is used again).
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
-	// A form loaded from an unreadable selection sends 0: that must not turn it into "follow the active profile".
-	keepProfile := false
-	if c.ProfileID == 0 {
-		if _, _, err := i.db.GetSetting(settingJudgeProfileID); err != nil {
-			return fmt.Errorf("the stored judge profile selection cannot be read, nothing was saved: %w", err)
-		}
-		_, err := i.judgeProfileID()
-		keepProfile = err != nil
-	}
+	// An untouched form of an unreadable selection sends 0 with ProfileUnreadable: the selection stays as it is and
+	// the other fields are saved. Without that flag 0 is the choice to follow the active profile.
+	keepProfile := c.ProfileID == 0 && c.ProfileUnreadable
 	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
 		return err
 	}

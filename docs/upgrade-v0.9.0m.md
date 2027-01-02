@@ -351,9 +351,13 @@ proxy's handling of target certificates, are unchanged.
   - **Active profile without a key, or one that cannot be read or initialised:** the global LLM engine stops, both at
     start-up and when a profile or setting is saved or activated. The environment config is not used in its place and
     the previous provider is not kept; before this release one of the two happened. The LLM page and `GET /api/llm`
-    (`load_error`) say why. A save that has already stored the new selection but cannot install it returns an error and
-    leaves the engine stopped. Enter the key or activate another profile to recover. The environment config still
-    serves while no profile is active.
+    (`load_error`) say why. When the new selection has been stored but cannot be installed, `POST /api/llm` returns an
+    error; saving or activating a profile still answers 200, with the engine stopped and `load_error` set. Enter the
+    key or activate another profile to recover. The environment config still serves while no profile is active.
+  - **Saving an agent's configuration, or settings that rebuild the engine** (failover pool, traffic capture, global
+    proxy, web search), now installs the stored selection again instead of the configuration already in memory. Such a
+    save can start an engine that was stopped, and a profile read error during it, even a passing one, stops a working
+    engine until a later save, activation or restart can read the profile. The save itself succeeds.
   - **Failover pool off (default):** as above. **Pool on, with at least one other usable member:** a keyless active
     profile stays selected and heads the chain as a member that refuses every call without sending anything; chat
     turns move on to the next member, over that member's own endpoint, key and proxy. A task that depends on that
@@ -375,9 +379,11 @@ proxy's handling of target certificates, are unchanged.
     without a key, with an unusable proxy or whose provider cannot be built, no model is asked and the judge's failure
     policy applies, except that `allow` (the default policy) becomes `ask`. An unset value or 0 still follows the
     active profile, under the configured failure policy. When the stored value cannot be read, `GET
-    /api/intercept/judge` reports `profile_unreadable` and the form says so. In that state, saving with "Follow active
-    profile" succeeds but leaves the stored value as it is. To go back to following the active profile, save a
-    specific profile first, then choose "Follow active profile" and save again.
+    /api/intercept/judge` reports `profile_unreadable` and the form says so. Saving the form without choosing a model
+    stores the other fields and leaves the selection as it is, also when the stored value cannot be read because of a
+    database error; choosing a profile or "Follow active profile" replaces
+    it. An API client keeps the selection by sending `profile_id` 0 together with `profile_unreadable: true`; 0 without
+    the flag means "follow the active profile".
   - **`spawn_task`** refuses an `llm_profile_id` that is present but is not a profile id, a `parent_ref` that names no
     task, and inheriting from a parent whose LLM chain is exhausted (pass `llm_profile_id` instead).
   - **Admission with the pool on:** a task that depends on a keyless active or bound profile gets no new planner or
