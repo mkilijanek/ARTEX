@@ -1519,6 +1519,13 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	s.cfgMu.Lock()
+	storedProxy := s.llmCfg.Proxy
+	s.cfgMu.Unlock()
+	if err := checkSavedProxy(req.Proxy, storedProxy); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	cfg := agent.ConfigFromEndpoint(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy, req.EndpointMode)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
@@ -3637,14 +3644,17 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Order:   q.Get("order"),
 	}, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	proxyView, proxyCreds := s.trafficProxyView(r)
 	writeJSON(w, 200, map[string]any{
 		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
+		"proxy":     proxyView,
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
 		"page":      page,
 		"size":      size,
 		"exchanges": trafficDTOs(ex),
+		// Whether the shown global proxy has credentials (never the credentials, GHSA-vh6w).
+		"proxy_has_credentials": proxyCreds,
 		// #656 cleanup states and recording status (traffic/maintenance.go).
 		"maintenance": tr.Maintenance(),
 	})
@@ -3889,12 +3899,13 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settingsPayload() map[string]any {
-	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
+	on, backend, braveKey, tavilyKey, _ := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // when off, still echo a sane default to the UI
 	}
+	shownProxy := traffic.MaskProxyUserinfo(s.m.GlobalProxy())
 	payload := map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3903,8 +3914,10 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":       backend,
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         proxy,                       // dedicated egress proxy (http/https/socks5), empty = direct
-		"global_proxy":             s.m.GlobalProxy(),           // global egress proxy (http/https/socks5) for server-side target traffic, not sandboxed task commands; empty = direct
+		"web_search_proxy":         s.shownWebSearchProxy(),     // dedicated egress proxy (http/https/socks5), empty = direct
+		"web_search_proxy_error":   s.m.WebSearchProxyError(),   // why searches through it are disabled, or ""
+		"global_proxy":             shownProxy,                  // global egress proxy (http/https/socks5) for server-side target traffic, not sandboxed task commands; empty = direct; credentials masked (GHSA-vh6w)
+		"global_proxy_error":       s.m.GlobalProxyError(),      // why requests through the global proxy are refused, or ""
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
 		"workers":                  s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
 		"task_concurrency_enabled": concOn,                      // task concurrency cap switch (default off)
@@ -3935,6 +3948,15 @@ func (s *Server) settingsPayload() map[string]any {
 		payload[k] = v
 	}
 	return payload
+}
+
+// shownWebSearchProxy is the web_search_proxy value GET /api/settings returns.
+func (s *Server) shownWebSearchProxy() string {
+	_, _, _, _, proxy := s.m.WebSearch()
+	if proxy == unreadWebSearchProxy {
+		return traffic.MaskProxyUserinfo(proxy) // the placeholder: there is no value to show
+	}
+	return proxy
 }
 
 // notifyPublicBaseURL reads the external address used in push backlinks.
@@ -4188,7 +4210,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.GlobalProxy != nil {
 		// Validation failure (bad scheme/host) is a client error, not a 500.
-		err := s.m.SetGlobalProxy(*req.GlobalProxy)
+		raw, err := s.globalProxyToStore(*req.GlobalProxy) // the masked form sent back keeps the credentials (GHSA-vh6w)
+		// An unusable stored value sent back as its placeholder stays as it is: nothing to validate or apply.
+		kept := raw == s.m.GlobalProxy() && s.m.GlobalProxyError() != ""
+		if err == nil && !kept {
+			err = s.m.SetGlobalProxy(raw)
+		}
 		s.registerTargetPolicy() // the direct retry follows the proxy even if a later step failed
 		if err != nil {
 			writeErr(w, 400, err.Error())
@@ -4205,7 +4232,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if req.WebSearchBackend != nil {
 			backend = *req.WebSearchBackend
 		}
-		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
+		// An unusable stored proxy sent back as shown stays as it is: nothing to validate or write.
+		searchProxy := req.WebSearchProxy
+		if searchProxy != nil && s.m.WebSearchProxyError() != "" && strings.TrimSpace(*searchProxy) == s.shownWebSearchProxy() {
+			searchProxy = nil
+		}
+		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, searchProxy); err != nil {
 			if errors.Is(err, ErrInvalidWebSearchProxy) {
 				writeErr(w, 400, ErrInvalidWebSearchProxy.Error()) // fixed text: the value may carry credentials
 				return

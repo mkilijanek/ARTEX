@@ -319,6 +319,36 @@ proxy's handling of target certificates, are unchanged.
 
 ## Security changes (no action needed unless noted)
 
+- **Global proxy credentials are never shown or logged** *(#842, GHSA-vh6w-8q8w-qc48)*. `GET /api/traffic` (any
+  account) returned the saved `global_proxy` URL with its `user:password` while capture was off, `GET
+  /api/settings` returned it in clear, and proxy validation errors and a start-up log line quoted it. Now:
+  `GET /api/traffic` shows the global proxy only to administrators, as `scheme://host:port` with
+  `proxy_has_credentials`; `GET /api/settings` shows it as `scheme://__masked__@host:port`. **Behaviour change:**
+  saving the settings page with that value unchanged keeps the stored credentials; to change the proxy's address or
+  scheme, type the credentials again (a masked value on another address is refused with `400`). Validation errors
+  no longer quote the submitted URL. A stored value that cannot be read safely (no scheme, or an `@`, path or query
+  where no credentials can be told apart) is shown as `__masked__` alone: saving it back keeps it unchanged, only an
+  empty field clears it, and a new value of that shape is refused. Nothing is migrated; a rollback shows and accepts
+  the stored value as before.
+- **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
+  saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
+  Otherwise the server still starts, logs an error, and refuses every request that depends on the proxy: captured
+  traffic, WebFetch, custom tools and tool egress through the forwarder. Nothing is sent directly and the value is
+  never dialled. The settings page shows the error; enter a valid value or clear the field. Before this release such a
+  value was ignored with capture on (targets were dialled directly).
+  A bare `host:port` is refused too: `192.0.2.7:3128` must be written `http://192.0.2.7:3128` (or with `https://` or
+  `socks5://`, whichever the proxy speaks); the server does not guess the scheme. The settings API never saved a value
+  without a scheme, so one can only come from a direct database edit or a restore. With capture off, custom tools used
+  such a value with `http://` in front of it.
+  Saving an LLM profile or the LLM settings with a new proxy the global setting would refuse is refused; a value
+  already stored is never changed by saving the form back, and one without a usable scheme and host blocks saving that
+  profile until it is corrected.
+  The same refusal applies when the setting cannot be **read** at startup (a database error): it is never taken as
+  unset. The form shows `__masked__` with the same error, saving it back writes nothing, and the stored value is used
+  again after a restart that can read it, or replaced when a new value is entered.
+  The web-search proxy follows the same rule: when it cannot be read or used, the search backends that use it are
+  disabled (the DeepSeek backend uses the LLM profile's route instead), the settings page shows the error, and saving
+  the shown value back writes nothing.
 - **Session signing key bound to a database secret** *(Q-WVW6 variant E; GHSA-wvw6-2jj4-h35g, #874)*. Session tokens
   are now signed with a key derived from `jwt.key` **and** a random 256-bit secret in the database
   (`settings` key `auth.signing_secret_v1`, created at the first start, never logged or returned by an API). The file
