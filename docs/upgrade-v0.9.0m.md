@@ -351,29 +351,37 @@ proxy's handling of target certificates, are unchanged.
   - **Active profile without a key, or one that cannot be read or initialised:** the global LLM engine stops, both at
     start-up and when a profile or setting is saved or activated. The environment config is not used in its place and
     the previous provider is not kept; before this release one of the two happened. The LLM page and `GET /api/llm`
-    (`load_error`) say why. Enter the key or activate another profile to recover. The environment config still serves
-    while no profile is active.
+    (`load_error`) say why. A save that has already stored the new selection but cannot install it returns an error and
+    leaves the engine stopped. Enter the key or activate another profile to recover. The environment config still
+    serves while no profile is active.
   - **Failover pool off (default):** as above. **Pool on, with at least one other usable member:** a keyless active
     profile stays selected and heads the chain as a member that refuses every call without sending anything; chat
-    turns and runs already going move on to the next member, over that member's own endpoint, key and proxy. As with
-    an unusable proxy, a task that depends on that profile is not started. **Pool on, no other usable member:** the
-    engine stops.
+    turns move on to the next member, over that member's own endpoint, key and proxy. A task that depends on that
+    profile gets no new planner or worker rounds, although the pool could serve its calls (the same rule as for an
+    unusable proxy). **Pool on, no other usable member:** the engine stops. Turning the pool on starts the engine on
+    the usable members; turning it off stops it again. Both saves succeed, and `load_error` says why it is stopped.
   - **Agent binding, conversation or task pin:** a profile that is keyless or cannot be read is an error on that
     agent, conversation or task. Before this release a bound agent or a pinned conversation silently ran on the task
     chain, the active profile or the environment config. A failed read of the agent's binding is an error too. Only
     with the pool **and** binding fall-back on does a keyless bound profile (or a conversation's pinned one) move on
     to the chain; a task chain entry never does, and admission still treats the bound profile as unavailable.
   - **Finding detection:** the engine takes `detection_llm_profile_id`, else the task's profile, else the active one,
-    and fails the run with `no_profile` when that one cannot be used, without trying the next. An agent-path start is
-    refused when the model route cannot be read, or when any proxy it can take (selected or active profile, running
-    engine, pool members) is the traffic recording proxy.
+    and fails the run with `no_profile` when that one cannot be used, without trying the next. A
+    `detection_llm_profile_id` that is not a profile id fails the same way (unset, empty and 0 mean not chosen). An
+    agent-path start is refused when the model route or either failover pool setting cannot be read, or when any
+    proxy it can take (selected or active profile, running engine, pool members) is the traffic recording proxy.
   - **Connection test and model listing** for a stored profile send nothing when that profile cannot be read.
-  - **Judge profile:** when a selected `llm_judge_profile_id` cannot be read, no model is asked and the judge's
-    failure policy applies, except that `allow` (the default policy) becomes `ask`. An unset value still follows the
-    active profile.
-  - **`spawn_task`** refuses an `llm_profile_id` that is present but is not a profile id.
-  - **Admission with the pool on:** a task that depends on a keyless active or bound profile is not started, even when
-    the pool or binding fall-back would serve calls of that profile.
+  - **Judge profile:** when a selected `llm_judge_profile_id` cannot be read, names no profile, or names a profile
+    without a key, with an unusable proxy or whose provider cannot be built, no model is asked and the judge's failure
+    policy applies, except that `allow` (the default policy) becomes `ask`. An unset value or 0 still follows the
+    active profile, under the configured failure policy. When the stored value cannot be read, `GET
+    /api/intercept/judge` reports `profile_unreadable` and the form says so. In that state, saving with "Follow active
+    profile" succeeds but leaves the stored value as it is. To go back to following the active profile, save a
+    specific profile first, then choose "Follow active profile" and save again.
+  - **`spawn_task`** refuses an `llm_profile_id` that is present but is not a profile id, a `parent_ref` that names no
+    task, and inheriting from a parent whose LLM chain is exhausted (pass `llm_profile_id` instead).
+  - **Admission with the pool on:** a task that depends on a keyless active or bound profile gets no new planner or
+    worker rounds, even when the pool or binding fall-back would serve calls of that profile.
   - **Deleting the profile named in `detection_llm_profile_id`** leaves the setting in place: detection then fails with
     `no_profile` until you change or clear the setting.
   - **After a key is added** to a profile that was keyless while it headed the failover pool, its circuit breaker may

@@ -87,8 +87,17 @@ func (s *Server) detectionLLMProxies(agentKey string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Read with their errors: a setting that cannot be read is not "off", the routes are then unknown.
+	on := map[string]bool{}
+	for _, key := range []string{settingLLMPoolOn, settingLLMPoolBindFallback} {
+		v, ok, err := s.m.pg.GetSetting(key)
+		if err != nil {
+			return nil, err
+		}
+		on[key] = ok && (v == "true" || v == "1") // as db.GetBool
+	}
 	var proxies []string
-	pooled := s.m.LLMPoolEnabled()
+	pooled := on[settingLLMPoolOn]
 	if eff != nil {
 		// A profile without a key gets this far only with the binding fall-back, whose members are checked below.
 		cfg, _, err := s.loadProfileConfig(*eff)
@@ -96,7 +105,7 @@ func (s *Server) detectionLLMProxies(agentKey string) ([]string, error) {
 			return nil, err
 		}
 		proxies = append(proxies, cfg.Proxy)
-		pooled = pooled && s.m.LLMPoolBindFallback()
+		pooled = pooled && on[settingLLMPoolBindFallback]
 	} else {
 		p, err := s.m.pg.ActiveProfile()
 		if err != nil {

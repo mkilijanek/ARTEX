@@ -548,34 +548,48 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 func (s *Server) reapplyActiveProfile() {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	_ = s.reapplyActiveProfileLocked()
+}
+
+// reapplyActiveProfileLocked is reapplyActiveProfile for callers that hold applyMu. The error says why the stored
+// selection could not be installed; the engine is then stopped and load_error set.
+func (s *Server) reapplyActiveProfileLocked() error {
 	cfg, ok, err := s.readActiveLLMConfig()
 	switch {
 	case errors.Is(err, errLLMProfileNoKey): // applyLLM stops the engine, unless the failover pool takes over
-		if err := s.applyLLM(cfg); err != nil {
+		err = s.applyLLM(cfg)
+		if err != nil {
 			log.Printf("[engine] the active LLM profile cannot be used — engine idle: %v", err)
+			if !errors.Is(err, errLLMProfileNoKey) {
+				s.stopLLM(llmInitFailed)
+			}
 		}
+		return err
 	case err != nil:
 		log.Printf("[engine] reading the active LLM profile failed — engine idle: %v", err)
 		s.stopLLM(llmLoadFailed)
+		return errLLMProfileUnread
 	case ok:
 		if err := s.applyLLM(cfg); err != nil {
 			log.Printf("[engine] saved LLM config init failed — engine idle: %v", err)
 			s.stopLLM(llmInitFailed)
-			return
+			return err
 		}
 		log.Printf("[engine] LLM configured from DB: %s / %s", cfg.Provider(), cfg.Model)
 	default: // no active profile: the environment config, else nothing; never what ran before
 		if !s.envLLMOK {
 			s.stopLLM("")
 			log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
-			return
+			return nil
 		}
 		if err := s.applyLLM(s.envLLM); err != nil {
 			log.Printf("[engine] env provider init failed — engine idle: %v", err)
-			return
+			s.stopLLM(llmInitFailed)
+			return err
 		}
 		log.Printf("[engine] LLM configured from env: %s / %s", s.envLLM.Provider(), s.envLLM.Model)
 	}
+	return nil
 }
 
 // stopLLM removes the global provider and records why.
@@ -586,19 +600,6 @@ func (s *Server) stopLLM(reason string) {
 	s.llmLoadError = reason
 	s.cfgMu.Unlock()
 	s.invalidateTaskAgents()
-}
-
-// rebuildLLM re-installs the running engine, so that a changed setting takes hold.
-func (s *Server) rebuildLLM() error {
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-	s.cfgMu.Lock()
-	cfg, on := s.llmCfg, s.llmOn
-	s.cfgMu.Unlock()
-	if !on {
-		return nil
-	}
-	return s.applyLLM(cfg)
 }
 
 // refusingProvider stands at the head of a failover chain for a profile that cannot be used. It never dials: every
@@ -1688,16 +1689,20 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	if err := s.saveLLMConfig(cfg); err != nil {
+		// The profile may have been written before the failure: the engine follows what is stored.
+		s.invalidateProfileAgents()
+		_ = s.reapplyActiveProfileLocked()
 		writeErr(w, 500, "persist provider failed: "+err.Error())
 		return
 	}
 	s.invalidateProfileAgents()
-	if _, ok, _ := s.readActiveLLMConfig(); !ok {
-		writeErr(w, 500, "saved provider is unavailable")
-		return
-	}
-	if err := s.applyLLM(cfg); err != nil {
-		writeErr(w, 400, "provider init failed: "+s.scrubProxyError(err.Error(), proxy))
+	// Install what was stored, not what was sent; on failure the previous engine is stopped, never kept.
+	if err := s.reapplyActiveProfileLocked(); err != nil {
+		code := 400
+		if errors.Is(err, errLLMProfileUnread) || errors.Is(err, errLLMProfileNoKey) {
+			code = 500
+		}
+		writeErr(w, code, "provider init failed: "+s.scrubProxyError(err.Error(), proxy))
 		return
 	}
 	log.Printf("[engine] LLM configured via UI: %s / %s", cfg.Provider(), cfg.Model)
@@ -4406,11 +4411,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		changed = true
 	}
 	if changed {
-		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
-		if err := s.rebuildLLM(); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		// rebuild agents so the new proxy/tools/prompt/web-search and failover pool take hold. The settings are
+		// saved; an engine that cannot be built stops and says why in load_error.
+		s.reapplyActiveProfile()
 	}
 	writeJSON(w, 200, s.settingsPayload())
 }

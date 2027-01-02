@@ -254,8 +254,14 @@ func (e *detectionEngine) defaultProfile(taskID *int64) (int64, error) {
 	if err != nil {
 		return 0, failure("no_profile")
 	}
-	if ok {
-		if id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && id > 0 {
+	// Unset, empty or 0 mean "not chosen"; anything else that is not a profile id is a broken choice, not a free one.
+	if v = strings.TrimSpace(v); ok && v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || id < 0 {
+			log.Printf("[detection] the stored detection_llm_profile_id is not a profile id; no other profile is used")
+			return 0, failure("no_profile")
+		}
+		if id > 0 {
 			return selected(id)
 		}
 	}

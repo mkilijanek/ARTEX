@@ -1638,6 +1638,7 @@ export interface InterceptPending {
 export interface JudgeConfig {
   enabled: boolean;
   profile_id: number; // 0 = follow the active/default profile
+  profile_unreadable?: boolean; // the stored selection cannot be read; profile_id then says nothing
   prompt: string; // verdict prompt; on GET the backend backfills the full built-in template when unset
   timeout_seconds: number; // model call timeout
   fail_action: "allow" | "ask" | "deny"; // fallback when the model errors/times out/is unparseable

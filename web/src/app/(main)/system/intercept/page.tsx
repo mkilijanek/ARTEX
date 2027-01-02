@@ -357,8 +357,11 @@ function JudgeCard() {
               <div className="space-y-4">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Judge model and policy</p>
                 <Field label="Approval model">
-                  <Select value={String(cfg.profile_id || 0)} onValueChange={(v) => patch({ profile_id: Number(v) })}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
+                  <Select
+                    value={cfg.profile_unreadable ? "" : String(cfg.profile_id || 0)}
+                    onValueChange={(v) => patch({ profile_id: Number(v), profile_unreadable: false })}
+                  >
+                    <SelectTrigger><SelectValue placeholder="Stored selection unreadable" /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value={FOLLOW_ACTIVE}>Follow active profile</SelectItem>
                       {profiles.map((p) => (
@@ -368,6 +371,11 @@ function JudgeCard() {
                       ))}
                     </SelectContent>
                   </Select>
+                  {cfg.profile_unreadable && (
+                    <p role="alert" className="text-xs text-destructive">
+                      The stored judge model cannot be read, so no model is asked. Select a profile and save to replace it.
+                    </p>
+                  )}
                 </Field>
                 <Field label="Model judge timeout (seconds)">
                   <Input
