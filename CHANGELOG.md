@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: unreadable judge settings fail closed (#1038; Refs #842 #559)
+
+- A failed read of `llm_judge_enabled` no longer switches the AI judge off, and a failed read of
+  `llm_judge_fail_action`, of `llm_judge_prompt` or of the followed active profile no longer lets the failure policy
+  `allow` apply: the call goes to manual approval (an explicit `deny` stays), and an unanswered request is denied.
+
 ### Security: panel tools refuse loopback and their own subnets at their destination check (the recorder's dial is not covered); the proxy never reaches the Docker host's gateways; scope changes bind the next request (follow-ups to GHSA-x658, GHSA-2356; Refs #842 #559 #900 #901 #937)
 
 - **Panel loopback.** The destination check of WebFetch and the custom http tools, and their direct dials, refuse

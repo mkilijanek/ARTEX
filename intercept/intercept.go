@@ -368,25 +368,62 @@ type JudgeConfig struct {
 	FailAction        string `json:"fail_action"` // allow|ask|deny
 	AskTimeoutSeconds int    `json:"ask_timeout_seconds"`
 	AskTimeoutAction  string `json:"ask_timeout_action"` // allow|deny
+
+	// unreadable: a setting that decides the verdict could not be read or understood (#1038).
+	unreadable       bool
+	promptUnreadable bool
 }
+
+// failClosed removes every way to an allow without a verdict: the failure policy and an unanswered ask.
+func (c *JudgeConfig) failClosed() {
+	if c.FailAction == "allow" {
+		c.FailAction = "ask"
+	}
+	c.AskTimeoutAction = "deny"
+}
+
+// ErrJudgeUnreadable is what a reviewer returns, wrapped, when it cannot read which model to ask. No model was
+// asked, and the failure policy must not allow the call.
+var ErrJudgeUnreadable = errors.New("the judge configuration cannot be read")
 
 // judgeConfig reads the judge configuration from settings, applying defaults for
 // missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
 // follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
 func (i *Interceptor) judgeConfig() JudgeConfig {
 	c := JudgeConfig{
-		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
 		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
 		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
-		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
 		AskTimeoutSeconds: i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
 		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 	}
-	// Prompt: stored value if non-empty, else the built-in template.
-	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
-		c.Prompt = v
+	// An unreadable switch leaves the judge on, and an unreadable failure policy is "ask" (#1038).
+	if v, ok, err := i.db.GetSetting(settingJudgeEnabled); err != nil {
+		log.Printf("[intercept] %s cannot be read (%s): the judge stays enabled", settingJudgeEnabled, errClass(err))
+		c.Enabled, c.unreadable = true, true
 	} else {
-		c.Prompt = DefaultJudgePrompt
+		c.Enabled = ok && (v == "true" || v == "1")
+	}
+	c.FailAction = defaultJudgeFailAction
+	if v, ok, err := i.db.GetSetting(settingJudgeFailAction); err != nil {
+		log.Printf("[intercept] %s cannot be read (%s): the failure policy is ask", settingJudgeFailAction, errClass(err))
+		c.FailAction, c.unreadable = "ask", true
+	} else if v = strings.TrimSpace(v); ok && v != "" {
+		switch v {
+		case "allow", "ask", "deny":
+			c.FailAction = v
+		default:
+			log.Printf("[intercept] %s is not allow, ask or deny: the failure policy is ask", settingJudgeFailAction)
+			c.FailAction, c.unreadable = "ask", true
+		}
+	}
+	// Prompt: stored value if non-empty, else the built-in template.
+	c.Prompt = DefaultJudgePrompt
+	if v, ok, err := i.db.GetSetting(settingJudgePrompt); err != nil {
+		// The built-in template may be laxer than the stored one, so Judge asks no model with it.
+		log.Printf("[intercept] %s cannot be read (%s): no model is asked", settingJudgePrompt, errClass(err))
+		c.promptUnreadable, c.unreadable = true, true
+	} else if ok && strings.TrimSpace(v) != "" {
+		c.Prompt = v
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = defaultJudgeTimeoutSecs
@@ -474,6 +511,9 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	if !cfg.Enabled || rv == nil {
 		return Decision{}, false
 	}
+	if cfg.unreadable {
+		cfg.failClosed()
+	}
 
 	cctx := ctx
 	if cfg.TimeoutSeconds > 0 {
@@ -491,9 +531,15 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 		// Invalid current arguments cannot be reviewed faithfully, regardless of
 		// the configured model-failure strategy. A human must resolve the input.
 		out = Decision{Action: "ask", ModelFallback: true, Message: "review context incomplete, manual confirmation required: " + contextErr.Error()}
+	} else if cfg.promptUnreadable {
+		err = errors.New("the judge prompt could not be read")
 	} else {
 		modelInput, _ = json.Marshal(input)
 		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
+		if errors.Is(err, ErrJudgeUnreadable) {
+			log.Printf("[intercept] %v, no model is asked", err)
+			cfg.failClosed()
+		}
 	}
 	if err != nil {
 		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "model review failed, applying failure policy: " + err.Error()}

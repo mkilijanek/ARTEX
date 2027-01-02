@@ -492,6 +492,23 @@ proxy's handling of target certificates, are unchanged.
   stored values stay as they are, and a historical row stored as `unknown` with no rule and a `[model]` reason is
   read as `model`; listing, filtering and archive restore use the same expression. The classification is a label
   only and plays no part in authorization. Migration `5026` stays the last migration of this release.
+- **Unreadable AI judge settings fail closed** *(PENDING #NNN at `<head>`; #1038)*. Before this release a failed database read
+  could switch the judge off or make it allow without a verdict. Now:
+  - `llm_judge_enabled` cannot be read: the judge counts as enabled, so the call is sent to the judge model even if the
+    stored value is "disabled".
+  - `llm_judge_fail_action` cannot be read, or holds something other than `allow`, `ask` or `deny`: a judge failure
+    asks for manual approval.
+  - `llm_judge_prompt` cannot be read: no model is asked (the built-in template is not used in its place).
+  - "Follow active profile" and the active profile cannot be read: no model is asked.
+  - In each of these states the failure policy `allow` counts as `ask`, a stored `deny` stays, and an approval request
+    that times out is denied whatever `llm_judge_ask_timeout_action` says. Block rules are not affected. A verdict the
+    model does return still applies.
+  - The server log names the cause.
+  - **Do not save the judge form while the log reports an unreadable setting.** The form and `GET /api/intercept/judge`
+    show stand-in values then (enabled, `ask`, the built-in prompt), and saving stores them: a stored `deny` becomes
+    `ask`, and a custom prompt is replaced by the built-in template.
+  - **Check before upgrading:** nothing to do unless `llm_judge_fail_action` was edited by hand to another value.
+  - **Rollback:** nothing is migrated; an older version fails open again in these states.
 - **Recorded traffic belongs to a task** *(#842, GHSA-g4mw-cg56-22h8 / CVE-2026-162817, GHSA-j734-qc49-62qv)*. The
   agent tools `traffic_search`, `traffic_get` and `traffic_blob` read the whole traffic store, and evidence binding
   accepted any exchange id, so an agent of one task could read another task's exchanges, including the configured
