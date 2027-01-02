@@ -45,6 +45,7 @@ func requireSandboxOff(t *testing.T) {
 // Gate: a command custom tool refuses itself, by its own name, before Bash runs.
 func TestCommandCustomToolRefusedForTaskBoundRun(t *testing.T) {
 	requireSandboxOff(t)
+	stubTestToolPolicy(t, &stubPolicy{}) // the gate on a custom tool call needs a policy: no rule matches here
 	s := &Server{m: &Manager{dir: t.TempDir()}}
 	marker := filepath.Join(t.TempDir(), "cmd-ran")
 	tool := s.buildCustomTool(&db.Tool{Key: "touch_tool", Kind: "command", Exec: json.RawMessage(`{"command":"touch ` + marker + `"}`)})

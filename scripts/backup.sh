@@ -109,6 +109,8 @@ echo "wrote $DB_OUT ($(du -h "$DB_OUT" | cut -f1))"
 # The JWT signing key is not in data/: the server keeps it next to its executable
 # (/app/jwt.key in the container's writable layer), so it is in neither archive. A
 # recreated container generates a new key and every user logs in again (README, "Backups").
+# The session key also depends on a random secret in the database (settings key
+# auth.signing_secret_v1, Q-WVW6): the dump above contains that half, so protect it like the database.
 if [ "$WITH_DATA" -eq 1 ]; then
   DATA_OUT="$OUTPUT_DIR/artex-data-$TS.tar.gz"
   # data/ contains files written by the container (root); unreadable ones make

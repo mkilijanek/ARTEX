@@ -110,11 +110,11 @@ func TestParseTokenRejects(t *testing.T) {
 			t.Errorf("%s: parseToken accepted", name)
 		}
 	}
-	good, err := (&Server{jwtKey: key}).issueToken(&db.User{ID: 1, Username: "ARTEX"})
+	good, err := noDBServer(key).issueToken(&db.User{ID: 1, Username: "ARTEX"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, ok := parseToken(good, key); !ok || c.Subject != "ARTEX" {
+	if c, ok := parseToken(good, testSessionKey(t, key)); !ok || c.Subject != "ARTEX" {
 		t.Errorf("good: ok=%v", ok)
 	}
 }

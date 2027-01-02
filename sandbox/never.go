@@ -84,3 +84,7 @@ func (p *EgressPolicy) neverAddr(addr netip.Addr) error {
 	}
 	return nil
 }
+
+// NeverPrefixes returns the prefixes no egress policy reaches whatever its scope
+// (unspecified, link-local, multicast/reserved and every cloud metadata endpoint).
+func NeverPrefixes() []netip.Prefix { return append([]netip.Prefix(nil), neverPrefixes...) }

@@ -517,6 +517,13 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		delete(s.chatCancel, busyKey)
 		s.chatMu.Unlock()
 	}()
+	// The turn writes under the data directory: Manager.Close cancels it and waits for it. A turn that has not started
+	// by then does not run.
+	ctx, done, ok := s.engine.enter(ctx)
+	if !ok {
+		return
+	}
+	defer done()
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
 	finishStatus, finishReason := "failed", "retest failed to start"

@@ -135,6 +135,24 @@ func (s *Server) agentFindingTrafficAccess(ctx context.Context, id int64, write 
 	return nil
 }
 
+// scopeToFindingTask narrows a scoped run to the task of finding id, so a run acting for
+// several tasks (a merged trigger) cannot copy one task's traffic into another's finding.
+// An unscoped run (operator conversation) is left as it is.
+func (s *Server) scopeToFindingTask(ctx context.Context, id int64) (context.Context, error) {
+	if _, scoped := delegateCallerTasks(ctx); !scoped {
+		return ctx, nil
+	}
+	f, err := s.m.pg.GetFinding(id)
+	if err != nil {
+		return ctx, err
+	}
+	var ids []int64
+	if f != nil && f.TaskID != nil {
+		ids = []int64{*f.TaskID}
+	}
+	return withTriggerTaskScope(ctx, ids), nil
+}
+
 func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 	return wrTool("bind_finding_traffic", "Bind verified real HTTP traffic to an already-registered finding. finding_id is the standalone finding record ID; do not pass an exploration node ID. All refs in a batch succeed or fail together; duplicate refs do not overwrite existing notes. Binding marks any existing report as pending update; do not re-probe or create duplicate findings just to attach more evidence.",
 		objSchema(map[string]any{"finding_id": strParam("standalone finding record ID, read from the finding_id field of list_task_findings / get_task_node_detail"), "traffic_refs": agent.HintTrafficSchema()}, "finding_id", "traffic_refs"),
@@ -151,6 +169,10 @@ func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 			}
 			id := parseProfileID(args.FindingID)
 			if err := s.agentFindingTrafficAccess(ctx, id, true); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			ctx, err := s.scopeToFindingTask(ctx, id)
+			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if len(args.Refs) == 0 {

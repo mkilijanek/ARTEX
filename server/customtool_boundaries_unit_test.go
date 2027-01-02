@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,28 +26,40 @@ import (
 // stubPolicy is a testToolPolicy: rules are substrings of the match input mapped to an action; it records what it
 // was shown, so a test can compare it with what the run sent.
 type stubPolicy struct {
-	mu       sync.Mutex
-	rules    map[string]string // substring -> action
-	readyErr error
-	enabled  bool
-	judge    *intercept.Decision
-	askOK    bool
+	mu                        sync.Mutex
+	rules                     map[string]string // substring -> action
+	readyErr                  error
+	matchErrAfter, matchCalls int   // MatchCall fails from its (matchErrAfter+1)th call on
+	matchErr                  error // MatchCall fails (a reload that failed after Ready)
+	enabled                   bool
+	judge                     *intercept.Decision
+	askOK                     bool
 
 	matched, judged, logged, asked []string
+	seenInputs                     []string // every rendering the rules were matched against
 }
 
 func (p *stubPolicy) Ready() error              { return p.readyErr }
 func (p *stubPolicy) IsToolEnabled(string) bool { return p.enabled }
-func (p *stubPolicy) Match(tool string, input []byte) (intercept.Decision, bool) {
+func (p *stubPolicy) MatchCall(tools []string, inputs [][]byte) (intercept.Decision, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.matched = append(p.matched, tool+" "+string(input))
+	p.matchCalls++
+	if p.matchErr != nil && p.matchCalls > p.matchErrAfter {
+		return intercept.Decision{}, false, p.matchErr
+	}
+	p.matched = append(p.matched, tools[0]+" "+string(inputs[0]))
+	for _, in := range inputs {
+		p.seenInputs = append(p.seenInputs, string(in))
+	}
 	for sub, action := range p.rules {
-		if strings.Contains(string(input), sub) {
-			return intercept.Decision{Action: action, Message: "stub rule " + sub}, true
+		for _, in := range inputs {
+			if strings.Contains(string(in), sub) {
+				return intercept.Decision{Action: action, Message: "stub rule " + sub, RuleName: "stub:" + sub}, true, nil
+			}
 		}
 	}
-	return intercept.Decision{}, false
+	return intercept.Decision{}, false, nil
 }
 func (p *stubPolicy) Judge(_ context.Context, tool string, in json.RawMessage) (intercept.Decision, bool) {
 	p.mu.Lock()
@@ -313,6 +326,7 @@ func TestCustomHTTPToolProxyShapes(t *testing.T) {
 	lab := newCredLab(t, "127.0.0.2:0", false)
 	res := newCredResolver(map[string][]string{"meta.test": {"169.254.169.254"}, "iface.test": {"10.77.0.5"}, "blocked.test": {"127.0.0.9"}})
 	ctl := "47123"
+	agent.AllowLocalForTest(t, netip.MustParseAddrPort("127.0.0.9:3128")) // a block rule, not the never-list, must be what refuses it
 	setCredPolicy(t, credStaticRules([]db.AssetInterceptRule{credRule("exact_ip", "127.0.0.9")}, nil), ctl, res)
 	cases := []struct{ name, proxy, code string }{
 		{"metadata address literal", "http://169.254.169.254:80", agent.TargetControlPlane},

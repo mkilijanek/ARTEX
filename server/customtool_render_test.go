@@ -83,6 +83,7 @@ func TestRenderTemplateCommandStaysQuoted(t *testing.T) {
 // the template is refused before anything runs, whatever the model layer lets through (GHSA-fcx3).
 func TestCustomToolRefusesUndeclaredParameters(t *testing.T) {
 	requireSandboxOff(t)
+	stubTestToolPolicy(t, &stubPolicy{}) // the gate on a custom tool call needs a policy: no rule matches here
 	dir := t.TempDir()
 	flag := filepath.Join(dir, "injected")
 	s := &Server{m: &Manager{dir: t.TempDir()}}

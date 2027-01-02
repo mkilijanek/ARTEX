@@ -1109,6 +1109,10 @@ export interface Settings {
   // (WebFetch; local tools only with ARTEX_SANDBOX=off). Acts as the MITM upstream when traffic capture is on; used directly
   // when capture is off. Sandboxed task commands never use it (see global-proxy-scope.mjs). Empty = direct.
   global_proxy?: string;
+  /** Why requests through the global proxy are refused, or "". */
+  global_proxy_error?: string;
+  /** Why searches through web_search_proxy are disabled, or "". */
+  web_search_proxy_error?: string;
   python_interpreter?: string; // python interpreter path for custom script tools (empty = detect at runtime)
   workers?: number; // concurrent worker agent count (default 3); applies to tasks started afterwards
   // Task concurrency cap: max simultaneously "running" tasks. Off = unlimited; on, new tasks beyond the limit queue and start automatically when a slot frees up.

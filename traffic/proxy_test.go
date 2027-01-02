@@ -49,12 +49,23 @@ func TestSetUpstreamProxyStoreClear(t *testing.T) {
 	if got := tr.upstream.Load(); got != nil {
 		t.Fatalf("after clear upstream = %v, want nil", got)
 	}
-	// Invalid value is rejected and does not mutate current state.
+	// An invalid value is rejected and fails closed (GHSA-mrm4): a previously
+	// valid proxy is dropped and the recorder is blocked, never direct.
+	if err := tr.SetUpstreamProxy("socks5://10.0.0.1:1080"); err != nil {
+		t.Fatal(err)
+	}
 	if err := tr.SetUpstreamProxy("nope://x"); err == nil {
 		t.Fatal("SetUpstreamProxy(invalid) expected error")
 	}
-	if got := tr.upstream.Load(); got != nil {
-		t.Fatalf("invalid set mutated upstream to %v, want nil", got)
+	if got := tr.upstream.Load(); got != nil || !tr.upstreamBlocked.Load() {
+		t.Fatalf("after an invalid set: upstream %v, blocked %v; want nil and blocked", got, tr.upstreamBlocked.Load())
+	}
+	if _, err := tr.guardedUpstream(nil); err == nil {
+		t.Fatal("a blocked recorder returned an upstream")
+	}
+	// A valid or empty value unblocks it.
+	if err := tr.SetUpstreamProxy(""); err != nil || tr.upstreamBlocked.Load() {
+		t.Fatalf("clearing did not unblock: %v", err)
 	}
 }
 

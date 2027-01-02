@@ -419,7 +419,9 @@ func TestRecoverHostDeleteStagesCommittedRemovalDoesNotFollowSymlinks(t *testing
 		t.Fatal(err)
 	}
 	before := f.snapshotOutsideRoot(t)
-	if err := f.tr.RecoverHostDeleteStages(func(a, tk int64) (bool, error) { return a == 5 && tk == 6, nil }); err != nil {
+	if err := f.tr.RecoverHostDeleteStages(func(a, tk int64) (ArchiveOutcome, error) {
+		return ArchiveOutcome{Committed: a == 5 && tk == 6}, nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(stageDir); !os.IsNotExist(err) {
@@ -563,7 +565,7 @@ func TestStagingParentSymlinkIsNeverFollowed(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := f.snapshotOutsideRoot(t)
-		_ = f.tr.RecoverHostDeleteStages(func(int64, int64) (bool, error) { return true, nil })
+		_ = f.tr.RecoverHostDeleteStages(func(int64, int64) (ArchiveOutcome, error) { return ArchiveOutcome{Committed: true}, nil })
 		f.assertUntouched(t, before)
 	})
 	t.Run("host delete", func(t *testing.T) {
@@ -743,7 +745,9 @@ func TestRecoverHostDeleteStagesReplaysV089mJournals(t *testing.T) {
 				}
 				source, stageDir := stageLikeV089m(t, dir, host, 7, 9)
 				committed := finish == "committed"
-				if err := tr.RecoverHostDeleteStages(func(a, tk int64) (bool, error) { return committed && a == 7 && tk == 9, nil }); err != nil {
+				if err := tr.RecoverHostDeleteStages(func(a, tk int64) (ArchiveOutcome, error) {
+					return ArchiveOutcome{Committed: committed && a == 7 && tk == 9, ExclusiveHosts: []string{host}}, nil
+				}); err != nil {
 					t.Fatalf("a journal written by v0.8.9m was refused: %v", err)
 				}
 				if _, err := os.Lstat(stageDir); !os.IsNotExist(err) {
@@ -791,7 +795,7 @@ func TestRecoverHostDeleteStagesReplaysV089mJournalAfterDataDirRespelled(t *test
 		t.Fatal(err)
 	}
 	defer tr.Close()
-	if err := tr.RecoverHostDeleteStages(func(int64, int64) (bool, error) { return false, nil }); err != nil {
+	if err := tr.RecoverHostDeleteStages(func(int64, int64) (ArchiveOutcome, error) { return ArchiveOutcome{}, nil }); err != nil {
 		t.Fatalf("a journal written by v0.8.9m was refused: %v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(abs, sanitize(host), "request.http")); err != nil || string(got) != "original" {

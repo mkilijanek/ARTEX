@@ -29,16 +29,18 @@ import (
 //	                 (#780); later creates and the run behave as "anything else"
 //	anything else    exit 0, "ran:<container name>"
 type fakeEngine struct {
-	mu       sync.Mutex
-	byID     map[string]*fakeContainer
-	byName   map[string]string
-	execs    map[string]*fakeExec
-	release  map[string]chan struct{}
-	created  []string // container names, in order
-	removed  []string // container names, in order
-	execRuns []string // "<container name> <command>" of every user exec start
-	stop     chan struct{}
-	late     map[string]chan struct{} // closed when the first create of late:<k> is waiting
+	mu        sync.Mutex
+	byID      map[string]*fakeContainer
+	byName    map[string]string
+	execs     map[string]*fakeExec
+	release   map[string]chan struct{}
+	created   []string // container names, in order
+	removed   []string // container names, in order
+	execRuns  []string // "<container name> <command>" of every user exec start
+	stop      chan struct{}
+	late      map[string]chan struct{} // closed when the first create of late:<k> is waiting
+	createEnv map[string][]string      // container name -> Env of its latest create
+	netList   string                   // answer of GET /networks; "" = no networks
 }
 
 type fakeContainer struct {
@@ -55,7 +57,7 @@ type fakeExec struct {
 }
 
 func newFakeEngine() *fakeEngine {
-	return &fakeEngine{byID: map[string]*fakeContainer{}, byName: map[string]string{}, execs: map[string]*fakeExec{}, release: map[string]chan struct{}{}, stop: make(chan struct{}), late: map[string]chan struct{}{}}
+	return &fakeEngine{byID: map[string]*fakeContainer{}, byName: map[string]string{}, execs: map[string]*fakeExec{}, release: map[string]chan struct{}{}, stop: make(chan struct{}), late: map[string]chan struct{}{}, createEnv: map[string][]string{}}
 }
 
 func (f *fakeEngine) holdChan(k string) chan struct{} {
@@ -121,6 +123,13 @@ func (f *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	f.mu.Lock()
 	switch {
+	case r.Method == http.MethodGet && p == "/networks":
+		list := f.netList
+		f.mu.Unlock()
+		if list == "" {
+			list = "[]"
+		}
+		_, _ = w.Write([]byte(list))
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/"):
 		name := strings.TrimPrefix(p, "/networks/")
 		f.mu.Unlock()
@@ -131,6 +140,9 @@ func (f *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodPost && p == "/containers/create":
 		name := r.URL.Query().Get("name")
+		var spec struct{ Env []string }
+		_ = json.NewDecoder(r.Body).Decode(&spec)
+		f.createEnv[name] = spec.Env
 		c := &fakeContainer{id: name + "#" + strconv.Itoa(len(f.created)), name: name, gone: make(chan struct{})}
 		f.byID[c.id], f.byName[name] = c, c.id
 		f.created = append(f.created, name)
@@ -304,4 +316,17 @@ func newFakeRunner(t *testing.T) (*sandbox.Client, *fakeEngine) {
 		_ = ln.Close()
 	})
 	return sandbox.NewClient(hs.URL, "test-runner-token"), eng
+}
+
+// proxyScope returns the ARTEX_SCOPE_CIDRS the latest egress proxy of task was created with.
+func (f *fakeEngine) proxyScope(task string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	env, ok := f.createEnv["artex-egress-"+task]
+	for _, kv := range env {
+		if v, found := strings.CutPrefix(kv, "ARTEX_SCOPE_CIDRS="); found {
+			return v, ok
+		}
+	}
+	return "", ok
 }

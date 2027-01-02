@@ -254,7 +254,7 @@ task. **No password is exported.** Redaction markers in commands name the creden
 | `findings_without_node` | findings with `dependency_status` `no_node` or `node_missing` |
 | `finding_nodes_without_finding_row` | graph nodes of kind `finding` that no finding row points at |
 | `short_secrets_not_scrubbed` | distinct known secrets shorter than 8 characters (not scrubbed) |
-| `unparseable_proxy_urls` | LLM profile proxy URLs that could not be parsed (their password is not scrubbed) |
+| `unparseable_proxy_urls` | LLM profile proxy URLs that could not be parsed (they are scrubbed only as read from their text) |
 | `omitted_payloads` | count per fixed marker (see "Secrets") |
 | `notes` | fixed text, below |
 
@@ -269,8 +269,10 @@ The `notes`, verbatim:
    that a tool saw, environment keys) as raw text, JSON-escaped (with and without HTML escaping), URL-escaped for a
    query and for a path, as the password part of URL userinfo (user:password@host) and as basic-authentication
    base64 of user:password with and without padding; the percent-escaped forms are also matched with lowercase hex
-   digits. The proxy passwords of the environment and of the LLM profiles are covered the same way (a profile proxy
-   URL that cannot be parsed is skipped and counted in unparseable_proxy_urls). A password no tool ever saw cannot
+   digits. Proxy secrets (the password, or the user name when there is no password)
+   of the environment, of the LLM profiles and of the web-search and global proxy settings are covered the same way,
+   also as written in the stored URL (a profile proxy URL that cannot be parsed is counted in unparseable_proxy_urls
+   and scrubbed as read from its text). A password no tool ever saw cannot
    be scrubbed. Other encodings, secrets ARTEX does not know and secrets shorter than 8 characters remain (see
    short_secrets_not_scrubbed).
 5. The tool payloads of insert_assets inputs and list_assets results can contain asset authentication data (auth,

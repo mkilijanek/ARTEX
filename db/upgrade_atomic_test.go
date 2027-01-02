@@ -370,6 +370,18 @@ func TestUpgradeConcurrentOpenMatchesSingleOpen(t *testing.T) {
 				}
 			}
 
+			// The signing secret is random in each database (Q-WVW6), so its value alone is masked, after both are
+			// shown to hold one well-formed secret. Every other settings value is still compared.
+			for name, tmp := range map[string]*dbtest.Temp{"one Open": single, "concurrent Opens": multi} {
+				res, err := tmp.Conn(t).Exec(`UPDATE settings SET value = 'masked' WHERE key = $1 AND value ~ '^[0-9a-f]{64}$'`, SigningSecretSetting)
+				if err != nil {
+					t.Fatalf("%s: mask the signing secret failed (%s)", name, sqlStateOf(err))
+				}
+				if n, err := res.RowsAffected(); err != nil || n != 1 {
+					t.Fatalf("%s: %d well-formed signing secrets (%v), want 1", name, n, err)
+				}
+			}
+
 			ctx := context.Background()
 			if diff := dbtest.DiffLines(dbtest.Lines(single.Catalog(t, single.Conn(t))), dbtest.Lines(multi.Catalog(t, multi.Conn(t)))); len(diff) > 0 {
 				t.Errorf("the catalog after %d concurrent Opens differs from one Open (%d objects):\n  %s", workers, len(diff), strings.Join(diff, "\n  "))

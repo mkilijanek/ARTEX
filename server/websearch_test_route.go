@@ -86,7 +86,7 @@ func wsFailure(code, backend string) map[string]any {
 // validWebSearchProxy reports whether a non-empty proxy value parses.
 func validWebSearchProxy(p string) bool {
 	_, err := traffic.ValidateProxyURL(p)
-	return err == nil
+	return err == nil && traffic.ReadableProxyURL(p) // an ambiguous value would show its password as a host name
 }
 
 // probeFailureCode classifies a probe error without using its text.

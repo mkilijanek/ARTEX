@@ -187,7 +187,7 @@ func sameSet(a, b []string) bool {
 var reviewedFS = map[string]string{
 	"server/ask_operator.go:stageAskOperatorImage:os.Lstat":           "the task directory of this run, a server-built path (data/tasks/<id>); refused unless it is a real directory, and everything below it is opened through os.Root",
 	"server/ask_operator.go:stageAskOperatorImage:os.OpenRoot":        "the confined form: the source and the copy are both opened relative to this root (AC29)",
-	"server/customtool.go:Server.httpProxyTransport:os.ReadFile":      "reads the CA certificate the server itself named (ProxyCACert, the published copy under data/public); read-only, never a model path",
+	"server/customtool.go:Server.httpProxyTransportTask:os.ReadFile":  "reads the CA certificate the server itself named (ProxyCACert, the published copy under data/public); read-only, never a model path",
 	"server/platform_tools.go:Server.openSkillDir:os.OpenRoot":        "the confined form: every skill path is resolved inside the skill's own directory (AC40)",
 	"server/platform_tools.go:Server.toolCreateSkill:os.MkdirAll":     "makes the server-chosen skills directory itself (s.skillDir, not a model value); the model's skill name is created through the root below it",
 	"server/platform_tools.go:Server.toolCreateSkill:os.OpenRoot":     "the confined form on the skills directory",
@@ -207,7 +207,6 @@ var reviewedFS = map[string]string{
 	"traffic/traffic.go:Traffic.legacyBlobRefs:os.ReadFile":           "reads the store's legacy per-host trees for blob references; started by the server",
 	"traffic/traffic.go:Traffic.reapStage:os.RemoveAll":               "removes a staging directory the store made",
 	"traffic/traffic.go:Traffic.spill:os.MkdirAll":                    "writes a recorded body to _blobs/sha256/<2 hex>/<64 hex>.bin: the name is the body's SHA-256 and the directory is fixed, so the content (target data) cannot choose the path",
-	"traffic/traffic.go:Traffic.spill:os.Stat":                        "same blob path as above",
 	"traffic/traffic.go:Traffic.spill:os.WriteFile":                   "same blob path as above",
 	"traffic/traffic.go:Traffic.stageTreesForArchive:os.Lstat":        "host archive staging inside the store; host directory names validated (legacyHostDir), journal created with O_EXCL",
 	"traffic/traffic.go:Traffic.stageTreesForArchive:os.MkdirAll":     "host archive staging inside the store; host directory names validated (legacyHostDir), journal created with O_EXCL",

@@ -66,7 +66,7 @@ var reportNotes = []string{
 	"Lineage is declared provenance: it follows the dependencies the agents recorded as graph edges, not what a worker actually read.",
 	"The stored activity log can be incomplete: activity writes that cannot be persisted are dropped at record time.",
 	"A finding without steps may have lost its rows at record time, may belong to a planner or main-agent session (not part of this bundle), or may depend on work outside its lineage.",
-	"Secret scrubbing covers the secrets ARTEX knows (LLM keys, task credentials including rotated and deleted ones that a tool saw, environment keys) as raw text, JSON-escaped (with and without HTML escaping), URL-escaped for a query and for a path, as the password part of URL userinfo (user:password@host) and as basic-authentication base64 of user:password with and without padding; the percent-escaped forms are also matched with lowercase hex digits. The proxy passwords of the environment and of the LLM profiles are covered the same way (a profile proxy URL that cannot be parsed is skipped and counted in unparseable_proxy_urls). A password no tool ever saw cannot be scrubbed. Other encodings, secrets ARTEX does not know and secrets shorter than 8 characters remain (see short_secrets_not_scrubbed).",
+	"Secret scrubbing covers the secrets ARTEX knows (LLM keys, task credentials including rotated and deleted ones that a tool saw, environment keys) as raw text, JSON-escaped (with and without HTML escaping), URL-escaped for a query and for a path, as the password part of URL userinfo (user:password@host) and as basic-authentication base64 of user:password with and without padding; the percent-escaped forms are also matched with lowercase hex digits. Proxy secrets (the password, or the user name when there is no password) of the environment, of the LLM profiles and of the web-search and global proxy settings are covered the same way, also as written in the stored URL (a profile proxy URL that cannot be parsed is counted in unparseable_proxy_urls and scrubbed as read from its text). A password no tool ever saw cannot be scrubbed. Other encodings, secrets ARTEX does not know and secrets shorter than 8 characters remain (see short_secrets_not_scrubbed).",
 	"The tool payloads of insert_assets inputs and list_assets results can contain asset authentication data (auth, params, extra).",
 	"Findings inherited from source tasks are not walked: their lineage lives in the source task.",
 	"reproduction.csv lists one row per tool_use. Tool_result rows without a matching tool_use, and repeated results of the same call, appear only in finding_steps.csv.",
@@ -214,7 +214,7 @@ func (b *reportBuilder) readSnapshot(snap *db.ReportSnapshot, envKey, envProxy s
 	if err != nil {
 		return step("secrets", err)
 	}
-	rs := report.SecretSources{LLMAPIKeys: src.LLMAPIKeys, EnvAPIKey: src.EnvAPIKey, EnvProxy: src.EnvProxy, LLMProxies: src.LLMProxies}
+	rs := report.SecretSources{LLMAPIKeys: src.LLMAPIKeys, EnvAPIKey: src.EnvAPIKey, EnvProxy: src.EnvProxy, LLMProxies: src.LLMProxies, Proxies: src.Proxies}
 	for _, c := range src.Credentials {
 		rs.Credentials = append(rs.Credentials, report.CredentialSecret{ID: c.ID, Domain: c.Domain, Username: c.Username, Password: c.Password})
 	}

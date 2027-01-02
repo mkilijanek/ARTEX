@@ -24,6 +24,8 @@ func TestTaskCommandsDoNotUseThePanelGlobalProxy(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && p == "/version":
 			_ = json.NewEncoder(w).Encode(map[string]string{"Version": "29.1.3", "ApiVersion": "1.52"})
+		case r.Method == http.MethodGet && p == "/networks":
+			_, _ = w.Write([]byte("[]"))
 		case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/"):
 			name := strings.TrimPrefix(p, "/networks/")
 			_ = json.NewEncoder(w).Encode(map[string]any{

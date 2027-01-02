@@ -4,6 +4,53 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: panel tools refuse loopback and their own subnets at their destination check (the recorder's dial is not covered); the proxy never reaches the Docker host's gateways; scope changes bind the next request (follow-ups to GHSA-x658, GHSA-2356; Refs #842 #559 #900 #901 #937)
+
+- **Panel loopback.** The destination check of WebFetch and the custom http tools, and their direct dials, refuse
+  loopback, the subnet of every address on the panel's interfaces (their gateways included), 0.0.0.0/8, link-local,
+  multicast and the metadata endpoints, in every mode (chat, task, retest; `ARTEX_SANDBOX` required or off) and whatever the scope or the task's allow rules say. A proxy a
+  tool supplies is a destination like any other, so a loopback one is refused; the configured recording, global and
+  environment proxies are dialled as before. If the interfaces cannot be read, every fetch is refused
+  (`TARGET_POLICY_UNAVAILABLE`). There is no setting, variable or API that turns it off. Tests name the one listener
+  they use (`agent.AllowLocalForTest`, exact address and port, effective only in a test binary); a guard test fails if
+  production code references it. The typed proxy of the web-search Test button is checked against the same list. The
+  LLM endpoint guard does not use this list: a model server on loopback or the LAN
+  (such as a local Ollama) stays allowed on every port that is not ARTEX's own.
+- **Not covered: the recording proxy (open, pending owner decision Q-RECORDER-REBIND, #559).** When traffic capture
+  is on and no global proxy is set, the recorder resolves the name again and checks the address it dials against the
+  control-plane list only, not the list above. A rebinding name (public at the tool's check, loopback at the recorder's
+  dial) can therefore still reach panel loopback services on ports that are not ARTEX's own, and likewise the panel's
+  own subnets. ARTEX's own ports and the metadata endpoints stay refused.
+- **Docker host gateways.** Before it creates a task's egress proxy the runner lists the Docker networks and adds the
+  gateway address of each (the host's own address on that bridge, where published ports and host services answer) to
+  the proxy's block entries, so a scope CIDR such as 172.17.0.0/16 grants nothing on them. If the list cannot be read no
+  proxy is created and the command fails. An older proxy image rejects the entries and does not start. Not covered: the
+  host's LAN and public addresses (they cannot be read from a container; see the pull request for the decision).
+- **Mid-intent changes.** The task's scope, block rules included, is read again for every sandbox exec and every
+  panel-side egress check, not once per round or intent. A rule added while an intent runs binds its next request: the
+  runner recreates the egress proxy with it. If the scope cannot be read the call is refused; the snapshot the context was
+  built with is never used. Scope reads are stamped, and the runner never replaces a proxy with an older read. A proxy
+  that cannot be removed fails the exec. A command that is already running keeps the proxy it started under until it
+  ends.
+
+### Fixed: shutdown waits for the task routines (#1015 test-gate failure)
+
+- `Manager.Close` now stops the planner, worker and deadline loops, the detached intent runs, goal decomposition and
+  chat turns, and waits for them (at most 15 s, naming what is still running) before it closes the database.
+  `docker-compose.yml` sets `stop_grace_period: 45s` for `artex`. Before, they went on writing to the
+  database and the data directory behind it. An intent interrupted by the shutdown goes back to `open`, and a timeout
+  settlement interrupted by it no longer records the task as `timeout`. No migration, no configuration change; the
+  previous release reads the same rows.
+
+### Security: the session signing key is bound to a database secret as well as `jwt.key` (Q-WVW6 variant E, GHSA-wvw6-2jj4-h35g, #874)
+
+- A session token is signed with an HKDF-SHA256 key derived from `jwt.key` and a random 256-bit secret in the
+  `settings` table (`auth.signing_secret_v1`), created once at the first start. `jwt.key` alone can no longer sign an
+  accepted token. The secret is never logged or served; a missing or unreadable secret refuses issuing and verifying
+  (fail closed, no fallback). **Every user logs in again once after the upgrade.** No migration. Restore, rollback and
+  rotation: `docs/user-accounts.md`, `docs/upgrade-v0.9.0m.md`. The server-side session store (variant D) follows
+  after v0.9.0m.
+
 ### Security: releases are staged, verified and promoted by digest; nothing is public before approval (Refs #559; owner decision Q-TAG1, variant B)
 
 - `release.yml` no longer runs on a tag push. It is dispatched by hand (`version`, `candidate_sha`, `mode`
@@ -97,6 +144,31 @@ All notable changes to this project are documented in this file. The format is b
 - `release-evidence.yml` runs the B19 step with `TMPDIR=$RUNNER_TEMP`, so the live tests' temporary roots are not
   under `/tmp`. B19 also runs the new live regression `TestDockerWorkerTmpRootKeepsTaskFiles`.
 
+
+### Security: custom tool boundaries, follow-ups (Refs #889, Refs #559)
+
+- **Proxy and url userinfo is masked in every spelling.** The tool list showed the password of a proxy written as
+  `//user:pass@host` or `user:pass@host`. User and password are now masked for every spelling, an `@` that may end a
+  password masks the whole value, and saving a listed tool keeps the stored value.
+- **Behind a proxy an IP-based rule is refused, not treated as name-only (GHSA-9v26).** A proxy (recording, global,
+  environment or a tool's own) resolves the destination name itself, so the address a rule judged is not the address
+  reached. WebFetch and `http` custom tools, and every redirect hop, now refuse a name that only an IP/CIDR allow
+  rule admits, with `TARGET_PROXY_IP_SCOPE`. Domain and url rules, the task scope's domains and literal addresses
+  keep working. The recording proxy does not pin the address either (go-mitmproxy dials by name), so it is treated
+  the same. Block rules, the built-in denylist and the scope's address filter are still judged on the local
+  resolution only behind a proxy.
+- A task-bound run outside `ARTEX_SANDBOX=required` checks a custom tool's own proxy against its task scope (refusal
+  `TASK_SCOPE_DENIED`), as required mode does through the sandbox dialer.
+- Intercept rules see the structured operation of an `http` custom tool: method, url, headers and body are matched as
+  decoded text too, so the built-in DELETE rule matches `"method":"DELETE"` and a newline or quote in a body no
+  longer escapes a rule.
+- The decoded text also carries the effective method: the values of `X-HTTP-Method-Override`, `X-Method-Override`,
+  `X-HTTP-Method` and `X-Method`, `_method` in the query or a form body, and a `method` / `_method` key of a JSON object
+  body each become a method line, so the DELETE rule matches them. Other encodings (XML, multipart, nested JSON, an
+  override only the origin defines) are not read: a rule cannot see them.
+- Every custom tool call is now judged by the intercept rules on the operation it will run (the rendering the test
+  endpoint checks), whether or not its key is on the intercept-enabled list. An unreadable rule set refuses the call.
+  Every edge of that check fails closed (no interceptor, unreadable or failing rule reload). The record under the tool's key, which an approver and an analyst read, names the matched rule, shows a stored tool proxy only as scheme, masked userinfo, host and port (or masks it whole), and holds no stored header, body, url credential, and shows a stored path segment, query value or host label only when it is a short plain word, a version or a short number (default-deny; the fragment is dropped); for a command or script it shows the parameters and says the rendered text is hidden.
 
 ### Security: task scope and task rules in every sandbox mode, for tasks and retests; remote MCP disabled for them (Refs #794, Refs #805, Refs #559)
 

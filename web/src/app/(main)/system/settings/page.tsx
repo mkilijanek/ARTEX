@@ -36,8 +36,10 @@ export default function SystemSettingsPage() {
   const [tavilyKeyInput, setTavilyKeyInput] = React.useState("");
   const [savingTavilyKey, setSavingTavilyKey] = React.useState(false);
   const [proxyInput, setProxyInput] = React.useState("");
+  const [proxyError, setProxyError] = React.useState("");
   const [savingProxy, setSavingProxy] = React.useState(false);
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
+  const [globalProxyError, setGlobalProxyError] = React.useState("");
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
@@ -72,7 +74,9 @@ export default function SystemSettingsPage() {
     setBraveKeySet(!!s.brave_key_set);
     setTavilyKeySet(!!s.tavily_key_set);
     setProxyInput(s.web_search_proxy ?? "");
+    setProxyError(s.web_search_proxy_error ?? "");
     setGlobalProxyInput(s.global_proxy ?? "");
+    setGlobalProxyError(s.global_proxy_error ?? "");
     setPyInterp(s.python_interpreter ?? "");
     setWorkers(String(s.workers ?? 3));
     setInjectPlanner(s.constraints_inject_planner !== false);
@@ -418,6 +422,11 @@ export default function SystemSettingsPage() {
             <p className="text-muted-foreground text-xs">
               {globalProxyInput.trim() ? GLOBAL_PROXY_STATUS_SET : GLOBAL_PROXY_STATUS_UNSET}
             </p>
+            {globalProxyError && (
+              <p role="alert" className="text-destructive text-xs">
+                {globalProxyError}
+              </p>
+            )}
           </CardContent>
         </Card>
 
@@ -653,6 +662,11 @@ export default function SystemSettingsPage() {
                 <p className="text-muted-foreground text-xs">
                   A dedicated egress proxy used only to reach search endpoints (VPN/SOCKS etc.). Unrelated to the traffic-recording MITM proxy; use it to reach endpoints when the network is blocked.
                 </p>
+                {proxyError && (
+                  <p role="alert" className="text-destructive text-xs">
+                    {proxyError}
+                  </p>
+                )}
               </div>
             )}
 

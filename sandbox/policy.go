@@ -254,6 +254,18 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 	return false
 }
 
+// HostInScope reports whether host, a name or a literal IP, is in the task's
+// scope by its name or CIDRs alone, without resolving it: for checking where
+// already-captured traffic went (the traffic ingest, GHSA-8rf2-rphq-f7j4),
+// never for admitting a connection (CheckURL).
+func (p *EgressPolicy) HostInScope(host string) bool {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return p.ipInScopeCIDR(addr)
+	}
+	return p.domainAllowed(host)
+}
+
 // ipInScopeCIDR reports whether addr is in the scope CIDRs. An IPv6 address in scope
 // that embeds a default-denied IPv4 address (NAT64, 6to4, Teredo, ISATAP, ::a.b.c.d)
 // is in scope only if that IPv4 address is too: scoping 64:ff9b::/96 to reach public

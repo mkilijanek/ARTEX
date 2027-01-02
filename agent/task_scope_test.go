@@ -104,7 +104,7 @@ func TestTaskScopeGuardURL(t *testing.T) {
 	withScope(t, []string{"in.test"}, []string{"192.0.2.0/24"}, nil)
 	g := scopeGuard(t, map[string][]string{"in.test": {"192.0.2.10"}, "out.test": {"192.0.2.11"}})
 	for name, ctx := range map[string]context.Context{"task": taskCtx(), "retest": retestCtx()} {
-		for _, u := range []string{"http://out.test/", "http://198.51.100.7/", "http://127.0.0.1:8080/"} {
+		for _, u := range []string{"http://out.test/", "http://198.51.100.7/", "http://203.0.113.9:8080/"} {
 			pu, _ := url.Parse(u)
 			_, err := g.Check(ctx, pu)
 			wantScopeDenied(t, err, 0)

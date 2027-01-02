@@ -77,6 +77,14 @@ type ExecRequest struct {
 	Env          map[string]string `json:"env,omitempty"`
 	ScopeDomains []string          `json:"scope_domains,omitempty"`
 	ScopeCIDRs   []string          `json:"scope_cidrs,omitempty"`
+	// ScopeEpoch and ScopeStamp order the reads of the task's scope. The panel stamps each read with a
+	// counter that increases in read order inside one panel process (ScopeEpoch names the process; no
+	// clock is involved). Within one epoch the runner never replaces a newer read by an older one (a request
+	// that read the rules before a change can reach the runner after one that read them after it). A
+	// request of another epoch (a restarted panel) is newer by arrival and always applies, so a newer read is
+	// never ignored. Empty or 0 (an older panel) always applies, as before.
+	ScopeEpoch string `json:"scope_epoch,omitempty"`
+	ScopeStamp int64  `json:"scope_stamp,omitempty"`
 }
 
 // ExecResponse is the response body for POST /v1/tasks/{id}/exec.

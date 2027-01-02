@@ -22,6 +22,10 @@
   <input id="serverUrl" placeholder="http://localhost:8787" />
   <label for="token">Token</label>
   <input id="token" type="password" placeholder="ARTEX JWT (localStorage artex_token)" />
+  <label for="taskId">Task ID</label>
+  <input id="taskId" inputmode="numeric" placeholder="the ARTEX task this capture is evidence for" />
+  <label for="extraHosts">Additional hosts (optional)</label>
+  <input id="extraHosts" placeholder="api.target.example, sso.target.example" />
 
   <button id="save">Save settings</button>
   <button id="start">Start capture</button>
@@ -32,10 +36,12 @@
   <div id="error"></div>
 
   <p class="muted">
-    Start on the tab you are browsing, log in and use the app normally;
-    captured text requests/responses land in your local ARTEX traffic store
-    (Traffic page) as evidence. Stop when done. Binary bodies (images, fonts)
-    are skipped.
+    Open the target in this tab, then Start: only requests to the tab's host
+    (and its subdomains) and to the additional hosts are captured, never other
+    sites or ARTEX itself. ARTEX keeps only hosts in the task's scope, stores
+    nothing while traffic capture is off, and replaces Authorization, Cookie
+    and Set-Cookie values with a marker. Stop when done. Binary bodies
+    (images, fonts) are skipped.
   </p>
 
   <script src="popup.js"></script>
