@@ -711,13 +711,19 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 	unboundReady := false
 	if len(state.ProfileIDs) > 0 {
 		if state.ActiveID != nil {
-			_, _, unboundReady = s.providerForProfile(*state.ActiveID)
+			_, cfg, ok := s.providerForProfile(*state.ActiveID)
+			unboundReady = ok && llmProxyUsable(cfg.Proxy)
 		}
 	} else {
-		_, _, unboundReady = s.globalProvider()
+		_, cfg, ok := s.globalProvider()
+		unboundReady = ok && llmProxyUsable(cfg.Proxy)
 	}
 	for _, key := range agentKeys {
-		if _, _, ok := s.agentBindingProvider(key); ok {
+		if _, cfg, ok := s.agentBindingProvider(key); ok {
+			// A bound role stays on its profile, so it cannot borrow the unbound readiness.
+			if !llmProxyUsable(cfg.Proxy) {
+				return false
+			}
 			continue
 		}
 		if !unboundReady {

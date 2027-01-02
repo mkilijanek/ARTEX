@@ -116,6 +116,7 @@ type ReportSecretSources struct {
 	EnvAPIKey   string
 	EnvProxy    string
 	LLMProxies  []string
+	Proxies     []string // the global_proxy and web_search_proxy settings
 	Credentials []ReportCredentialSecret
 }
 
@@ -423,6 +424,17 @@ func (s *ReportSnapshot) SecretSources(envAPIKey, envProxy string) (ReportSecret
 				return s.scanErr("read llm proxies", err)
 			}
 			out.LLMProxies = append(out.LLMProxies, proxy)
+			return nil
+		}); err != nil {
+		return ReportSecretSources{}, err
+	}
+	if err := s.each("read egress proxies", `SELECT value FROM settings WHERE key IN ('global_proxy','web_search_proxy') AND value <> '' ORDER BY key`, nil,
+		func(r *sql.Rows) error {
+			var proxy string
+			if err := r.Scan(&proxy); err != nil {
+				return s.scanErr("read egress proxies", err)
+			}
+			out.Proxies = append(out.Proxies, proxy)
 			return nil
 		}); err != nil {
 		return ReportSecretSources{}, err
