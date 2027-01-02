@@ -187,6 +187,7 @@ func (s *Server) bridgeControl(ctx context.Context, req chatbridge.Request, acti
 	if t == nil {
 		return reply
 	}
+	wasPaused := t.lifecycleSnapshot().Paused
 	result, err := s.applyTaskControl(t, action)
 	if err != nil {
 		// applyTaskControl's errors are the operator-facing reasons the web UI
@@ -196,7 +197,14 @@ func (s *Server) bridgeControl(ctx context.Context, req chatbridge.Request, acti
 	log.Printf("%s user %s in chat %s: %s task %s", chatBridgeLogTag(req.Kind), chatBridgeLogID(req.Kind, req.UserID), chatBridgeLogID(req.Kind, req.ChatID), action, t.ID)
 	switch {
 	case action == "pause":
-		return "Task #" + t.ID + " paused. Its main agent still answers messages."
+		reply := "Task #" + t.ID + " paused. Its main agent still answers messages."
+		if result.ToolStop != nil { // ARTEX_SANDBOX=off: say what the kill found (#940)
+			if wasPaused {
+				reply = "Task #" + t.ID + " was already paused; the tool process kill ran again."
+			}
+			reply += " " + result.ToolStop.summary()
+		}
+		return reply
 	case result.Queued:
 		return "Task #" + t.ID + " resumed. It is queued and starts when a run slot frees up."
 	default:

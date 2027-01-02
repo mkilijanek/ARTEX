@@ -680,10 +680,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               toolEnv(p.proxyAddr, p.proxyCACert), // Bash subcommands go through the proxy + trust its CA by default
-		WorkingDir:            taskDir,                             // this task's work dir <workDir>/tasks/<taskID>
-		MaxTurns:              p.maxTurns,                          // 0 = unlimited (configurable in agent management)
-		MaxDuration:           maxDur,                              // 0=unlimited; with a deadline = time remaining until it
+		BashEnv:               taskToolEnv(ctx, toolEnv(p.proxyAddr, p.proxyCACert)), // Bash subcommands go through the proxy + trust its CA by default
+		WorkingDir:            taskDir,                                               // this task's work dir <workDir>/tasks/<taskID>
+		MaxTurns:              p.maxTurns,                                            // 0 = unlimited (configurable in agent management)
+		MaxDuration:           maxDur,                                                // 0=unlimited; with a deadline = time remaining until it
 		Compaction:            compactionConfig(p.compactionWindow()),
 		// Planning todos shared across wake-ups: keep the serial chain across rounds (the session is new; the store isn't).
 		Todos: p.todoFor(ts.ID()),

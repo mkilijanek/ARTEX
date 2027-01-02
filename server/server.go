@@ -401,6 +401,13 @@ func (s *Server) restoreTaskRuntimes() {
 	m := s.m
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
+	// ARTEX_SANDBOX=off: a reload pause sets only the barrier here; the kills run after this returns, so the server
+	// listens without waiting for them (#940).
+	type owedKill struct {
+		task string
+		n    uint64
+	}
+	var owed []owedKill
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
 		// clear stale 'running' intents from a prior crash/restart (no live worker
@@ -409,7 +416,11 @@ func (s *Server) restoreTaskRuntimes() {
 			log.Printf("[engine] task %s reset %d leftover running intents to open", t.ID, n)
 		}
 		if lifecycle.Paused {
-			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+			if s.engine.sandboxMode == sandbox.ModeOff {
+				owed = append(owed, owedKill{t.ID, s.engine.pauseKillLater(t.ID, agent.AbortPausedOnReload)})
+			} else {
+				s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+			}
 		}
 		// Task-level timeout: start a deadline coordinator for every non-terminal task with a timeout, independent of the planner/worker
 		// loop — inactive tasks also get wrapped up on time after a restart (an already-passed deadline runs the wrap-up sequence immediately).
@@ -426,6 +437,16 @@ func (s *Server) restoreTaskRuntimes() {
 		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
 			s.engine.Run(s.ctx, t)
 		}
+	}
+	// Every paused task is behind its barrier by now.
+	if len(owed) > 0 {
+		s.startWG.Add(1)
+		go func() {
+			defer s.startWG.Done()
+			forEachBounded(len(owed), stopKillParallelism,
+				func(i int) { s.engine.reloadKill(owed[i].task, owed[i].n) },
+				func(i int) { s.engine.reportKillPanic(owed[i].task) })
+		}()
 	}
 }
 

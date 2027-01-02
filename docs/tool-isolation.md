@@ -98,6 +98,76 @@ whole `artex` container.
 sessions first), and whenever no agent session holds a tool process (the idle sweep). MCP stdio servers are started
 per run, so the idle sweep does not need them to reconnect.
 
+**Pause and Stop of a task with `ARTEX_SANDBOX=off` (#940).** Every tool shell of a task (planner, workers, main
+agent) starts with one extra supplementary group, gid `1000000000 + <task id>` (`2000000000 + <retest id>` is
+reserved for retests). The root stage adds it through `setpriv --groups`; it owns no file and grants nothing. The
+tool user has no capabilities, so it cannot drop the group, and the group stays with `setsid`, `nohup`, `env -i`,
+double forks and re-parenting. Pause, delete and Stop run `artex __killtask <gid>` through the drop chain: it sends
+SIGTERM to the tool user's processes that carry the group, waits up to 2 seconds, then runs all its SIGKILL rounds
+(an empty scan does not end them) and a last double scan. This takes at least 2 seconds per stop. Other tasks'
+processes are not touched. A second pause of an already paused task runs the kill again; pauses that
+arrive while a kill of the task runs share the next one. A pause that cannot be saved still runs its kill and returns
+its outcome with the error. An internal error in a bulk pause is reported on that task as an error
+(`not_confirmed`).
+
+Order of the kills. A pause persists the task as paused first and runs the kill after it, outside the lifecycle lock; a
+bulk pause runs up to 8 at once. At server start every paused task is put behind its pause barrier before the server
+listens, and the reload kills (up to 8 at once) run while it already serves requests; each outcome appears on the
+task's activity when its kill returns. A resume does not repeat the kill of the pause, and it admits nothing while a
+kill of the task is owed or running: it waits for it first. A failure (for example an unreadable `/proc`) or processes left after the last round are
+logged (`[sandbox] off mode: end the tool processes of task ...`) and recorded on the task's activity. With
+`ARTEX_SANDBOX=required` the runner ends the task's worker container instead.
+
+What a task-bound run may start with `ARTEX_SANDBOX=off`: since #794 a run bound to a task (its worker, planner and
+main agent, and every finding retest) is **not offered any tool that starts a process on the server**: Bash, the
+interactive shell, the SDK's background tools (Monitor, TaskOutput, TaskStop, TaskList), command and script custom
+tools and stdio MCP servers are withheld at session assembly and refused again per call. Such a run therefore starts
+no process at all outside `ARTEX_SANDBOX=required`, so the group above is defence in depth: it covers the day that
+restriction is relaxed, and `TestOffModeTaskBoundSessionHoldsNoProcessTool` fails if a process tool is offered to a
+task-bound run again. In other words, these other process kinds are covered **by refusal**, not by the kill, and
+because Bash is refused too, the per-task group is not used by any process in production today. There is also **no
+spawn barrier**: nothing stops a run that is still unwinding from starting a process after the scan. MCP stdio servers and custom script tools are not given the group (their root stage starts with
+the server's environment, not the task's) and must not be given to a task-bound run without adding it.
+
+**What Pause, Stop, delete and archive report.** There is **no `confirmed` state** with `ARTEX_SANDBOX=off`. The
+`/proc` walk is not atomic: a chain that forks and lets the parent exit can be missed by every scan while it keeps
+running, and only an atomic mechanism (for example a cgroup per task, not implemented) could confirm a stop.
+
+| state | meaning |
+|---|---|
+| `none_found` | the last two scans found no process of the task. Best effort, **not a confirmation** |
+| `not_confirmed` | anything else: processes were seen after the last round, the scan or the helper failed or timed out, or check C13 failed (rootless, userns-remap). The task is still paused |
+
+In `ARTEX_SANDBOX=required` mode the runner ends the worker container and no `tool_stop` is reported.
+
+Where the outcome appears:
+
+- every stop: the server log (`[sandbox] off mode: tool processes of task ...`);
+- pause: `tool_stop.state` / `tool_stop.detail` in `POST /api/tasks/{id}/control` and per item in
+  `POST /api/tasks/control/batch`, the chat bridge and orchestrator replies, the web UI, and the task's activity (an error
+  row when `not_confirmed`);
+- delete: `tool_stop` in the response, and the audit log;
+- archive (a background job): a warning on the archive job (`GET /api/task-archives`), and the audit log.
+
+The **evidence record is the server log**: one `[sandbox] [audit] task tool stop` line per delete or archive. The
+`task_tool_stop_audit` setting is only a supplement to it: a copy of the last 200 entries, so that an outcome outlives
+the task's activity in the database. A bulk delete or archive of more than 200 tasks evicts its own entries there, a
+stored value that cannot be read is replaced, and no API returns it. Keep the server log.
+
+Processes started by a version without the per-task group (before an upgrade), if the deployment keeps them alive
+across a server restart, carry no group and are not found.
+
+**Rootless engines and `userns-remap` (check C13).** The task groups (gid 1000000000-2999999999) are not mapped there.
+A tagged tool shell then fails at `setpriv` and never runs without its group (fail closed); the isolation status carries a
+C13 warning (it does not degrade the status: that would refuse the tools of every session, not only the task shells),
+and Pause and Stop report `not_confirmed` with that reason. Run the container without a
+user namespace remap (the shipped Compose file does).
+
+With tool isolation off (`unavailable` or `disabled`; tools then run only in administrator sessions of the LAB mode),
+tools run as the server user and carry no group. Pause and Stop are then weaker still: they end the server user's
+processes whose environment still holds `ARTEX_TOOL_TASK=<task id>`. A process started with a cleared environment
+(`env -i`), or one whose environment the server cannot read, keeps running; the latter is reported.
+
 **MCP stdio servers** run as uid 30002 in `/home/artex-tool/mcp/<name>`. For a `stdio` row, environment names that
 are not plain variable names, or that start with `LD_`, `GCONV_`, `GLIBC_`, `MALLOC_`, `PYTHON`, `PERL5`, `RUBY` or
 `GIT_`, or that are `NODE_OPTIONS`, `BASH_ENV`, `ENV`, `PATH`, `HOME`, `IFS`, `SHELL` or `TMPDIR`, are refused when
@@ -291,6 +361,7 @@ hold **execution-capable tools**. It is enforced in the server, not in the UI:
 | C10 | tool processes are still running after the kill at start, or a cleanup of tool processes failed | `degraded`; cleared automatically once none are left | the server kills again every few seconds while no session needs tools. If it persists, restart the container |
 | C11 | `fs.protected_hardlinks` or `fs.protected_symlinks` is not `1` on the host, or cannot be read | `degraded` | on the host: `sudo sysctl -w fs.protected_hardlinks=1 fs.protected_symlinks=1`, and persist both in `/etc/sysctl.d/`. Most distributions already set them |
 | C12 | only when `ARTEX_SIGNAL_API` is set. The Signal service socket is absent or not a socket (`not verified: socket absent`); the tool user can connect to it (`tool user can connect to <path>`); the tool user can list the directory that holds it (`tool user can list <dir>, which holds <path>`); or the probe proved nothing (`... could not be verified`; this includes a socket file that refuses the connection because nothing listens on it) | `degraded` | "socket absent" at start: the service had not opened its socket yet; it clears at the next C12 re-run once the socket exists (every 15 seconds for about an hour, see below). Any other C12: follow the incident runbook, [Incident: isolation check C12 appeared](../example-deployment/README.md#incident-isolation-check-c12-appeared). Mount the socket volume only under `/run/artex-private`, as `docker-compose.signal.yml` does |
+| C13 | only with `ARTEX_SANDBOX=off`. The per-task groups (gid 1000000000-2999999999) are not mapped in the container's user namespace (rootless engines and `userns-remap` usually map only 0-65535), or `/proc/self/gid_map` cannot be read | a warning in the isolation status (the status stays `enforced`) | run the container without a user namespace remap, as the shipped Compose file does. While C13 fails, a task's tool shell cannot start (setpriv refuses the group); it never starts without the group, and Pause and Stop report `not_confirmed` |
 
 C7-C9 are warnings when their probe ran and connected; the status stays `enforced` and the UI shows the yellow notice.
 When a probe cannot run (`python3`, `timeout` or `bash` missing) or gives no answer, the check degrades: it proved
@@ -495,8 +566,8 @@ whatever the isolation status, every call is audited, and no agent tool calls it
 - **One tool user for all tasks.** Tools of different tasks and chats run as the same uid. While one session is
   running, a tool can read the workspaces of other tasks and the command lines and environment of other tool
   processes, including values the operator gave to MCP servers and custom tools. A process left running in the
-  background keeps running until the next point where all tool processes are ended (no session holding tool
-  processes, a graceful stop, or a start).
+  background keeps running until its task is paused or stopped (it carries the task's group, #940) or until the
+  next point where all tool processes are ended (no session holding tool processes, a graceful stop, or a start).
 - **Values you give tools are readable by tools.** MCP environment values and custom tool parameters are meant for
   tools and are not hidden from them.
 - **No raw sockets in this release.** `nmap -sS`, `-sU`, `-O` and packet capture need capabilities that tools do not

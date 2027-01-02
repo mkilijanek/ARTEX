@@ -38,6 +38,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
+import { toolStopText, toolStopTone } from "@/lib/tool-stop";
 import type { OptionLLMProfile, Task } from "@/lib/types";
 import { useDetectionEnabled } from "@/lib/use-detection-enabled";
 
@@ -289,9 +290,11 @@ function TaskDetailInner() {
     if (task && ["done", "failed", "timeout"].includes(task.status)) return;
     const next = !paused;
     try {
-      await api.controlTask(id, next ? "pause" : "resume");
+      const result = await api.controlTask(id, next ? "pause" : "resume");
       setPaused(next);
-      toast.success(next ? "Exploration paused" : "Exploration resumed");
+      const stop = toolStopText(result.tool_stop);
+      const message = next ? `Exploration paused${stop ? `; ${stop}` : ""}` : "Exploration resumed";
+      toast[toolStopTone(result.tool_stop)](message);
     } catch (e) {
       toast.error("Operation failed: " + (e as Error).message);
     }
