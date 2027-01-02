@@ -6,8 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed: shutdown waits for the task routines (#1015 test-gate failure)
 
-- `Manager.Close` now stops the planner, worker and deadline loops and the detached intent runs, and waits for them
-  (at most 15 s, naming the tasks still running) before it closes the database. Before, they went on writing to the
+- `Manager.Close` now stops the planner, worker and deadline loops, the detached intent runs, goal decomposition and
+  chat turns, and waits for them (at most 15 s, naming what is still running) before it closes the database.
+  `docker-compose.yml` sets `stop_grace_period: 45s` for `artex`. Before, they went on writing to the
   database and the data directory behind it. An intent interrupted by the shutdown goes back to `open`, and a timeout
   settlement interrupted by it no longer records the task as `timeout`. No migration, no configuration change; the
   previous release reads the same rows.

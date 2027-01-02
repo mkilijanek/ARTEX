@@ -22,7 +22,15 @@ import (
 // The first server dies the way a process does: its database connection is closed first, so
 // nothing it still tries to write reaches the database, and then its run context is cancelled with
 // the shutdown cause. The intent therefore stays "running", as after a kill.
-func TestScnRestartContinuesTheRun(t *testing.T) {
+func TestScnRestartContinuesTheRun(t *testing.T) { scnRestart(t, false) }
+
+// The same restart after a graceful stop, in the order of cmd/artex: the server context is cancelled with the shutdown
+// cause, then Manager.Close waits for the run. The interrupted intent is already back on the frontier when the first
+// server has gone, and the second server finishes it the same way.
+func TestScnGracefulShutdownThenRestart(t *testing.T) { scnRestart(t, true) }
+
+func scnRestart(t *testing.T, graceful bool) {
+	t.Helper()
 	scnLeakCheck(t)
 	w := scnStartWire(t, "restart")
 	// admin is a manager the scenario keeps open for its own reads and for the cleanup; neither
@@ -31,7 +39,7 @@ func TestScnRestartContinuesTheRun(t *testing.T) {
 	sAdmin := scnNewServer(t, admin)
 	profile := scnProfile(t, admin, "restart", w.url(), nil)
 	dir := t.TempDir()
-	m1, _ := scnOpenManager(t, dir)
+	m1, closeFirst := scnOpenManager(t, dir)
 	s1 := scnNewServer(t, m1)
 	task := scnTask(t, admin, sAdmin, "restart", "scenario goal", profile)
 	scnGoal(t, task, "scenario goal")
@@ -79,12 +87,19 @@ func TestScnRestartContinuesTheRun(t *testing.T) {
 		t.Fatalf("%d fact(s) before the restart, want 1", got)
 	}
 
-	// The process dies: the database is closed before the cancel, without Manager.Close, which would stop the routines
-	// and wait for them first. The graceful stop is covered by engine_shutdown_test.go.
-	if err := m1.pg.Close(); err != nil {
-		t.Fatal(err)
+	// A process death: the database is closed before the cancel, without Manager.Close, which would stop the routines
+	// and wait for them first, so the intent stays "running". A graceful stop leaves it "open".
+	left := "running"
+	if graceful {
+		left = "open"
+		die(agent.AbortShutdown)
+		closeFirst()
+	} else {
+		if err := m1.pg.Close(); err != nil {
+			t.Fatal(err)
+		}
+		die(agent.AbortShutdown)
 	}
-	die(agent.AbortShutdown)
 	s1.engine.runtimeMu.Lock()
 	rt := s1.engine.runtimes[task.ID]
 	s1.engine.runtimeMu.Unlock()
@@ -92,8 +107,8 @@ func TestScnRestartContinuesTheRun(t *testing.T) {
 		t.Fatal("the first engine has no runtime for the task")
 	}
 	rt.wg.Wait()
-	if got := state(); got != "running" {
-		t.Fatalf("the intent is %q after the crash, want running (left behind, as after a kill)", got)
+	if got := state(); got != left {
+		t.Fatalf("the intent is %q after the first server stopped, want %s", got, left)
 	}
 	if got := len(w.requests("planner")); got != 0 {
 		t.Fatalf("%d planner request(s) before the restart, want 0", got)

@@ -134,10 +134,12 @@ type Engine struct {
 	execCancel map[string]context.CancelCauseFunc
 	execCtx    map[string]context.Context
 
-	// closed is set by Close (under deleteMu): no task routine starts after it. detached counts the intent runs that
-	// live outside the per-task runtimes (runDetachedIntent).
+	// closed is set by Close (under deleteMu): no task routine starts after it. detached counts the runs that live
+	// outside the per-task runtimes (see enter); stopped is cancelled by Close, which cancels their contexts.
 	closed   atomic.Bool
 	detached sync.WaitGroup
+	stopped  context.Context
+	stop     context.CancelFunc
 
 	// Per-work control lets the planner kill a worker and lets the UI pause/cancel
 	// one intent without pausing the whole task. The done channel closes only after
@@ -530,6 +532,7 @@ func NewEngine(m *Manager) *Engine {
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
 		runtimes: map[string]*taskRuntime{}}
+	e.stopped, e.stop = context.WithCancel(context.Background())
 	if m != nil {
 		// Manager.Close stops and waits for this engine's task routines before it closes the database.
 		m.mu.Lock()
@@ -1249,7 +1252,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// the intent still belongs to this work and the task is not paused/killed/cancelled
 	// [and has not entered settlement]; otherwise yield to the matching branch (no retries during settlement, so backoff does not eat into other workers' graceful-settlement window).
 	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
-	for attempt := 1; attempt <= maxRetries &&
+	attempt := 1
+	for ; attempt <= maxRetries &&
 		retryableWorkerModelError(reason, err) &&
 		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
 		log.Printf("[worker %s] task %s intent #%d finished with model_error, retrying after %v (%d/%d)",
@@ -1309,9 +1313,15 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		e.touch(t.ID)
 		return true
 	}
-	// The process is stopping: the intent goes back to the frontier, as the next start would do with a running one.
-	// Checked before the branches below, which would record the cancelled run as blocked, stopped or exhausted.
-	if e.shutdownAbort(ectx) {
+	// The process is stopping and cut this run short: the intent goes back to the frontier, as the next start would do
+	// with a running one. A run that reached an outcome of its own, that the planner killed, that the timeout
+	// settlement cancelled or whose task has ended keeps what the branches below record. A retry that the stop
+	// prevented counts as cut short: recorded as blocked it would not run again.
+	retryCut := attempt <= maxRetries && retryableWorkerModelError(reason, err)
+	cut := retryCut || errors.Is(err, context.Canceled) ||
+		reason == harness.ReasonAbortedStreaming || reason == harness.ReasonAbortedTools
+	if cut && e.shutdownAbort(ectx) && !errors.Is(workCause, agent.AbortKilledByPlanner) &&
+		!e.isSettling(t.ID) && !isTerminalStatus(e.m.TaskStatus(t.ID)) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s intent #%d shutdown rollback failed: %v", name, t.ID, intent.ID, err)
 		}
@@ -1398,17 +1408,14 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 // task pause/delete/shutdown still stops it). Returns an error if the run could not
 // be started; the intent is left untouched in that case.
 func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64, requestID, message, agentMessage string) error {
-	e.deleteMu.RLock()
-	if e.closing() {
-		e.deleteMu.RUnlock()
-		return fmt.Errorf("the server is shutting down")
+	ctx, done, ok := e.enter(ctx)
+	if !ok {
+		return errShuttingDown
 	}
-	e.detached.Add(1)
-	e.deleteMu.RUnlock()
 	release := true
 	defer func() {
 		if release {
-			e.detached.Done()
+			done()
 		}
 	}()
 	if !e.beginTaskOperation(t.ID) {
@@ -1446,7 +1453,7 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	e.emitActivity(t, db.Activity{NodeID: &uid, Worker: "user", Kind: "user", Summary: message, Detail: message})
 	release = false // ownership of the admission passes to the goroutine
 	go func() {
-		defer e.detached.Done()
+		defer done()
 		defer e.decInflight(t.ID)
 		e.runIntent(ctx, t, "chat", worker, node, requestID, agentMessage)
 	}()
