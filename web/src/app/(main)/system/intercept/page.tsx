@@ -288,9 +288,19 @@ function JudgeCard() {
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <span className="text-xs text-muted-foreground">{cfg.enabled ? "Enabled" : "Disabled"}</span>
-          <Switch checked={cfg.enabled} disabled={loading} onCheckedChange={(v) => patch({ enabled: v })} />
+          <Switch
+            checked={cfg.enabled}
+            disabled={loading || cfg.enabled_unreadable}
+            onCheckedChange={(v) => patch({ enabled: v })}
+          />
         </div>
       </div>
+
+      {cfg.enabled_unreadable && (
+        <p role="alert" className="text-xs text-destructive">
+          The stored switch cannot be read: the judge counts as enabled, and saving keeps the stored value.
+        </p>
+      )}
 
       {/* Approval token usage stats (global cumulative, independent of per-model configs) */}
       {cfg.enabled && usage && (
@@ -336,11 +346,24 @@ function JudgeCard() {
                   <p className="text-sm font-medium">Approval prompt</p>
                   <p className="text-xs text-muted-foreground">The model decides ALLOW / ASK / DENY based on this; directly editable</p>
                 </div>
-                <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={restorePrompt} disabled={saving}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={restorePrompt}
+                  disabled={saving || cfg.prompt_unreadable}
+                >
                   Restore default template
                 </Button>
               </div>
+              {cfg.prompt_unreadable && (
+                <p role="alert" className="text-xs text-destructive">
+                  The stored prompt cannot be read, so no model is asked. This is the built-in template; saving keeps the
+                  stored prompt.
+                </p>
+              )}
               <Textarea
+                readOnly={cfg.prompt_unreadable}
                 className="min-h-[22rem] flex-1 resize-none font-mono text-xs leading-relaxed"
                 value={cfg.prompt}
                 onChange={(e) => patch({ prompt: e.target.value })}
@@ -384,11 +407,19 @@ function JudgeCard() {
                   <Select value={cfg.fail_action} onValueChange={(v) => patch({ fail_action: v as JudgeConfig["fail_action"] })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="allow">Allow</SelectItem>
+                      <SelectItem value="allow" disabled={cfg.fail_action_unreadable}>
+                        Allow
+                      </SelectItem>
                       <SelectItem value="ask">Escalate to human approval</SelectItem>
                       <SelectItem value="deny">Block</SelectItem>
                     </SelectContent>
                   </Select>
+                  {cfg.fail_action_unreadable && (
+                    <p role="alert" className="text-xs text-destructive">
+                      The stored failure policy cannot be read: a failure asks for approval. Saving keeps the stored value
+                      unless you choose Block.
+                    </p>
+                  )}
                 </Field>
               </div>
 

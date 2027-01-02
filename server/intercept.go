@@ -36,16 +36,26 @@ func (s *Server) chatGuard() *guard.Guard {
 // runs a one-shot JSON classification with an explanation for every verdict.
 func (s *Server) wireInterceptReviewer() {
 	s.m.interceptor.SetReviewer(func(ctx context.Context, profileID int64, prompt string, input intercept.ReviewInput) (intercept.Decision, error) {
-		if profileID == 0 {
-			if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
+		// A failed read is not "no active profile": nothing is asked and the failure policy must not allow (#1038).
+		followActive := profileID == 0
+		if followActive {
+			p, err := s.m.pg.ActiveProfile()
+			if err != nil {
+				return intercept.Decision{}, fmt.Errorf("the active LLM profile cannot be read: %w", intercept.ErrJudgeUnreadable)
+			}
+			if p != nil {
 				profileID = p.ID
 			}
 		}
 		if profileID == 0 {
 			return intercept.Decision{}, fmt.Errorf("no usable judge model is configured")
 		}
-		prov, _, ok := s.providerForProfile(profileID)
+		// readErr is the error of the very read that failed, so a later successful read cannot excuse it.
+		prov, _, ok, readErr := s.providerForProfileRead(profileID)
 		if !ok {
+			if followActive && readErr != nil {
+				return intercept.Decision{ProfileID: profileID}, fmt.Errorf("the active LLM profile %d cannot be read: %w", profileID, intercept.ErrJudgeUnreadable)
+			}
 			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("judge model profile %d is unavailable", profileID)
 		}
 		// Tag this call's usage as the "judge" lane so the config page can report
@@ -463,6 +473,10 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := s.m.interceptor.SetJudgeConfig(req); err != nil {
+		if errors.Is(err, intercept.ErrJudgeSaveWeaker) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}

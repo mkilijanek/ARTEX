@@ -132,6 +132,8 @@ type Interceptor struct {
 	pending      *pendingManager
 	reviewer     Reviewer // nil = LLM fallback judge not wired
 	onPending    func(PendingInfo)
+	// readSetting replaces db.GetSetting for the judge's switch, failure policy and prompt; only tests set it.
+	readSetting func(key string) (string, bool, error)
 }
 
 // PendingInfo describes a request that now waits for a person: what an approval push to a chat app needs, and no more.
@@ -368,25 +370,82 @@ type JudgeConfig struct {
 	FailAction        string `json:"fail_action"` // allow|ask|deny
 	AskTimeoutSeconds int    `json:"ask_timeout_seconds"`
 	AskTimeoutAction  string `json:"ask_timeout_action"` // allow|deny
+
+	// The *Unreadable flags mark a field whose stored value could not be read; the field then holds a stand-in
+	// (enabled, "ask", the built-in prompt). A client sends them back, so a stand-in never replaces a stored value.
+	EnabledUnreadable    bool `json:"enabled_unreadable,omitempty"`
+	FailActionUnreadable bool `json:"fail_action_unreadable,omitempty"`
+	PromptUnreadable     bool `json:"prompt_unreadable,omitempty"`
+	// unknownValue: a stored value was read but not understood; the stand-in is in effect and a save stores it.
+	unknownValue bool
 }
+
+// degraded reports that the verdict policy is not the stored one (#1038).
+func (c *JudgeConfig) degraded() bool {
+	return c.unknownValue || c.EnabledUnreadable || c.FailActionUnreadable || c.PromptUnreadable
+}
+
+// failClosed removes every way to an allow without a verdict: the failure policy and an unanswered ask.
+func (c *JudgeConfig) failClosed() {
+	if c.FailAction == "allow" {
+		c.FailAction = "ask"
+	}
+	c.AskTimeoutAction = "deny"
+}
+
+// ErrJudgeSaveWeaker refuses a save that would put something weaker than the stand-in in place of a value that
+// cannot be read. Nothing is saved.
+var ErrJudgeSaveWeaker = errors.New("the judge configuration was not saved: a stored value cannot be read and the change would be weaker than what applies meanwhile")
+
+// ErrJudgeUnreadable is what a reviewer returns, wrapped, when it cannot read which model to ask. No model was
+// asked, and the failure policy must not allow the call.
+var ErrJudgeUnreadable = errors.New("the judge configuration cannot be read")
 
 // judgeConfig reads the judge configuration from settings, applying defaults for
 // missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
 // follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
 func (i *Interceptor) judgeConfig() JudgeConfig {
 	c := JudgeConfig{
-		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
 		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
 		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
-		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
 		AskTimeoutSeconds: i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
 		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 	}
+	// An unreadable switch leaves the judge on, and an unreadable failure policy is "ask" (#1038).
+	if v, ok, err := i.judgeSetting(settingJudgeEnabled); err != nil {
+		log.Printf("[intercept] %s cannot be read (%s): the judge stays enabled", settingJudgeEnabled, errClass(err))
+		c.Enabled, c.EnabledUnreadable = true, true
+	} else if ok {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "1":
+			c.Enabled = true
+		case "false", "0":
+		default:
+			log.Printf("[intercept] %s is not true or false: the judge stays enabled", settingJudgeEnabled)
+			c.Enabled, c.unknownValue = true, true
+		}
+	}
+	c.FailAction = defaultJudgeFailAction
+	if v, ok, err := i.judgeSetting(settingJudgeFailAction); err != nil {
+		log.Printf("[intercept] %s cannot be read (%s): the failure policy is ask", settingJudgeFailAction, errClass(err))
+		c.FailAction, c.FailActionUnreadable = "ask", true
+	} else if v = strings.TrimSpace(v); ok && v != "" {
+		switch v {
+		case "allow", "ask", "deny":
+			c.FailAction = v
+		default:
+			log.Printf("[intercept] %s is not allow, ask or deny: the failure policy is ask", settingJudgeFailAction)
+			c.FailAction, c.unknownValue = "ask", true
+		}
+	}
 	// Prompt: stored value if non-empty, else the built-in template.
-	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
+	c.Prompt = DefaultJudgePrompt
+	if v, ok, err := i.judgeSetting(settingJudgePrompt); err != nil {
+		// The built-in template may be laxer than the stored one, so Judge asks no model with it.
+		log.Printf("[intercept] %s cannot be read (%s): no model is asked", settingJudgePrompt, errClass(err))
+		c.PromptUnreadable = true
+	} else if ok && strings.TrimSpace(v) != "" {
 		c.Prompt = v
-	} else {
-		c.Prompt = DefaultJudgePrompt
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = defaultJudgeTimeoutSecs
@@ -395,6 +454,13 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
 	}
 	return c
+}
+
+func (i *Interceptor) judgeSetting(key string) (string, bool, error) {
+	if i.readSetting != nil {
+		return i.readSetting(key)
+	}
+	return i.db.GetSetting(key)
 }
 
 func (i *Interceptor) getSettingInt(key string, def int) int {
@@ -429,9 +495,35 @@ func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
 
 // SetJudgeConfig persists the judge configuration. An empty Prompt clears the
 // override (the built-in template is used again).
+//
+// A field that cannot be read (the client's *_unreadable flag, or a failed read now) is treated as follows: the
+// stand-in sent back keeps the stored value; a stricter value is written; a weaker one refuses the whole save
+// with ErrJudgeSaveWeaker. The only stricter value is the failure policy "deny": the switch's stand-in is already
+// "enabled", and two prompts cannot be compared, so no other prompt is accepted.
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
-	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
-		return err
+	unreadable := func(flag bool, key string) bool {
+		_, _, err := i.judgeSetting(key)
+		return flag || err != nil
+	}
+	// Decide every field before writing any, so a refused save changes nothing.
+	keepEnabled := unreadable(c.EnabledUnreadable, settingJudgeEnabled)
+	if keepEnabled && !c.Enabled {
+		return fmt.Errorf("%w (%s: the judge cannot be switched off)", ErrJudgeSaveWeaker, settingJudgeEnabled)
+	}
+	keepFail := unreadable(c.FailActionUnreadable, settingJudgeFailAction)
+	if keepFail && c.FailAction == "allow" {
+		return fmt.Errorf("%w (%s: allow)", ErrJudgeSaveWeaker, settingJudgeFailAction)
+	}
+	keepFail = keepFail && c.FailAction != "deny"
+	keepPrompt := unreadable(c.PromptUnreadable, settingJudgePrompt)
+	custom := strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt)
+	if keepPrompt && custom {
+		return fmt.Errorf("%w (%s: a new prompt)", ErrJudgeSaveWeaker, settingJudgePrompt)
+	}
+	if !keepEnabled {
+		if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
+			return err
+		}
 	}
 	if err := i.db.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
 		return err
@@ -439,17 +531,21 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	// Store the prompt only when it differs from the built-in template, so version
 	// updates to DefaultJudgePrompt flow through for users who never customized it.
 	promptToStore := ""
-	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
+	if custom {
 		promptToStore = c.Prompt
 	}
-	if err := i.db.SetSetting(settingJudgePrompt, promptToStore); err != nil {
-		return err
+	if !keepPrompt {
+		if err := i.db.SetSetting(settingJudgePrompt, promptToStore); err != nil {
+			return err
+		}
 	}
 	if err := i.db.SetSetting(settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)); err != nil {
 		return err
 	}
-	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
-		return err
+	if !keepFail {
+		if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
+			return err
+		}
 	}
 	if err := i.db.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {
 		return err
@@ -474,6 +570,9 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	if !cfg.Enabled || rv == nil {
 		return Decision{}, false
 	}
+	if cfg.degraded() {
+		cfg.failClosed()
+	}
 
 	cctx := ctx
 	if cfg.TimeoutSeconds > 0 {
@@ -491,9 +590,15 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 		// Invalid current arguments cannot be reviewed faithfully, regardless of
 		// the configured model-failure strategy. A human must resolve the input.
 		out = Decision{Action: "ask", ModelFallback: true, Message: "review context incomplete, manual confirmation required: " + contextErr.Error()}
+	} else if cfg.PromptUnreadable {
+		err = errors.New("the judge prompt could not be read")
 	} else {
 		modelInput, _ = json.Marshal(input)
 		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
+		if errors.Is(err, ErrJudgeUnreadable) {
+			log.Printf("[intercept] %v, no model is asked", err)
+			cfg.failClosed()
+		}
 	}
 	if err != nil {
 		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "model review failed, applying failure policy: " + err.Error()}

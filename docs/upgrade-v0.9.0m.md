@@ -492,6 +492,28 @@ proxy's handling of target certificates, are unchanged.
   stored values stay as they are, and a historical row stored as `unknown` with no rule and a `[model]` reason is
   read as `model`; listing, filtering and archive restore use the same expression. The classification is a label
   only and plays no part in authorization. Migration `5026` stays the last migration of this release.
+- **Unreadable AI judge settings fail closed** *(PENDING #1043 at `d29f6131`)*. Before this release a failed database read
+  could switch the judge off or make it allow without a verdict. Now:
+  - `llm_judge_enabled` cannot be read, or holds something other than `true`/`1` or `false`/`0` (any letter case):
+    the judge counts as enabled, so the call is sent to the judge model even if the operator meant it to be off.
+  - `llm_judge_fail_action` cannot be read, or holds something other than `allow`, `ask` or `deny`: a judge failure
+    asks for manual approval.
+  - `llm_judge_prompt` cannot be read: no model is asked (the built-in template is not used in its place).
+  - "Follow active profile" and the active profile cannot be read: no model is asked.
+  - In each of these states the failure policy `allow` counts as `ask`, a stored `deny` stays, and an approval request
+    that times out is denied whatever `llm_judge_ask_timeout_action` says. Block rules are not affected. A verdict the
+    model does return still applies.
+  - The server log names the cause.
+  - **Saving the form while a value cannot be read does not weaken it.** `GET /api/intercept/judge` shows a stand-in
+    (enabled, `ask`, the built-in prompt) and marks the field (`enabled_unreadable`, `fail_action_unreadable`,
+    `prompt_unreadable`); the form warns. A save that sends the stand-in back keeps the stored value and saves the
+    other fields. The failure policy `deny` is written. Switching the judge off, the failure policy `allow` or a new
+    prompt refuses the whole save (`409`); reload once the value can be read. A client that drops these fields can
+    still store a stand-in once reads recover. A value that is readable but not understood is not marked: saving
+    stores what is in effect.
+  - **Check before upgrading:** nothing to do unless `llm_judge_enabled` or `llm_judge_fail_action` was edited by
+    hand to another value.
+  - **Rollback:** nothing is migrated; an older version fails open again in these states.
 - **Recorded traffic belongs to a task** *(#842, GHSA-g4mw-cg56-22h8 / CVE-2026-162817, GHSA-j734-qc49-62qv)*. The
   agent tools `traffic_search`, `traffic_get` and `traffic_blob` read the whole traffic store, and evidence binding
   accepted any exchange id, so an agent of one task could read another task's exchanges, including the configured
