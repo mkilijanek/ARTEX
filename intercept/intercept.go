@@ -635,6 +635,9 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 // match decides, exactly as Match does. A deny or ask rule on the input also sees the decoded shell command of every
 // rendering a shell name would run. With no name or no rendering nothing can match. Unlike Match, a rule set that
 // cannot be read is returned as an error: the caller must refuse.
+//
+// One case is not decided by the first match: the ask of a rule that could not evaluate the command (fail closed) is
+// no operator's rule, so a deny rule further down that does match refuses the call.
 func (i *Interceptor) MatchCall(toolNames []string, inputs [][]byte) (Decision, bool, error) {
 	rules, err := i.rules()
 	if err != nil {
@@ -644,23 +647,34 @@ func (i *Interceptor) MatchCall(toolNames []string, inputs [][]byte) (Decision, 
 		return Decision{}, false, nil
 	}
 	var forms []*shellForms // decoded lazily, only when a restrictive rule needs it
+	var unsure *Decision    // the first decision, when it is a fail-closed ask
 	for _, r := range rules {
-		if ruleMatchesCall(r, toolNames, inputs) {
-			return ruleDecision(r, ""), true, nil
-		}
-		// Deny and ask rules also see the decoded shell command, so quoting, brace
-		// expansion, padding and wrappers cannot move a command out of their reach.
-		// Allow rules keep matching the raw input only: a decoded form must never
-		// turn a call that a lower rule would stop into an allowed one.
-		if r.MatchTarget != "tool_input" || r.Action == "allow" {
+		if unsure != nil && r.Action != "deny" {
 			continue
 		}
-		if forms == nil {
-			forms = decodeCall(toolNames, inputs)
+		dec, ok, closed := Decision{}, ruleMatchesCall(r, toolNames, inputs), false
+		if ok {
+			dec = ruleDecision(r, "")
+		} else if r.MatchTarget == "tool_input" && r.Action != "allow" {
+			// Deny and ask rules also see the decoded shell command, so quoting, brace
+			// expansion, padding and wrappers cannot move a command out of their reach.
+			// Allow rules keep matching the raw input only: a decoded form must never
+			// turn a call that a lower rule would stop into an allowed one.
+			if forms == nil {
+				forms = decodeCall(toolNames, inputs)
+			}
+			dec, ok, closed = matchForms(r, forms)
 		}
-		if dec, ok := matchForms(r, forms); ok {
+		switch {
+		case !ok:
+		case unsure == nil && closed && dec.Action == "ask":
+			unsure = &dec
+		case unsure == nil || !closed:
 			return dec, true, nil
 		}
+	}
+	if unsure != nil {
+		return *unsure, true, nil
 	}
 	return Decision{}, false, nil
 }
@@ -677,11 +691,12 @@ func decodeCall(toolNames []string, inputs [][]byte) []*shellForms {
 }
 
 // matchForms evaluates a deny or ask rule on the decoded shell commands of a call. A match
-// in any of them wins over a fail-closed refusal of another.
-func matchForms(r compiledRule, forms []*shellForms) (Decision, bool) {
+// in any of them wins over a fail-closed refusal of another. closed says that the decision is
+// a fail-closed one: the rule could not be evaluated, it did not match.
+func matchForms(r compiledRule, forms []*shellForms) (dec Decision, ok, closed bool) {
 	for _, f := range forms {
 		if f.matches(r) {
-			return ruleDecision(r, ""), true
+			return ruleDecision(r, ""), true, false
 		}
 	}
 	for _, f := range forms {
@@ -690,20 +705,20 @@ func matchForms(r compiledRule, forms []*shellForms) (Decision, bool) {
 			// (a program name only known at run time, a script piped in from an
 			// unknown producer, unbalanced quoting, a work limit): fail closed with the
 			// rule's own action, in the worker and on the host shell alike.
-			return failClosed(r, "the shell command could not be fully decoded ("+f.err.Error()+")"), true
+			return failClosed(r, "the shell command could not be fully decoded ("+f.err.Error()+")"), true, true
 		}
 		if len(f.wild) > 0 {
 			switch IncompleteArgs {
 			case FailClosedWhenProgramNamed:
 				if prog, ok := f.namedProgram(r); ok {
-					return failClosed(r, "an argument of "+prog+" is only known at run time (an unresolved variable or substitution), and intercept rules restrict "+prog), true
+					return failClosed(r, "an argument of "+prog+" is only known at run time (an unresolved variable or substitution), and intercept rules restrict "+prog), true, true
 				}
 			default:
-				return failClosed(r, "an argument is only known at run time (an unresolved variable or substitution)"), true
+				return failClosed(r, "an argument is only known at run time (an unresolved variable or substitution)"), true, true
 			}
 		}
 	}
-	return Decision{}, false
+	return Decision{}, false, false
 }
 
 func ruleMatchesCall(r compiledRule, toolNames []string, inputs [][]byte) bool {

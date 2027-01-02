@@ -333,3 +333,24 @@ func TestAgentCustomCommandTemplateIsDecoded(t *testing.T) {
 		t.Errorf("literal command refused: %q", got)
 	}
 }
+
+// A deny rule that matches the rendered command refuses it although a higher ask rule could not evaluate it: no
+// approval is asked for, so none can let the command run.
+func TestAgentCustomCallDenyBeatsAFailClosedAsk(t *testing.T) {
+	s, pg := agentGateServer(t)
+	gateRule(t, s, pg, "ask", `ZZ_NEVER_ZZ`, 1000001)
+	gateRule(t, s, pg, "deny", `\bcurl\b`, 1000000)
+	before, err := pg.ListPendingIntercepts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := json.RawMessage(`{"command":"curl http://t.invalid/a; $TOOL"}`)
+	got := s.gateCustomCall(context.Background(), "my_tool", "command", json.RawMessage(`{}`), exec, map[string]any{})
+	if got == "" || strings.Contains(got, "manual approval") || !strings.Contains(got, "ctg-deny") {
+		t.Fatalf("want the deny rule's refusal, got %q", got)
+	}
+	after, err := pg.ListPendingIntercepts()
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("an approval was asked for: %d pending, was %d (%v)", len(after), len(before), err)
+	}
+}

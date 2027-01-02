@@ -329,3 +329,29 @@ func TestMatchCallDecodesTheShellRendering(t *testing.T) {
 		}
 	}
 }
+
+// The ask of a rule that could not evaluate a command is not an operator's rule: a deny rule
+// further down that does match refuses the call. Real matches keep the operator's order.
+func TestFailClosedAskDoesNotShadowADeny(t *testing.T) {
+	unread := rule("ask", "tool_input", "regex", `ZZ_NEVER_ZZ`)
+	deny := rule("deny", "tool_input", "regex", `\bcurl\b`)
+	for _, c := range []struct {
+		name, command, want string
+		rules               []db.InterceptRule
+	}{
+		{"raw match below", `curl http://t.invalid/a; $TOOL`, "deny:" + deny.Name, []db.InterceptRule{unread, deny}},
+		{"decoded match below", `c""url http://t.invalid/a; $TOOL`, "deny:" + deny.Name, []db.InterceptRule{unread, deny}},
+		{"no deny matches", `wget http://t.invalid/a; $TOOL`, "ask:" + undecodedRuleName, []db.InterceptRule{unread, rule("deny", "tool_name", "exact", "Write")}},
+		{"a lower deny that cannot be evaluated is no match", `$TOOL x`, "ask:" + undecodedRuleName, []db.InterceptRule{unread, deny}},
+		{"a real ask above a real deny still asks", `curl http://t.invalid/a`, "ask:ask:http", []db.InterceptRule{rule("ask", "tool_input", "contains", "http"), deny}},
+		{"a real ask above a deny, command not read", `curl http://t.invalid/a; $TOOL`, "ask:ask:http", []db.InterceptRule{rule("ask", "tool_input", "contains", "http"), deny}},
+		{"a fail-closed deny stays a deny", `$TOOL x`, "deny:" + undecodedRuleName, []db.InterceptRule{deny, unread}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dec, ok := interceptorWith(c.rules...).Match("Bash", jsonOf(t, map[string]any{"command": c.command}))
+			if got := dec.Action + ":" + dec.RuleName; !ok || got != c.want {
+				t.Errorf("%q: got %q (matched %v), want %q", c.command, got, ok, c.want)
+			}
+		})
+	}
+}
