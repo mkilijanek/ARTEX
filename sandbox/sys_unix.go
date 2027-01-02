@@ -25,6 +25,12 @@ func fileUID(fi os.FileInfo) (uint32, bool) {
 	return st.Uid, true
 }
 
+// onProcfs reports whether path itself is a file of procfs, not of something mounted over it.
+func onProcfs(path string) bool {
+	var st syscall.Statfs_t
+	return syscall.Statfs(path, &st) == nil && int64(st.Type) == 0x9fa0 // PROC_SUPER_MAGIC
+}
+
 // isNoProcess reports ESRCH: the process is gone.
 func isNoProcess(err error) bool { return err == syscall.ESRCH }
 

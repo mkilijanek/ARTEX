@@ -183,6 +183,49 @@ docker compose up -d
 
 The three services are defined in `docker-compose.yml`; there is no overlay file.
 
+### Docker inside an unprivileged LXD container
+
+The LXD container needs `security.nesting=true`; an LXC container on Proxmox VE was checked with
+`features: nesting=1,keyctl=1` (not without `keyctl`). It needs neither `security.privileged` nor an extra capability; do not
+add them. Isolation check C11 has its own rule there, see [tool isolation](tool-isolation.md#checks-and-what-to-do).
+
+Checked on 2026-12-28 in unprivileged containers. Other combinations are untested.
+
+| Host kernel | Container | Link settings | What was checked |
+|---|---|---|---|
+| 5.15.0 | LXD (version not recorded), Debian 13, Docker 29.10.1 with `fuse-overlayfs`, data on ZFS | mode 0600 | an earlier version of the C11 trial, both protections on |
+| 5.10.223 | LXD 5.0.2, Debian 12, data on ext4, no Docker | mode 0600 | the C11 trial, with each protection on and off |
+| 6.8.12 | LXC on Proxmox VE 8.4, Debian 12, Docker 29.10.2 with `overlayfs`, data on ext4 | mode 0644 | the settings are read as usual, no trial; `enforced` |
+
+The file tools of a task need Landlock, and that depends on the kernel of the host: `cat /sys/kernel/security/lsm` there must
+list `landlock`. The default kernel of Proxmox VE 8.4 does not have it active, and Write, Read and LS then fail.
+
+**Hardening of the workers there** (checked on Proxmox VE 8.4): dropped capabilities, `no-new-privileges`, the read-only root
+file system and Docker's seccomp filter are in effect. **Docker's AppArmor profile is not**: a worker runs without
+`docker-default`, under the profile of the whole LXC container only, which does not separate it from the other processes in
+that container. ARTEX does not report this. Prefer an unprivileged container: its root and its workers are unprivileged ids
+on the host, while in a privileged one they are the same ids as on the host. The privileged one had no advantage in the checks.
+
+If every `docker run` ends with `invalid argument` (seen with Docker 29 on ZFS), Docker cannot mount its overlay there.
+On a new container, before ARTEX is installed, install `fuse-overlayfs`, put this in `/etc/docker/daemon.json` and restart
+Docker:
+
+```json
+{"storage-driver": "fuse-overlayfs", "features": {"containerd-snapshotter": false}}
+```
+
+On a Docker that is already in use this is a maintenance operation, not a step of an update, and no ARTEX script does it:
+
+- The restart stops every container of that Docker. Pause the running tasks first.
+- [Existing images and containers become inaccessible](https://docs.docker.com/engine/storage/drivers/select-storage-driver/).
+  They stay on disk and use space, and come back only with the old setting. Build or pull the images again and start
+  the stack again; the runner creates new task workers.
+- ARTEX keeps its data outside the images: `data/` and `skills/` are directories of the host, the database is the volume
+  `pgdata`. Back up both before the change all the same. Anything another container keeps in its own file system is
+  not carried over.
+- To go back, restore the old `daemon.json` and restart Docker. Images and containers made in between are then the ones
+  that are inaccessible.
+
 ## `ARTEX_SANDBOX=required` is the default
 
 `ARTEX_SANDBOX` defaults to **`required`**. If

@@ -289,12 +289,40 @@ hold **execution-capable tools**. It is enforced in the server, not in the UI:
 | C8 | `/var/run/docker.sock` exists in the container and accepts a connection | warning; `degraded` if the probe could not run | remove the Docker socket mount |
 | C9 | the cloud metadata address `169.254.169.254:80` is reachable | warning; `degraded` if the probe could not run | block that address for containers in the host firewall |
 | C10 | tool processes are still running after the kill at start, or a cleanup of tool processes failed | `degraded`; cleared automatically once none are left | the server kills again every few seconds while no session needs tools. If it persists, restart the container |
-| C11 | `fs.protected_hardlinks` or `fs.protected_symlinks` is not `1` on the host, or cannot be read | `degraded` | on the host: `sudo sysctl -w fs.protected_hardlinks=1 fs.protected_symlinks=1`, and persist both in `/etc/sysctl.d/`. Most distributions already set them |
+| C11 | `fs.protected_hardlinks` or `fs.protected_symlinks` is not `1` on the host (`is not enabled on the host`), or could be neither read nor proved (`could not be verified: ...`), see below | `degraded` | on the host: `sudo sysctl -w fs.protected_hardlinks=1 fs.protected_symlinks=1`, and persist both in `/etc/sysctl.d/`. Most distributions already set them |
 | C12 | only when `ARTEX_SIGNAL_API` is set. The Signal service socket is absent or not a socket (`not verified: socket absent`); the tool user can connect to it (`tool user can connect to <path>`); the tool user can list the directory that holds it (`tool user can list <dir>, which holds <path>`); or the probe proved nothing (`... could not be verified`; this includes a socket file that refuses the connection because nothing listens on it) | `degraded` | "socket absent" at start: the service had not opened its socket yet; it clears at the next C12 re-run once the socket exists (every 15 seconds for about an hour, see below). Any other C12: follow the incident runbook, [Incident: isolation check C12 appeared](../example-deployment/README.md#incident-isolation-check-c12-appeared). Mount the socket volume only under `/run/artex-private`, as `docker-compose.signal.yml` does |
 
 C7-C9 are warnings when their probe ran and connected; the status stays `enforced` and the UI shows the yellow notice.
 When a probe cannot run (`python3`, `timeout` or `bash` missing) or gives no answer, the check degrades: it proved
 nothing.
+
+**C11 in detail.** The value of a setting decides whenever the server can read it. In a user namespace (an unprivileged LXD
+or LXC container) the two files belong to the host's root. Where the kernel gives them mode 0644 (seen on 6.8), they are read
+as usual. Where it gives them mode 0600 (seen on 5.10 and 5.15), even the container's root gets `EACCES`. Only then the
+server tries the protections themselves. All of this must hold for each setting, otherwise it is `could not be verified`:
+
+- the answer is `EACCES`, not `EPERM` or another error;
+- `/proc/self/uid_map` shows that the server is not in the initial user namespace;
+- the file is a file of procfs itself, not something mounted over it;
+- its owner is the overflow id (`/proc/sys/kernel/overflowuid`), so the host's root has no id in the container;
+- its mode gives others no access, so no security module is needed to explain the answer.
+
+The trial runs once, at start, for at most 45 seconds, in a new directory of root under `<data>/tasks`, with the tool
+user's part done by a tool shell:
+
+| Protection | Must succeed | Must be refused |
+|---|---|---|
+| hard links | the tool user links a file of root with mode 0666 | the same for a file with mode 0600, with `EPERM` |
+| symbolic links | root follows a link of the tool user in a world-writable directory of root; with the sticky bit set on it, root still reaches the file directly and through a link of its own | root follows the tool user's link after the sticky bit is set, with `EACCES` |
+
+Each protection is judged on its own. A control that fails, another error code, a timeout, no answer or a directory that
+cannot be removed is `could not be verified` and keeps the status `degraded`. While C10 reports tool processes from before
+the start, nothing is tried, because such a process could give the answers. C11 then stays until the next restart, also after
+C10 clears.
+
+When a trial stood in for a setting, the status can be `enforced`, and C11 stays visible as a warning on the status page and
+in the log: `... verified by a trial at the start, because only root of the host can read the setting`. Nothing else in the
+matrix changes.
 
 **C12 in detail.** The server (root) first looks at the path from `ARTEX_SIGNAL_API`; when no socket is there, C12 is
 `not verified: socket absent` and no tool shell runs. Otherwise a tool shell tries to connect to the socket and to list

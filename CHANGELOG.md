@@ -207,6 +207,15 @@ All notable changes to this project are documented in this file. The format is b
   `docs/SANDBOX.md`, "What `off` mode refuses to task runs and retests", and `docs/mcp-remote-clients.md`.
 
 
+### Changed: isolation check C11 in an unprivileged LXD container (Refs #777)
+
+- **Check the status after the upgrade.** An installation in an unprivileged LXD or LXC container on a kernel that hides
+  `fs.protected_hardlinks` and `fs.protected_symlinks` (mode 0600, seen on 5.10 and 5.15) was `degraded` only because the
+  server could not read them. The server now tries both protections there at start. If both hold and no other check fails,
+  the status becomes `enforced`, and tool sessions of analysts and automatic work start without any action by the operator.
+- C11 then stays visible as a warning (`verified by a trial at the start`). Whatever is not a proof keeps the status
+  `degraded`. Where the settings can be read, nothing changes. Conditions: `docs/tool-isolation.md`, "C11 in detail".
+
 ### Removed: Java, jadx and the build-only packages from the panel image (Refs #747, Refs #559)
 
 - bbot's `--install-all-deps` installs Java (for its `jadx` module) and a C toolchain with `-dev` packages (to compile

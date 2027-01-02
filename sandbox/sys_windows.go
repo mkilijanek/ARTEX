@@ -15,6 +15,8 @@ const oNonblock = 0
 
 func fileUID(os.FileInfo) (uint32, bool) { return 0, false }
 
+func onProcfs(string) bool { return false }
+
 func isNoProcess(error) bool { return false }
 
 func killedBySIGKILL(error) bool { return false }

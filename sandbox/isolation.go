@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,9 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -357,10 +361,20 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 			return nil, lerr
 		}
 		failed := RunSelfCheck(ctx, run, in)
-		lease.Release()
-		if c, bad := linkProtection(l.ProcRoot); bad {
+		// A trial proves nothing while a tool process from before the start is alive: it could give the answers.
+		trial := run
+		iso.mu.Lock()
+		leftover := slices.ContainsFunc(iso.failed, func(c CheckResult) bool { return c.ID == "C10" })
+		iso.mu.Unlock()
+		if leftover {
+			trial = func(context.Context, string, string) (string, error) {
+				return "", errors.New("tool processes were left over at the start; restart to check again")
+			}
+		}
+		if c, found := linkProtection(ctx, trial, l.ProcRoot, in.WorkDirParent); found {
 			failed = append(failed, c)
 		}
+		lease.Release()
 		iso.mu.Lock()
 		iso.failed = append(iso.failed, failed...)
 		iso.recompute()
@@ -378,21 +392,161 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 // linkProtection is check C11: the kernel's hard-link and symbolic-link protection
 // (fs.protected_hardlinks, fs.protected_symlinks; host-wide, readable in the container). Without
 // them a tool can put a link to a server file where the server works in a tool-writable directory,
-// so a value other than 1, or one that cannot be read, degrades the status.
-func linkProtection(procRoot string) (CheckResult, bool) {
-	var off []string
-	for _, p := range []struct{ file, what string }{
-		{"protected_hardlinks", "hard-link protection (fs.protected_hardlinks)"},
-		{"protected_symlinks", "symbolic-link protection (fs.protected_symlinks)"},
+// so a value other than 1, or one that cannot be read, degrades the status. One exception: where the
+// user namespace hides a setting (hiddenByUserNamespace), the protection itself is tried in tasksDir,
+// and only a proof that it works stands in for the value. The result then says so, without degrading.
+func linkProtection(ctx context.Context, run ScriptRunner, procRoot, tasksDir string) (CheckResult, bool) {
+	var bad, proved []string
+	var hard, sym error
+	try := sync.OnceFunc(func() { hard, sym = tryLinkProtection(ctx, run, tasksDir) })
+	for _, p := range []struct {
+		file, what string
+		tried      *error
+	}{
+		{"protected_hardlinks", "hard-link protection (fs.protected_hardlinks)", &hard},
+		{"protected_symlinks", "symbolic-link protection (fs.protected_symlinks)", &sym},
 	} {
-		if v, err := os.ReadFile(filepath.Join(procRoot, "sys", "fs", p.file)); err != nil || strings.TrimSpace(string(v)) != "1" {
-			off = append(off, p.what)
+		v, err := readLinkSysctl(filepath.Join(procRoot, "sys", "fs", p.file))
+		switch {
+		case hiddenByUserNamespace(procRoot, p.file, err):
+			try()
+			if err = *p.tried; err == nil {
+				proved = append(proved, p.what)
+			}
+		case err != nil:
+			err = fmt.Errorf("could not be verified: %w", err)
+		case strings.TrimSpace(string(v)) != "1":
+			err = errLinkProtectionOff
+		}
+		if err != nil {
+			bad = append(bad, p.what+" "+err.Error())
 		}
 	}
-	if len(off) == 0 {
-		return CheckResult{}, false
+	switch {
+	case len(bad) > 0:
+		return CheckResult{ID: "C11", Detail: strings.Join(bad, "; "), Degrades: true}, true
+	case len(proved) > 0:
+		return CheckResult{ID: "C11", Detail: strings.Join(proved, " and ") + " verified by a trial at the start, because only root of the host can read the setting"}, true
 	}
-	return CheckResult{ID: "C11", Detail: strings.Join(off, " and ") + " not enabled on the host", Degrades: true}, true
+	return CheckResult{}, false
+}
+
+var (
+	errLinkProtectionOff = errors.New("is not enabled on the host")
+	readLinkSysctl       = os.ReadFile      // replaced in tests
+	isProcfs             = onProcfs         // replaced in tests
+	linkTrialTimeout     = 45 * time.Second // as for the self-check; tests shorten it
+)
+
+// hiddenByUserNamespace reports the one read failure of a setting that is no reason to doubt it: the server runs in a
+// user namespace, such as an unprivileged LXD container, and the kernel shows the setting to root of the host only.
+// Each part of that is checked, and anything else is a failure like any other:
+//   - the answer is EACCES, not EPERM;
+//   - the server is not in the initial user namespace;
+//   - the file is procfs itself, where a setting belongs to root of the host, and nothing mounted over it;
+//   - its owner is shown as the overflow id, so that root has no id in this namespace;
+//   - its mode shuts everybody else out, so the mode explains the answer, and no security module has to.
+func hiddenByUserNamespace(procRoot, file string, err error) bool {
+	if !errors.Is(err, syscall.EACCES) {
+		return false
+	}
+	ids, err := os.ReadFile(filepath.Join(procRoot, "self", "uid_map"))
+	if m := strings.Join(strings.Fields(string(ids)), " "); err != nil || m == "" || m == "0 0 4294967295" {
+		return false
+	}
+	overflow, err := os.ReadFile(filepath.Join(procRoot, "sys", "kernel", "overflowuid"))
+	if err != nil {
+		return false
+	}
+	path := filepath.Join(procRoot, "sys", "fs", file)
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o004 != 0 || !isProcfs(path) {
+		return false
+	}
+	uid, ok := fileUID(fi)
+	return ok && uid != 0 && strconv.FormatUint(uint64(uid), 10) == strings.TrimSpace(string(overflow))
+}
+
+// linkTrialScript is the tool user's part of tryLinkProtection. It prints ok or the errno name.
+const linkTrialScript = `python3 -I -S -c 'import errno, os
+def link(name):
+    try:
+        os.link("shared/" + name, "shared/" + name + ".link")
+        return "ok"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e.errno))
+print("c11.open=" + link("open"))
+print("c11.closed=" + link("closed"))
+os.symlink("closed", "shared/sym")'`
+
+// tryLinkProtection tries both protections in a new directory under tasksDir, where tools and the server really meet,
+// with the tool user's part done by a tool shell. nil means proved. Each verdict compares attempts that differ only in
+// what the protection looks at, so a failure with another cause fails the other attempt too and proves nothing:
+//   - hard links: the tool user can link a file of root that it may read and write, and gets EPERM for one it may not;
+//   - symbolic links: root can follow the tool user's link, and gets EACCES once the directory is sticky, where it can
+//     still follow a link of its own to the same file.
+//
+// The directory is safe from a tool process that should not be there. shared belongs to root, in a directory of root,
+// so no tool can put a link in its place. Root is done with the files in it before tools may write there, and after
+// that it only looks where a link leads, without opening what it finds.
+func tryLinkProtection(ctx context.Context, run ScriptRunner, tasksDir string) (hard, sym error) {
+	unproved := func(err error) error { return fmt.Errorf("could not be verified: %w", err) }
+	dir, err := os.MkdirTemp(tasksDir, ".selfcheck-")
+	if err != nil {
+		return unproved(err), unproved(err)
+	}
+	shared := filepath.Join(dir, "shared")
+	open, closed := filepath.Join(shared, "open"), filepath.Join(shared, "closed")
+	defer func() {
+		// closed first, so that nothing can be added while it is removed
+		if err := cmp.Or(os.Chmod(shared, 0o700), os.RemoveAll(dir)); err != nil {
+			hard, sym = cmp.Or(hard, unproved(err)), cmp.Or(sym, unproved(err))
+		}
+	}()
+	// Chmod, because the umask cuts the mode of a new file
+	err = cmp.Or(os.Mkdir(shared, 0o700), os.WriteFile(open, nil, 0o600), os.WriteFile(closed, nil, 0o600),
+		os.Symlink("closed", filepath.Join(shared, "own")), os.Chmod(open, 0o666))
+	target, terr := os.Lstat(closed)
+	if err := cmp.Or(err, terr, os.Chmod(shared, 0o777), os.Chmod(dir, 0o711)); err != nil {
+		return unproved(err), unproved(err)
+	}
+	cctx, cancel := context.WithTimeout(ctx, linkTrialTimeout)
+	defer cancel()
+	out, err := run(cctx, dir, linkTrialScript)
+	if err != nil {
+		err = unproved(fmt.Errorf("the tool user's part did not run: %w", err))
+		return err, err
+	}
+
+	kv := parseProbeOutput(out)
+	switch o, c := kv["c11.open"], kv["c11.closed"]; {
+	case o == "ok" && c == "EPERM":
+	case o == "ok" && c == "ok":
+		hard = errLinkProtectionOff
+	default:
+		hard = unproved(fmt.Errorf("linking an open file: %q, a closed one: %q", o, c))
+	}
+
+	follow := func(name string) error {
+		fi, err := os.Stat(filepath.Join(shared, name))
+		if err == nil && !os.SameFile(fi, target) {
+			err = fmt.Errorf("%s does not lead to the file of the trial", name)
+		}
+		return err
+	}
+	if err := cmp.Or(follow("closed"), follow("own"), follow("sym")); err != nil {
+		return hard, unproved(err)
+	}
+	if err := cmp.Or(os.Chmod(shared, 0o777|os.ModeSticky), follow("closed"), follow("own")); err != nil {
+		return hard, unproved(err)
+	}
+	switch err := follow("sym"); {
+	case err == nil:
+		sym = errLinkProtectionOff
+	case !errors.Is(err, syscall.EACCES):
+		sym = unproved(err)
+	}
+	return hard, sym
 }
 
 func fileExists(p string) bool {
