@@ -142,14 +142,15 @@ func maskStoredProxy(pr string) string {
 	if maskProxyUserinfo(pr) == maskedSecret || !proxyHostPort.MatchString(hostport) {
 		return maskedSecret
 	}
-	lit := make([]bool, len("proxy://")+len(hostport))
+	s := "proxy://" + hostport
+	lit := make([]bool, len(s))
 	for i := range lit {
 		lit[i] = true
 	}
 	if has {
 		head += maskedSecret + "@"
 	}
-	return head + strings.TrimPrefix(maskStoredURL("proxy://"+hostport, lit), "proxy://")
+	return head + strings.TrimPrefix(maskStoredURL(s, lit), "proxy://")
 }
 
 // urlDestination is a url's scheme and authority without its userinfo, compared as written.
