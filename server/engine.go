@@ -1408,7 +1408,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 // task pause/delete/shutdown still stops it). Returns an error if the run could not
 // be started; the intent is left untouched in that case.
 func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64, requestID, message, agentMessage string) error {
-	ctx, done, ok := e.enter(ctx)
+	// The context enter returns is not adopted: execContextFor may cache it as the task's shared exec context, and done
+	// would then cancel the task's other runs. Close cancels this run through the exec context.
+	_, done, ok := e.enter(ctx)
 	if !ok {
 		return errShuttingDown
 	}
