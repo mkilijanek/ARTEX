@@ -85,6 +85,7 @@ func TestHTTPToolSecretsInURLAndBodyAreNotRecorded(t *testing.T) {
 		_, _ = io.WriteString(w, "ok")
 	}))
 	defer target.Close()
+	agent.AllowLocalURLForTest(t, target.URL) // the panel never-list refuses loopback; this is the exact listener
 	host := strings.TrimPrefix(target.URL, "http://")
 
 	s := &Server{m: &Manager{traffic: tr, trafficOn: true}}
@@ -168,6 +169,7 @@ func TestHTTPToolStoredTaskCredentialsAreNotRecorded(t *testing.T) {
 	m.traffic, m.trafficOn = tr, true
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok "+pw) }))
 	defer target.Close()
+	agent.AllowLocalURLForTest(t, target.URL)
 	s := &Server{m: m}
 	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: task.ID})
 	execRaw, _ := json.Marshal(map[string]any{

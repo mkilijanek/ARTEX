@@ -167,6 +167,7 @@ func echoTarget(t *testing.T, contentType, encoding, body string) string {
 		_ = z.Close()
 	}))
 	t.Cleanup(s.Close)
+	agent.AllowLocalURLForTest(t, s.URL) // the panel never-list refuses loopback; this is the exact listener
 	return s.URL
 }
 
@@ -302,6 +303,7 @@ func TestCustomToolURLHeadersAreRedacted(t *testing.T) {
 		_, _ = io.WriteString(w, "ok")
 	}))
 	t.Cleanup(target.Close)
+	agent.AllowLocalURLForTest(t, target.URL)
 	c.run(t, ctx, map[string]any{"method": "GET", "url": target.URL + "/start?page=7&token=sentinel-referer-3"})
 	all := storedTraffic(t, c.tr)
 	for _, sec := range []string{"sentinel-location-1", "sentinel-fragment-2", "sentinel-referer-3"} {
