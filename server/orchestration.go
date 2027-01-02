@@ -305,25 +305,41 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				seenSources[id] = true
 				sourceIDs = append(sourceIDs, id)
 			}
+			var parent *Task
 			if a.ParentRef != "" {
-				parent, _ := s.m.Task(a.ParentRef)
+				parent, _ = s.m.Task(a.ParentRef)
 				if _, scoped := delegateCallerTasks(ctx); scoped {
 					if err := s.delegateTaskAccess(ctx, a.ParentRef, parent, false); err != nil {
 						return actool.Errorf(err.Error()), nil
 					}
 				}
+				if parent == nil {
+					return actool.Errorf(fmt.Sprintf("parent task %s not found: pass an existing task id as parent_ref, or leave it empty", a.ParentRef)), nil
+				}
 			}
 			// LLM profile resolution: explicit id > inherit parent's pin > active(nil).
 			var pin *int64
-			if id := parseProfileID(a.LLMProfileID); id > 0 {
-				if _, ok := s.loadProfileConfig(id); !ok {
+			id := parseProfileID(a.LLMProfileID)
+			// Only an absent, empty or zero id means "not given": anything else that is not a profile id is refused, so that
+			// the subtask never runs on another profile than the one asked for (#1024).
+			if id <= 0 {
+				switch strings.TrimSpace(string(a.LLMProfileID)) {
+				case "", "null", `""`, "0", `"0"`:
+				default:
+					return actool.Errorf("llm_profile_id is not a profile id: pass the id from list_llm_profiles, or leave it empty"), nil
+				}
+			}
+			if id > 0 {
+				if _, _, err := s.loadProfileConfig(id); err != nil {
 					return actool.Errorf(fmt.Sprintf("LLM profile #%d not found or not usable (no API key for the key-requiring formats)", id)), nil
 				}
 				pin = &id
-			} else if a.ParentRef != "" {
-				if pt, ok := s.m.Task(a.ParentRef); ok {
-					pin = pt.LLMProfileID
+			} else if parent != nil {
+				st := parent.llmStateSnapshot()
+				if len(st.ProfileIDs) > 0 && st.ActiveID == nil { // its explicit chain is exhausted
+					return actool.Errorf(fmt.Sprintf("parent task %s has no usable LLM profile left in its chain: pass llm_profile_id", a.ParentRef)), nil
 				}
+				pin = st.ProfileID
 			}
 			var llmIDs []int64
 			if pin != nil {

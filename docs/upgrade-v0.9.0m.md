@@ -344,10 +344,59 @@ proxy's handling of target certificates, are unchanged.
   member, over that member's own route. Correct or clear the proxy to recover.
   The task LLM view shows such a profile as unavailable, and a task that depends on it is not started: this includes a
   task whose LLM chain is headed by it, which therefore does not move on to the next chain member.
-- **A failed read of the active LLM profile at start-up no longer falls back to the environment config** *(#842)*. The
-  global LLM engine stays idle, and the LLM page and `GET /api/llm` (`load_error`) say why, until a profile is saved or
-  activated or the server is restarted. An active profile that can be read but has no API key still falls back to the
-  environment config, which replaces its endpoint and proxy, as before.
+- **An explicitly chosen LLM profile never falls back to another endpoint, key or proxy** *(#1024)*. **Check before
+  upgrading:** the active profile, every profile an agent is bound to, and every profile pinned to a conversation or
+  task must have an API key (Ollama profiles run without one), and `detection_llm_profile_id`, if set, must name a
+  usable profile.
+  - **Active profile without a key, or one that cannot be read or initialised:** the global LLM engine stops, both at
+    start-up and when a profile or setting is saved or activated. The environment config is not used in its place and
+    the previous provider is not kept; before this release one of the two happened. The LLM page and `GET /api/llm`
+    (`load_error`) say why. When the new selection has been stored but cannot be installed, `POST /api/llm` returns an
+    error; saving or activating a profile still answers 200, with the engine stopped and `load_error` set. Enter the
+    key or activate another profile to recover. The environment config still serves while no profile is active.
+  - **Saving an agent's configuration, or settings that rebuild the engine** (failover pool, traffic capture, global
+    proxy, web search), now installs the stored selection again instead of the configuration already in memory. Such a
+    save can start an engine that was stopped, and a profile read error during it, even a passing one, stops a working
+    engine until a later save, activation or restart can read the profile. The save itself succeeds.
+  - **Failover pool off (default):** as above. **Pool on, with at least one other usable member:** a keyless active
+    profile stays selected and heads the chain as a member that refuses every call without sending anything; chat
+    turns move on to the next member, over that member's own endpoint, key and proxy. A task that depends on that
+    profile gets no new planner or worker rounds, although the pool could serve its calls (the same rule as for an
+    unusable proxy). **Pool on, no other usable member:** the engine stops. Turning the pool on starts the engine on
+    the usable members; turning it off stops it again. Both saves succeed, and `load_error` says why it is stopped.
+  - **Agent binding, conversation or task pin:** a profile that is keyless or cannot be read is an error on that
+    agent, conversation or task. Before this release a bound agent or a pinned conversation silently ran on the task
+    chain, the active profile or the environment config. A failed read of the agent's binding is an error too. Only
+    with the pool **and** binding fall-back on does a keyless bound profile (or a conversation's pinned one) move on
+    to the chain; a task chain entry never does, and admission still treats the bound profile as unavailable.
+  - **Finding detection:** the engine takes `detection_llm_profile_id`, else the task's profile, else the active one,
+    and fails the run with `no_profile` when that one cannot be used, without trying the next. A
+    `detection_llm_profile_id` that is not a profile id fails the same way (unset, empty and 0 mean not chosen). An
+    agent-path start is refused when the model route or either failover pool setting cannot be read, or when any
+    proxy it can take (selected or active profile, running engine, pool members) is the traffic recording proxy.
+  - **Connection test and model listing** for a stored profile send nothing when that profile cannot be read.
+  - **Judge profile:** when a selected `llm_judge_profile_id` cannot be read, names no profile, or names a profile
+    without a key, with an unusable proxy or whose provider cannot be built, no model is asked and the judge's failure
+    policy applies, except that `allow` (the default policy) becomes `ask`. An unset value or 0 still follows the
+    active profile, under the configured failure policy. When the stored value cannot be read, `GET
+    /api/intercept/judge` reports `profile_unreadable` and the form says so. Saving the form without choosing a model
+    stores the other fields and leaves the selection as it is, also when the stored value cannot be read because of a
+    database error; choosing a profile or "Follow active profile" replaces
+    it. An API client keeps the selection by sending `profile_id` 0 together with `profile_unreadable: true`; 0 without
+    the flag means "follow the active profile".
+  - **`spawn_task`** refuses an `llm_profile_id` that is present but is not a profile id, a `parent_ref` that names no
+    task, and inheriting from a parent whose LLM chain is exhausted (pass `llm_profile_id` instead).
+  - **Admission with the pool on:** a task that depends on a keyless active or bound profile gets no new planner or
+    worker rounds, even when the pool or binding fall-back would serve calls of that profile.
+  - **Deleting the profile named in `detection_llm_profile_id`** leaves the setting in place: detection then fails with
+    `no_profile` until you change or clear the setting.
+  - **After a key is added** to a profile that was keyless while it headed the failover pool, its circuit breaker may
+    still be open: the pool skips it until the cool-down ends, or until you reset it with "recover now" on the LLM page
+    (`POST /api/llm/pool/reset`).
+  - A profile provider that is already built keeps its endpoint, key and proxy; a profile read error surfaces when the
+    provider is rebuilt.
+  - **Rollback:** nothing is migrated and no stored value is changed; an older version applies its old fall-backs to
+    the same rows.
 - **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
   saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
   Otherwise the server still starts, logs an error, and refuses every request that depends on the proxy: captured

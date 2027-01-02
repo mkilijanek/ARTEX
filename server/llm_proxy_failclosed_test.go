@@ -39,7 +39,7 @@ func TestUnusableProfileProxyNeverFallsBackToAnotherProvider(t *testing.T) {
 		if _, err := s.m.pg.Exec(`UPDATE agents SET llm_profile_id=$1 WHERE key='worker'`, pid); err != nil {
 			t.Fatal(err)
 		}
-		_, cfg, ok := s.agentBindingProvider("worker")
+		_, cfg, ok, _ := s.agentBindingProvider("worker")
 		if !ok || cfg.Model != "bound-m" || cfg.Proxy != stored {
 			t.Errorf("%q: the bound role is not on its own profile: ok=%v model=%q", stored, ok, cfg.Model)
 		} else if _, _, err := agent.TestConnection(context.Background(), cfg); err == nil {

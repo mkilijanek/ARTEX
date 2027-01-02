@@ -330,9 +330,9 @@ func (s *Server) asmPromptBody(sched *db.ASMSchedule, limits asm.Limits, windowE
 
 // asmChatDrive is the real driver: one turn of the chat agent on the run's conversation.
 func (s *Server) asmChatDrive(ctx context.Context, c *db.Conversation, msg string, maxTurns int, maxDuration time.Duration, emit func(db.Activity)) (string, error) {
-	ca := s.resolveChatAgent(c)
-	if ca == nil {
-		return "", errASMNoLLM{s.chatUnavailableReason()}
+	ca, err := s.chatAgentFor(c)
+	if err != nil {
+		return "", errASMNoLLM{err.Error()}
 	}
 	return ca.Chat(ctx, c.AgentKey, s.convBusyKey(c.ID), msg, maxTurns, maxDuration, false, emit)
 }

@@ -241,27 +241,52 @@ func (e *detectionEngine) finishFailed(id int64, code string) {
 }
 
 // defaultProfile resolves the model profile: the setting detection_llm_profile_id, then the task's profile, then
-// the active profile.
+// the active profile. The first one that is selected decides: when it cannot be used, or a read fails, the run fails
+// and no later source is tried (#1024).
 func (e *detectionEngine) defaultProfile(taskID *int64) (int64, error) {
-	usable := func(id int64) bool { _, _, ok := e.providerFor(id); return ok }
-	if v, ok, _ := e.pg.GetSetting("detection_llm_profile_id"); ok {
-		if id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && id > 0 && usable(id) {
-			return id, nil
+	selected := func(id int64) (int64, error) {
+		if _, _, ok := e.providerFor(id); !ok {
+			return 0, failure("no_profile")
+		}
+		return id, nil
+	}
+	v, ok, err := e.pg.GetSetting("detection_llm_profile_id")
+	if err != nil {
+		return 0, failure("no_profile")
+	}
+	// Unset, empty or 0 mean "not chosen"; anything else that is not a profile id is a broken choice, not a free one.
+	if v = strings.TrimSpace(v); ok && v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || id < 0 {
+			log.Printf("[detection] the stored detection_llm_profile_id is not a profile id; no other profile is used")
+			return 0, failure("no_profile")
+		}
+		if id > 0 {
+			return selected(id)
 		}
 	}
 	if taskID != nil {
-		if t, err := e.pg.GetTask(*taskID); err == nil && t != nil {
-			for _, p := range []*int64{t.ActiveLLMProfileID, t.LLMProfileID} {
-				if p != nil && usable(*p) {
-					return *p, nil
-				}
+		t, err := e.pg.GetTask(*taskID)
+		if err != nil {
+			return 0, failure("no_profile")
+		}
+		if t != nil {
+			if t.ActiveLLMProfileID != nil {
+				return selected(*t.ActiveLLMProfileID)
+			}
+			if len(t.LLMProfileIDs) > 0 { // the task's chain is exhausted
+				return 0, failure("no_profile")
+			}
+			if t.LLMProfileID != nil {
+				return selected(*t.LLMProfileID)
 			}
 		}
 	}
-	if p, err := e.pg.ActiveProfile(); err == nil && p != nil && usable(p.ID) {
-		return p.ID, nil
+	p, err := e.pg.ActiveProfile()
+	if err != nil || p == nil {
+		return 0, failure("no_profile")
 	}
-	return 0, failure("no_profile")
+	return selected(p.ID)
 }
 
 // ---- one run --------------------------------------------------------------------------------------------------

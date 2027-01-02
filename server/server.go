@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/mkilijanek/artex/diskguard"
 	"io"
+	"iter"
 	"log"
 	"net"
 	"net/http"
@@ -93,6 +94,9 @@ type Server struct {
 	// llmLoadError says why start-up installed no provider; cleared by applyLLM. Guarded by cfgMu.
 	llmLoadError string
 	llmProf      string // active LLM profile name (for llmrec tagging)
+	// applyMu serializes "read the configuration, install the engine", so that a slow rebuild cannot install a
+	// provider over a newer decision to stop the engine (#1024).
+	applyMu sync.Mutex
 
 	// chatBusy guards the per-task main-agent run: the chat handler launches the
 	// agent on the server's background ctx (not the request ctx) and returns
@@ -356,28 +360,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	// Stage files of the run-files ZIP that a killed process left behind (#603); before any request is served.
 	s.sweepASMZipStageAtStart()
-	// precedence: persisted DB config > env. The profile is read once: a failed read is not "no
-	// profile", and must not lead to the environment config, which may drop the profile's proxy.
-	if cfg, ok, err := s.readActiveLLMConfig(); err != nil {
-		log.Printf("[engine] reading the active LLM profile failed — engine idle: %v", err)
-		s.cfgMu.Lock()
-		s.llmLoadError = llmLoadFailed
-		s.cfgMu.Unlock()
-	} else if ok {
-		if err := s.applyLLM(cfg); err != nil {
-			log.Printf("[engine] saved LLM config init failed — engine idle: %v", err)
-		} else {
-			log.Printf("[engine] LLM configured from DB: %s / %s", cfg.Provider(), cfg.Model)
-		}
-	} else if cfg, ok := s.envLLM, s.envLLMOK; ok {
-		if err := s.applyLLM(cfg); err != nil {
-			log.Printf("[engine] env provider init failed — engine idle: %v", err)
-		} else {
-			log.Printf("[engine] LLM configured from env: %s / %s", cfg.Provider(), cfg.Model)
-		}
-	} else {
-		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
-	}
+	// precedence: persisted active profile > env (no active profile only).
+	s.reapplyActiveProfile()
 	// Fill the tool cache for any enabled MCP that has none yet (notably the
 	// seeded browser MCP on first run). Async so it never blocks startup.
 	s.startWG.Add(2)
@@ -455,21 +439,26 @@ func (s *Server) agentRunSeconds(key string) int {
 	return a.RunSecs
 }
 
-// llmLoadFailed is what GET /api/llm reports after a failed start-up read of the active profile.
-const llmLoadFailed = "the active LLM profile could not be read at start-up: no LLM provider is running until a profile is saved or activated, or the server is restarted"
+// What GET /api/llm reports (load_error) when the active profile cannot be used and no engine runs.
+const (
+	llmLoadFailed = "the active LLM profile could not be read: no LLM provider is running until a profile is saved or activated, or the server is restarted"
+	llmNoKey      = "the active LLM profile has no API key: no LLM provider is running until a key is entered or another profile is activated"
+	llmInitFailed = "the active LLM profile could not be initialised: no LLM provider is running until it is corrected or another profile is activated"
+)
 
-// loadLLMConfig reads the active LLM profile from PG (llm_profiles).
-func (s *Server) loadLLMConfig() (agent.Config, bool) {
-	cfg, ok, _ := s.readActiveLLMConfig()
-	return cfg, ok
-}
+// Why a stored profile cannot be used. None of them is "nothing selected": no caller may take another profile or the
+// environment config instead (#1024). The texts carry no database detail, so they can be shown to the user.
+var (
+	errLLMProfileUnread  = errors.New("it could not be read")
+	errLLMProfileMissing = errors.New("it does not exist")
+	errLLMProfileNoKey   = errors.New("it has no API key")
+)
 
-// readActiveLLMConfig is loadLLMConfig with the read error, which is not the same as no profile.
-func (s *Server) readActiveLLMConfig() (agent.Config, bool, error) {
-	p, err := s.m.pg.ActiveProfile()
-	if err != nil || p == nil {
-		return agent.Config{}, false, err
-	}
+// llmKeyMissing reports whether cfg cannot authenticate. Ollama profiles run keyless (local server).
+func llmKeyMissing(cfg agent.Config) bool { return cfg.APIKey == "" && cfg.NeedsAPIKey() }
+
+// profileConfig builds the agent.Config of a stored profile.
+func (s *Server) profileConfig(p *db.LLMProfile) agent.Config {
 	cfg := agent.ConfigFromEndpoint(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy, p.EndpointMode)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
@@ -480,9 +469,19 @@ func (s *Server) readActiveLLMConfig() (agent.Config, bool, error) {
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.UserAgent = p.UserAgent
 	s.applyProfileRetry(&cfg, p)
-	// Ollama profiles run keyless (local server); the other formats need a key.
-	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
-		return cfg, false, nil
+	return cfg
+}
+
+// readActiveLLMConfig reads the active LLM profile from PG. ok=false with a nil error means there is none; a profile
+// without a key returns its config together with errLLMProfileNoKey.
+func (s *Server) readActiveLLMConfig() (agent.Config, bool, error) {
+	p, err := s.m.pg.ActiveProfile()
+	if err != nil || p == nil {
+		return agent.Config{}, false, err
+	}
+	cfg := s.profileConfig(p)
+	if llmKeyMissing(cfg) {
+		return cfg, false, errLLMProfileNoKey
 	}
 	s.cfgMu.Lock()
 	s.llmProf = p.Name
@@ -543,19 +542,76 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	return s.m.pg.SetActiveProfile(newID)
 }
 
-// reapplyActiveProfile hot-reloads the engine from the active DB profile so that
-// saving or activating a profile takes effect without a restart. Best-effort:
-// logs on failure and leaves the running engine untouched.
+// reapplyActiveProfile installs the engine the stored configuration selects, at start-up and after a change. An active
+// profile that cannot be used stops the engine: neither the environment config nor the previous provider stands in for
+// it. The environment config serves only while there is no active profile.
 func (s *Server) reapplyActiveProfile() {
-	cfg, ok := s.loadLLMConfig()
-	if !ok {
-		return
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	_ = s.reapplyActiveProfileLocked()
+}
+
+// reapplyActiveProfileLocked is reapplyActiveProfile for callers that hold applyMu. The error says why the stored
+// selection could not be installed; the engine is then stopped and load_error set.
+func (s *Server) reapplyActiveProfileLocked() error {
+	cfg, ok, err := s.readActiveLLMConfig()
+	switch {
+	case errors.Is(err, errLLMProfileNoKey): // applyLLM stops the engine, unless the failover pool takes over
+		err = s.applyLLM(cfg)
+		if err != nil {
+			log.Printf("[engine] the active LLM profile cannot be used — engine idle: %v", err)
+			if !errors.Is(err, errLLMProfileNoKey) {
+				s.stopLLM(llmInitFailed)
+			}
+		}
+		return err
+	case err != nil:
+		log.Printf("[engine] reading the active LLM profile failed — engine idle: %v", err)
+		s.stopLLM(llmLoadFailed)
+		return errLLMProfileUnread
+	case ok:
+		if err := s.applyLLM(cfg); err != nil {
+			log.Printf("[engine] saved LLM config init failed — engine idle: %v", err)
+			s.stopLLM(llmInitFailed)
+			return err
+		}
+		log.Printf("[engine] LLM configured from DB: %s / %s", cfg.Provider(), cfg.Model)
+	default: // no active profile: the environment config, else nothing; never what ran before
+		if !s.envLLMOK {
+			s.stopLLM("")
+			log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
+			return nil
+		}
+		if err := s.applyLLM(s.envLLM); err != nil {
+			log.Printf("[engine] env provider init failed — engine idle: %v", err)
+			s.stopLLM(llmInitFailed)
+			return err
+		}
+		log.Printf("[engine] LLM configured from env: %s / %s", s.envLLM.Provider(), s.envLLM.Model)
 	}
-	if err := s.applyLLM(cfg); err != nil {
-		log.Printf("[engine] reapply active profile failed: %v", err)
-		return
-	}
-	log.Printf("[engine] LLM reapplied from active profile: %s / %s", cfg.Provider(), cfg.Model)
+	return nil
+}
+
+// stopLLM removes the global provider and records why.
+func (s *Server) stopLLM(reason string) {
+	s.cfgMu.Lock()
+	s.chatAgent, s.llmProv, s.llmDirect = nil, nil, nil
+	s.llmCfg, s.llmOn, s.llmProf = agent.Config{}, false, ""
+	s.llmLoadError = reason
+	s.cfgMu.Unlock()
+	s.invalidateTaskAgents()
+}
+
+// refusingProvider stands at the head of a failover chain for a profile that cannot be used. It never dials: every
+// call fails, and the pool the operator enabled moves on to its next member.
+type refusingProvider struct{ err error }
+
+func (p refusingProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) { yield(llm.StreamEvent{}, p.err) }
+}
+
+func (p refusingProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "", llm.Usage{}, p.err
 }
 
 // webSearchFor gates the global web-search opts (backend/key) by an agent's own
@@ -584,13 +640,30 @@ func maxTokensResolver(cfg agent.Config) func() int {
 
 // applyLLM (re)builds the planner/worker/main-agent from cfg and installs them on
 // the running engine as the GLOBAL active pair. Safe to call at runtime (UI configures LLM).
+// A cfg without a key is never built into a provider: the engine stops, or the enabled failover pool serves from its
+// other members. Callers hold applyMu.
 func (s *Server) applyLLM(cfg agent.Config) error {
-	var prov llm.Provider
+	var prov, direct llm.Provider
+	keyless := llmKeyMissing(cfg)
+	if keyless {
+		direct = refusingProvider{errors.New("the active LLM profile has no API key")}
+		if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
+			if pool := s.poolChain(active.ID, direct, cfg); pool != nil {
+				prov = pool
+			}
+		}
+		if prov == nil {
+			s.stopLLM(llmNoKey)
+			return errLLMProfileNoKey
+		}
+	}
 	// A persisted active profile must use the same cached provider as task chains
 	// and Agent bindings, otherwise each path owns a separate rate limiter.
-	if active, _ := s.m.pg.ActiveProfile(); active != nil {
-		if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg == cfg {
-			prov, _, _ = s.providerForProfile(active.ID)
+	if prov == nil {
+		if active, _ := s.m.pg.ActiveProfile(); active != nil {
+			if activeCfg, _, err := s.loadProfileConfig(active.ID); err == nil && activeCfg == cfg {
+				prov, _, _ = s.providerForProfile(active.ID)
+			}
 		}
 	}
 	if prov == nil {
@@ -606,13 +679,16 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).ForProvider(cfg.Provider())
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
+	if direct == nil {
+		direct = prov
+	}
 	s.cfgMu.Lock()
-	s.llmDirect = prov
+	s.llmDirect = direct
 	s.cfgMu.Unlock()
 	// LLM failover pool (default off): wraps the active profile in a failover chain and switches to the next one automatically when the current is unavailable.
 	// It only affects this "global active profile" path — agent-bound / task-pinned ones go through providerForProfile,
 	// still owning that profile exclusively by default (see poolForBinding). When off or with no alternatives, the original provider is returned and behavior is unchanged.
-	if act, err := s.m.pg.ActiveProfile(); err == nil && act != nil {
+	if act, err := s.m.pg.ActiveProfile(); !keyless && err == nil && act != nil {
 		prov = s.poolForActive(act.ID, prov, cfg)
 	}
 	// No global planner/worker pair: every task runs on its own task-routed pair
@@ -649,64 +725,96 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	return nil
 }
 
-// loadProfileConfig builds an agent.Config from a specific profile id (with its key).
-// ok=false when the profile is missing or unusable (no api key for the key-requiring
-// formats).
-func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
+// loadProfileConfig builds an agent.Config from a specific profile id (with its key). The error is
+// errLLMProfileUnread, errLLMProfileMissing or errLLMProfileNoKey.
+func (s *Server) loadProfileConfig(id int64) (agent.Config, *db.LLMProfile, error) {
 	p, err := s.m.pg.ProfileByID(id)
-	if err != nil || p == nil {
-		return agent.Config{}, false
+	if err != nil {
+		log.Printf("[engine] reading LLM profile %d failed: %v", id, err)
+		return agent.Config{}, nil, errLLMProfileUnread
 	}
-	cfg := agent.ConfigFromEndpoint(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy, p.EndpointMode)
-	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
-	cfg.ContextWindowK = p.ContextWindowK
-	cfg.ThinkingType = p.ThinkingType
-	cfg.ReasoningEffort = p.ReasoningEffort
-	cfg.Stream = p.Streaming
-	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
-	cfg.SessionHeaderKey = p.SessionHeaderKey
-	cfg.UserAgent = p.UserAgent
-	s.applyProfileRetry(&cfg, p)
-	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
-		return cfg, false
+	if p == nil {
+		return agent.Config{}, nil, errLLMProfileMissing
 	}
-	return cfg, true
+	cfg := s.profileConfig(p)
+	if llmKeyMissing(cfg) {
+		return cfg, p, errLLMProfileNoKey
+	}
+	return cfg, p, nil
 }
 
 // effectiveProfileForAgent resolves the LLM profile id an agent should run on, by
 // precedence: agent binding (agents.llm_profile_id) → pin (task/conversation) → nil
-// (caller falls back to the global active profile). A binding to a deleted profile
-// can't happen (FK ON DELETE SET NULL); an otherwise-invalid one is dropped downstream
-// by loadProfileConfig, letting the caller fall back.
-func (s *Server) effectiveProfileForAgent(agentKey string, pinID *int64) *int64 {
+// (the global active profile). A binding to a deleted profile can't happen (FK ON
+// DELETE SET NULL). A failed read is an error: the binding is unknown, so nothing
+// else may be chosen. A non-nil id is a selection that callers never replace.
+func (s *Server) effectiveProfileForAgent(agentKey string, pinID *int64) (*int64, error) {
 	if s.m.pg != nil && agentKey != "" {
-		if a, _ := s.m.pg.GetAgentByKey(agentKey); a != nil && a.LLMProfileID != nil {
-			return a.LLMProfileID
+		a, err := s.m.pg.GetAgentByKey(agentKey)
+		if err != nil {
+			log.Printf("[engine] reading the LLM binding of agent %q failed: %v", agentKey, err)
+			return nil, errors.New("the agent's LLM profile binding could not be read")
+		}
+		if a != nil && a.LLMProfileID != nil {
+			return a.LLMProfileID, nil
 		}
 	}
-	return pinID
+	return pinID, nil
 }
 
-// resolveChatAgent picks the ChatAgent for one conversation: the agent's own
-// binding or this conversation's chosen profile first, the global active config
-// only as a fallback. Both the send precheck and the background runner MUST use
-// this — resolving differently in the two paths is how a conversation that had
-// picked a valid profile still got rejected with "LLM not configured" when no global
-// config was active.
-func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
-	ca := s.chatAgentRef()
-	if eff := s.effectiveProfileForAgent(c.AgentKey, c.LLMProfileID); eff != nil {
-		if pa := s.chatAgentForProfile(*eff); pa != nil {
-			ca = pa
+// selectedProvider is the provider of an explicitly selected profile (bound or pinned). It is exclusive unless
+// llm_pool_bind_fallback is on, and a profile that cannot be used is an error, never another profile. With the
+// fall-back on, a profile without a key heads the chain as a member that refuses every call.
+func (s *Server) selectedProvider(id int64) (llm.Provider, agent.Config, error) {
+	if prov, cfg, ok := s.providerForProfile(id); ok {
+		return s.poolForBinding(id, prov, cfg), cfg, nil
+	}
+	cfg, _, err := s.loadProfileConfig(id)
+	if errors.Is(err, errLLMProfileNoKey) && s.m.LLMPoolEnabled() && s.m.LLMPoolBindFallback() {
+		if pool := s.poolChain(id, refusingProvider{errors.New("the selected LLM profile has no API key")}, cfg); pool != nil {
+			return pool, cfg, nil
 		}
 	}
+	if err == nil {
+		err = errors.New("its provider could not be built")
+	}
+	return nil, agent.Config{}, fmt.Errorf("the selected LLM profile #%d cannot be used (%w); no other profile is used instead", id, err)
+}
+
+// chatAgentFor picks the ChatAgent for one conversation: the agent's own binding or this conversation's chosen
+// profile, else the global active config. The error says why there is none. The send precheck and the background
+// runner MUST both use this — resolving differently in the two paths is how a conversation that had picked a valid
+// profile still got rejected with "LLM not configured" when no global config was active.
+func (s *Server) chatAgentFor(c *db.Conversation) (*agent.ChatAgent, error) {
+	eff, err := s.effectiveProfileForAgent(c.AgentKey, c.LLMProfileID)
+	if err != nil {
+		return nil, err
+	}
+	if eff != nil {
+		return s.chatAgentForProfile(*eff)
+	}
+	if ca := s.chatAgentRef(); ca != nil {
+		return ca, nil
+	}
+	return nil, errors.New(s.chatUnavailableReason())
+}
+
+// resolveChatAgent is chatAgentFor for callers that only ask whether there is one.
+func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
+	ca, _ := s.chatAgentFor(c)
 	return ca
 }
 
-// chatUnavailableReason explains why no ChatAgent could be resolved, so the user
+// chatUnavailableReason explains why there is no global ChatAgent, so the user
 // knows whether to add a config, activate one, or pick one for this conversation
 // — rather than a flat "not configured" that hides which of those it is.
 func (s *Server) chatUnavailableReason() string {
+	s.cfgMu.Lock()
+	loadError := s.llmLoadError
+	s.cfgMu.Unlock()
+	if loadError != "" {
+		return loadError
+	}
 	if s.m.pg != nil {
 		if profiles, err := s.m.pg.ListProfiles(); err == nil && len(profiles) == 0 {
 			return "No LLM configured yet: go to System → LLM Profiles to add one"
@@ -720,7 +828,7 @@ func (s *Server) chatUnavailableReason() string {
 
 // providerForProfile returns a cached provider+cfg for a profile id, so every agent
 // bound/pinned to the same profile shares one provider instance (one rate limiter).
-// ok=false when the profile is missing/invalid → caller falls back to the global pair.
+// ok=false when the profile is missing/invalid; an explicitly selected profile then has no provider at all.
 func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool) {
 	s.provCacheMu.Lock()
 	if e := s.provByProfile[id]; e != nil {
@@ -729,8 +837,8 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	generation := s.provCacheGen
 	s.provCacheMu.Unlock()
-	cfg, ok := s.loadProfileConfig(id)
-	if !ok {
+	cfg, p, err := s.loadProfileConfig(id)
+	if err != nil {
 		return nil, agent.Config{}, false
 	}
 	prov, err := cfg.NewProvider()
@@ -739,10 +847,8 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		return nil, agent.Config{}, false
 	}
 	// Wrap with recorder, tagged with this profile's name.
-	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).ForProvider(cfg.Provider())
-		prov = bindSideProvider(prov, cfg, id, p.Name)
-	}
+	prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).ForProvider(cfg.Provider())
+	prov = bindSideProvider(prov, cfg, id, p.Name)
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen {
 		s.provCacheMu.Unlock()
@@ -759,20 +865,20 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 }
 
 // chatAgentForProfile returns a ChatAgent built from a specific LLM profile, cached
-// per profile id. Returns nil if the profile is missing or has no API key.
-func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
+// per profile id. The error says why the profile cannot be used.
+func (s *Server) chatAgentForProfile(id int64) (*agent.ChatAgent, error) {
 	s.profMu.Lock()
 	cached := s.profChatAgents[id]
 	s.profMu.Unlock()
 	if cached != nil {
-		return cached
+		return cached, nil
 	}
-	prov, cfg, ok := s.providerForProfile(id)
-	if !ok {
-		return nil
+	prov, cfg, err := s.selectedProvider(id)
+	if err != nil {
+		return nil, err
 	}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
-	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+	ca := agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
@@ -786,7 +892,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 		s.profChatAgents[id] = ca
 	}
 	s.profMu.Unlock()
-	return ca
+	return ca, nil
 }
 
 // invalidateProfileAgents drops the per-profile ChatAgent + provider caches so a profile
@@ -1580,17 +1686,23 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "provider init failed: "+s.scrubProxyError(err.Error(), proxy))
 		return
 	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	if err := s.saveLLMConfig(cfg); err != nil {
+		// The profile may have been written before the failure: the engine follows what is stored.
+		s.invalidateProfileAgents()
+		_ = s.reapplyActiveProfileLocked()
 		writeErr(w, 500, "persist provider failed: "+err.Error())
 		return
 	}
 	s.invalidateProfileAgents()
-	if _, ok := s.loadLLMConfig(); !ok {
-		writeErr(w, 500, "saved provider is unavailable")
-		return
-	}
-	if err := s.applyLLM(cfg); err != nil {
-		writeErr(w, 400, "provider init failed: "+s.scrubProxyError(err.Error(), proxy))
+	// Install what was stored, not what was sent; on failure the previous engine is stopped, never kept.
+	if err := s.reapplyActiveProfileLocked(); err != nil {
+		code := 400
+		if errors.Is(err, errLLMProfileUnread) || errors.Is(err, errLLMProfileNoKey) {
+			code = 500
+		}
+		writeErr(w, code, "provider init failed: "+s.scrubProxyError(err.Error(), proxy))
 		return
 	}
 	log.Printf("[engine] LLM configured via UI: %s / %s", cfg.Provider(), cfg.Model)
@@ -1624,9 +1736,13 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// form left empty from the row first; explicit form values still win.
 	var stored *db.LLMProfile
 	if req.ProfileID != nil {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			stored = p
+		// Without the row the request would leave without that profile's proxy: refuse (#1024).
+		p, err := s.m.pg.ProfileByID(*req.ProfileID)
+		if err != nil || p == nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "the selected LLM profile could not be read; nothing was sent"})
+			return
 		}
+		stored = p
 	}
 	if stored != nil {
 		if strings.TrimSpace(req.Provider) == "" {
@@ -1931,7 +2047,7 @@ func (s *Server) validateTaskProfileIDs(ids []int64) error {
 			return fmt.Errorf("invalid or duplicate LLM profile id")
 		}
 		seen[id] = true
-		if _, ok := s.loadProfileConfig(id); !ok {
+		if _, _, err := s.loadProfileConfig(id); err != nil {
 			return fmt.Errorf("LLM profile #%d not found or not usable (no API key for the key-requiring formats)", id)
 		}
 	}
@@ -4215,7 +4331,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Deferred: a request refused on a later field still applies what it has already saved to the running engine.
 	changed := false
+	apply := func() {
+		// rebuild agents so the new proxy/tools/prompt/web-search and failover pool take hold. The settings are
+		// saved; an engine that cannot be built stops and says why in load_error.
+		if changed {
+			changed = false
+			s.reapplyActiveProfile()
+		}
+	}
+	defer apply()
 	if req.LLMPoolEnabled != nil {
 		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
 			writeErr(w, 500, err.Error())
@@ -4294,18 +4420,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = true
 	}
-	if changed {
-		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
-		s.cfgMu.Lock()
-		cfg, on := s.llmCfg, s.llmOn
-		s.cfgMu.Unlock()
-		if on {
-			if err := s.applyLLM(cfg); err != nil {
-				writeErr(w, 500, err.Error())
-				return
-			}
-		}
-	}
+	apply()
 	writeJSON(w, 200, s.settingsPayload())
 }
 

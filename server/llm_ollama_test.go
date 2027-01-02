@@ -135,7 +135,7 @@ func TestOllamaKeylessProfileLifecycle(t *testing.T) {
 		t.Fatalf("ProfileByID: %v %v", stored, err)
 	}
 
-	if _, ok := s.loadProfileConfig(pid); !ok {
+	if _, _, err := s.loadProfileConfig(pid); err != nil {
 		t.Fatal("keyless ollama profile must load")
 	}
 	if err := s.validateTaskProfileIDs([]int64{pid}); err != nil {

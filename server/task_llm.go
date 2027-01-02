@@ -171,8 +171,8 @@ type taskLLMStreamHooks struct {
 // current resolves the provider this role runs on, by precedence:
 // Agent binding → task LLM profile chain → global/environment configuration.
 // Binding wins over the task chain: a role explicitly assigned a model keeps running
-// on that model; only when the binding is missing or fails to build does it fall back
-// to the task chain, and to the global configuration when the chain is empty.
+// on that model, and fails when it cannot be used. Only without a binding does the
+// role take the task chain, and the global configuration when the chain is empty.
 // The returned profile id is non-zero only on the task-chain path — streamTaskLLM uses it to decide whether a quota error should advance the task's failover state (binding/global paths leave the chain state untouched, preserving existing semantics).
 func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	return r.currentFor(context.Background())
@@ -197,7 +197,9 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
-	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if prov, cfg, bound, err := r.s.agentBindingProvider(r.agentKey); err != nil {
+		return sel, fmt.Errorf("agent %q: %w", r.agentKey, err)
+	} else if bound {
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
 	}
@@ -243,7 +245,9 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	if err != nil || pt == nil {
 		return agent.Config{}, false
 	}
-	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if _, cfg, bound, err := r.s.agentBindingProvider(r.agentKey); err != nil {
+		return agent.Config{}, false
+	} else if bound {
 		return cfg, true
 	}
 	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
@@ -638,7 +642,9 @@ func isRetryableStreamError(err error) bool {
 // CompactionWindow mirrors current()'s precedence so the context window always
 // matches the provider the role will actually stream on.
 func (r *taskLLMRuntime) CompactionWindow() int {
-	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if _, cfg, bound, err := r.s.agentBindingProvider(r.agentKey); err != nil {
+		return (agent.Config{}).CompactionWindow()
+	} else if bound {
 		return cfg.CompactionWindow()
 	}
 	taskNum, err := parseTaskID(r.taskID)
@@ -657,7 +663,7 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 	}
 	minimum := 0
 	for _, entry := range chain {
-		if cfg, ok := r.s.loadProfileConfig(entry.ProfileID); ok {
+		if cfg, _, err := r.s.loadProfileConfig(entry.ProfileID); err == nil {
 			window := cfg.CompactionWindow()
 			if minimum == 0 || window < minimum {
 				minimum = window
@@ -671,20 +677,19 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 }
 
 // agentBindingProvider resolves the profile a role is explicitly bound to
-// (agents.llm_profile_id) — the highest-precedence level for task agents. ok=false
-// when the role has no binding or the bound profile no longer builds, so callers
-// fall through to the task chain. A bound profile stays exclusive unless
-// llm_pool_bind_fallback is on, which is what poolForBinding encodes.
-func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Config, bool) {
-	id := s.effectiveProfileForAgent(agentKey, nil)
-	if id == nil {
-		return nil, agent.Config{}, false
+// (agents.llm_profile_id) — the highest-precedence level for task agents. bound=false
+// with a nil error means no binding. An error means the role has no provider: callers
+// must not fall through to the task chain or the global configuration (#1024).
+func (s *Server) agentBindingProvider(agentKey string) (prov llm.Provider, cfg agent.Config, bound bool, err error) {
+	id, err := s.effectiveProfileForAgent(agentKey, nil)
+	if err != nil || id == nil {
+		return nil, agent.Config{}, false, err
 	}
-	prov, cfg, ok := s.providerForProfile(*id)
-	if !ok {
-		return nil, agent.Config{}, false
+	prov, cfg, err = s.selectedProvider(*id)
+	if err != nil {
+		return nil, agent.Config{}, false, err
 	}
-	return s.poolForBinding(*id, prov, cfg), cfg, true
+	return prov, cfg, true, nil
 }
 
 // globalProvider returns the process-wide provider (persisted active profile or
@@ -699,6 +704,14 @@ func (s *Server) globalProvider() (llm.Provider, agent.Config, bool) {
 	return s.llmProv, s.llmCfg, true
 }
 
+// globalHeadRefuses reports that the global profile has no key, so the failover pool serves in its place.
+func (s *Server) globalHeadRefuses() bool {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	_, refuses := s.llmDirect.(refusingProvider)
+	return refuses
+}
+
 // taskRuntimeAvailable reports whether every listed role can resolve a provider
 // under the runtime precedence in current(): the role's own binding first, then
 // the task chain, then global. An exhausted chain is a hard stop for unbound
@@ -708,6 +721,7 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 		return false
 	}
 	state := t.llmStateSnapshot()
+	// A provider that refuses every request (unusable proxy, no key) does not make a task runnable.
 	unboundReady := false
 	if len(state.ProfileIDs) > 0 {
 		if state.ActiveID != nil {
@@ -716,12 +730,16 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 		}
 	} else {
 		_, cfg, ok := s.globalProvider()
-		unboundReady = ok && llmProxyUsable(cfg.Proxy)
+		unboundReady = ok && llmProxyUsable(cfg.Proxy) && !s.globalHeadRefuses()
 	}
 	for _, key := range agentKeys {
-		if _, cfg, ok := s.agentBindingProvider(key); ok {
+		_, cfg, bound, err := s.agentBindingProvider(key)
+		if err != nil {
+			return false
+		}
+		if bound {
 			// A bound role stays on its profile, so it cannot borrow the unbound readiness.
-			if !llmProxyUsable(cfg.Proxy) {
+			if !llmProxyUsable(cfg.Proxy) || llmKeyMissing(cfg) {
 				return false
 			}
 			continue

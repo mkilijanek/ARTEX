@@ -368,7 +368,15 @@ type JudgeConfig struct {
 	FailAction        string `json:"fail_action"` // allow|ask|deny
 	AskTimeoutSeconds int    `json:"ask_timeout_seconds"`
 	AskTimeoutAction  string `json:"ask_timeout_action"` // allow|deny
+	// ProfileUnreadable tells API clients the same: the stored selection is not shown by ProfileID.
+	ProfileUnreadable bool `json:"profile_unreadable,omitempty"`
+	// profileErr says why the stored profile selection could not be read; ProfileID 0 then does not mean "active".
+	profileErr error
 }
+
+// ErrJudgeProfileUnusable is what a reviewer returns, wrapped, for a selected judge profile it cannot use. No model
+// was asked, and the failure policy must not allow the call.
+var ErrJudgeProfileUnusable = errors.New("the selected judge profile cannot be used")
 
 // judgeConfig reads the judge configuration from settings, applying defaults for
 // missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
@@ -376,12 +384,13 @@ type JudgeConfig struct {
 func (i *Interceptor) judgeConfig() JudgeConfig {
 	c := JudgeConfig{
 		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
-		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
 		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
 		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
 		AskTimeoutSeconds: i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
 		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 	}
+	c.ProfileID, c.profileErr = i.judgeProfileID()
+	c.ProfileUnreadable = c.profileErr != nil
 	// Prompt: stored value if non-empty, else the built-in template.
 	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
 		c.Prompt = v
@@ -395,6 +404,22 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
 	}
 	return c
+}
+
+// judgeProfileID reads the selected judge profile; 0 with no error means none is selected (follow the active one).
+func (i *Interceptor) judgeProfileID() (int64, error) {
+	v, ok, err := i.db.GetSetting(settingJudgeProfileID)
+	if err != nil {
+		return 0, err
+	}
+	if v = strings.TrimSpace(v); !ok || v == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || id < 0 {
+		return 0, fmt.Errorf("the stored %s is not a profile id", settingJudgeProfileID)
+	}
+	return id, nil
 }
 
 func (i *Interceptor) getSettingInt(key string, def int) int {
@@ -430,11 +455,16 @@ func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
 // SetJudgeConfig persists the judge configuration. An empty Prompt clears the
 // override (the built-in template is used again).
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
+	// An untouched form of an unreadable selection sends 0 with ProfileUnreadable: the selection stays as it is and
+	// the other fields are saved. Without that flag 0 is the choice to follow the active profile.
+	keepProfile := c.ProfileID == 0 && c.ProfileUnreadable
 	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
 		return err
 	}
-	if err := i.db.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
-		return err
+	if !keepProfile {
+		if err := i.db.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
+			return err
+		}
 	}
 	// Store the prompt only when it differs from the built-in template, so version
 	// updates to DefaultJudgePrompt flow through for users who never customized it.
@@ -491,9 +521,22 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 		// Invalid current arguments cannot be reviewed faithfully, regardless of
 		// the configured model-failure strategy. A human must resolve the input.
 		out = Decision{Action: "ask", ModelFallback: true, Message: "review context incomplete, manual confirmation required: " + contextErr.Error()}
+	} else if cfg.profileErr != nil {
+		// No model is asked: another profile must not see the call. The failure policy applies, but never "allow".
+		log.Printf("[intercept] the selected judge profile could not be read, no model is asked: %v", cfg.profileErr)
+		if cfg.FailAction == "allow" {
+			cfg.FailAction = "ask"
+		}
+		err = errors.New("the selected judge profile could not be read")
 	} else {
 		modelInput, _ = json.Marshal(input)
 		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
+		if errors.Is(err, ErrJudgeProfileUnusable) {
+			log.Printf("[intercept] %v, no model is asked", err)
+			if cfg.FailAction == "allow" {
+				cfg.FailAction = "ask"
+			}
+		}
 	}
 	if err != nil {
 		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "model review failed, applying failure policy: " + err.Error()}
