@@ -565,6 +565,74 @@ proxy's handling of target certificates, are unchanged.
     contains it.
   The extension itself captures only the tab's host at Start (with subdomains) and the hosts listed in its popup.
 
+## Security hardening: behaviour changes operators will notice
+
+One bullet per change: what changes, who is affected and what the operator does. Every item names the merged PR it
+depends on; items whose PR is still open are not listed here and will be added when that PR merges.
+
+- The runner and egress-proxy images build with the shared embedded-IPv4 parser *(MERGED #969 `42ff10f6`)*. Both images
+  are built with it, and CI builds both of them on every pull request. *Affects:* installations that use the shipped
+  images; there is no new setting. *Do:* upgrade the panel, runner and egress-proxy images together.
+
+- Notification (webhook) delivery refuses internal addresses in every form, and goes direct *(MERGED #893 `a1161e63`,
+  #932 `d7d39a56`)*. Delivery to private, metadata and IPv4-embedded forms of internal addresses is refused. Delivery
+  does not use the process environment proxy (`HTTP(S)_PROXY`) (owner decision Q-NOTIFY-PROXY, #559). *Affects:*
+  notification webhooks that point inside your own network, which are refused; and a panel that reaches notification
+  services only through an environment proxy, which loses notification delivery. *Do:* point notification webhooks at an
+  address the policy allows, and check before upgrading whether the panel depends on an environment proxy for
+  notifications.
+
+- ASM exclusions also match IPv6-embedded IPv4 forms *(MERGED #956 `67e332e9`)*. An excluded IPv4 address is excluded
+  also when it is written in an IPv6-embedded form. *Affects:* ASM schedules whose exclusions name IPv4 addresses. *Do:*
+  nothing.
+
+- WebFetch checks task scope before DNS resolution *(MERGED #944 `942e01ad`)*. When the sandbox is required, a WebFetch
+  under a task scope is checked against the task's sandbox egress scope before any DNS lookup, so an out-of-scope target
+  is refused without a lookup. *Affects:* task runs under a task scope. *Do:* nothing; if such a call is refused, add
+  the target to the task's scope (breaking change 10).
+
+- Custom backups, installer secrets, supply inputs and the API-recon spider are hardened *(MERGED #877 `5d9dc0c3`, #886
+  `4971e85d`, #878 `1b42046f`)*. The shipped backup and install scripts create their files owner-only (`umask 077`;
+  backup output directory mode 700, backup files mode 600); base images in the Dockerfiles are pinned by digest and
+  Dependabot has a 7-day cooldown; the API-recon spider never sends its `--cookie` session to another origin. *Affects:*
+  operators who wrap the shipped backup or install steps in their own scripts. *Do:* check that your custom backup and
+  install steps still work with this release.
+
+- Mock data is not part of the production frontend build *(MERGED #965 `5f114ad4`)*. The demo dataset (`lib/mock`) is
+  loaded on demand, behind a build-time `NEXT_PUBLIC_MOCK` check set in `web/next.config.mjs`, so the real build does
+  not include it. *Affects:* no one visibly. *Do:* nothing.
+
+- The `artex_token` cookie is no longer an API credential *(MERGED #894 `56303107`, #977 `311dd4aa`)*. API clients must
+  send `Authorization: Bearer`. `?token=` is accepted only on the three event-stream routes `/api/logs/stream`,
+  `/api/exploration/activity/stream` and `/api/side-questions/{id}/events`. *Affects:* scripts, integrations and proxy
+  setups that call the API with the cookie, or with a `?token=` query on any other route. *Do:* move those clients to
+  the bearer header.
+
+- Deepseek web search sends its key only through the LLM profile's own proxy *(MERGED #888 `d5d3ddd2`)*. For deepseek
+  web search, the API key goes only to the profile's own base URL, through the profile's own proxy. An invalid
+  web-search proxy is refused when it is set, with a fixed error message. *Affects:* deepseek web-search profiles; an
+  invalid web-search proxy is refused. *Do:* set the proxy on the LLM profile itself, and correct an invalid web-search
+  proxy in the web-search settings.
+
+- Worker egress: never-list, allow-rule width and global block rules *(MERGED #961 `1fc28d3b`; GHSA-x658, GHSA-2356)*. A
+  never-list (metadata endpoints, link-local, loopback, the sandbox's own networks and other reserved ranges) is always
+  denied, in every embedded IPv4 form. A `cidr`/`ip` task allow rule wider than IPv4 `/16` or IPv6 `/32` is refused by
+  the scope guardrail (`db.ParseScopeLine`) and grants no worker egress. Global block rules, including the built-in
+  `.gov`, `.gov.cn`, `.edu` and `.edu.cn` rules, are enforced by the worker egress proxy. *Affects:* `cidr`/`ip` allow
+  rules wider than those prefixes; worker egress to the blocked names. **A new panel or runner with an old egress-proxy
+  image leaves workers without egress until the proxy image is updated** (#961 PR body, fail-closed). *Do:* narrow such
+  allow rules to prefixes within `/16` (IPv4) or `/32` (IPv6), and update the panel, runner and egress-proxy images
+  together.
+
+- The server process is non-dumpable and seals its startup secrets *(MERGED #973 `c6a890ac`; GHSA-prm8)*. At startup the
+  server sets the process non-dumpable (`PR_SET_DUMPABLE` 0) and keeps its startup secrets out of its own `/proc` files.
+  *Affects:* diagnostics that read the server's own `/proc/self` entries, and anyone relying on a core dump of the
+  server. *Do:* collect that information from outside the process.
+
+- Session tokens must carry the current claims *(MERGED #892 `fa388861`)*. A token older than 7 days or issued in the
+  future is rejected, and the legacy subject-only admin token is refused. *Affects:* every session, and integrations
+  that hold long-lived tokens. *Do:* check that long-lived integration tokens are renewed within the 7-day lifetime.
+
 ## Other fixes in scope
 
 - **Shutdown waits for running work** *(#1023)*. On stop, the server cancels planner and worker runs, goal
