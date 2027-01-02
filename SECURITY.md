@@ -245,7 +245,7 @@ These are not fixed, and the destination checks above do not cover them:
   keeps the refusal. IP literals are still fetched and recorded, and no setting turns the refusal off. Names
   work with capture off: the switch drops the cached agents, and a chat turn or task round
   already running keeps its earlier settings, the refusal and the recording included, until
-  it ends. A proxy in the panel's environment that is the recorder (its port on a loopback
+  it ends. A global or environment proxy that is the recorder's address (its port on a loopback
   or panel address) keeps the refusal with capture off too, because the recorder is then really
   in the path; a name on that port that does not resolve is treated as the recorder and
   refused as well. Shell and browser traffic through the recorder is
