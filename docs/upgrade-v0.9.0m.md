@@ -317,9 +317,13 @@ proxy's handling of target certificates, are unchanged.
   address can be reached through an untrusted network), **rotate the proxy credentials**. This release does not check
   existing installations, and their exposure has not been measured.
 
-### 12. With traffic capture on, WebFetch and the http tool need IP literals or a remote global proxy *(Q-RECORDER-REBIND, #559)*
+### 12. With traffic capture on, WebFetch and the http tool need IP literals or a remote global proxy *(PENDING #1036 at `07b87004`; Q-RECORDER-REBIND, #559)*
 
-Traffic capture is off by default; with it off nothing changes. With it on, the recording proxy resolves a host name
+Traffic capture is off by default. With it off these tools fetch host names as before, with one exception: a proxy in
+the panel's environment that is the recorder's own address (its port on a loopback or panel address) keeps the refusal,
+because the recorder is then really in the path. Switching capture or the global proxy now also rebuilds the cached
+per-profile chat agents, which before stayed on the recorder, and were recorded, after capture was switched off. A chat
+turn or task round already running keeps its earlier settings until it ends. With capture on, the recording proxy resolves a host name
 again after ARTEX checked the destination, so WebFetch and custom http tools with `use_recording_proxy` now refuse a
 host name with `TARGET_RECORDER_NAME` unless the recorder forwards to a global proxy that is away from the panel.
 IP literals are fetched and recorded as before. Shell and browser traffic is not affected.
@@ -330,7 +334,8 @@ IP literals are fetched and recorded as before. Shell and browser traffic is not
 - turn traffic capture off.
 
 There is no setting that lifts the refusal. The proxy's host is examined at start-up and when the capture switch or
-the global proxy is saved: if its name did not resolve at that moment, save the settings again once it does. With
+the global proxy is saved in Settings: if its name did not resolve at that moment, save the capture switch or the global
+proxy again once it does (saving other settings does not examine it). With
 `ARTEX_SANDBOX=required` these tools are refused the loopback recording proxy anyway (#647), IP literals included.
 
 Remaining risk: a global proxy that can route back to the panel host, its LAN or its subnets cannot be detected; a

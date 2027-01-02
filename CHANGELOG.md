@@ -20,7 +20,10 @@ All notable changes to this project are documented in this file. The format is b
   and checks the address it dials against the control-plane list only, not the list above. WebFetch and the custom
   http tool therefore refuse a host name on the recorder path, redirect hops included, with `TARGET_RECORDER_NAME`,
   unless a global proxy is set whose host is verified not to be loopback, unspecified or a panel interface address (an
-  unresolvable one does not count). Use an IP literal, such a global proxy, or turn traffic capture off. IP literals
+  unresolvable one does not count). Use an IP literal, such a global proxy, or turn traffic capture off (an environment proxy of the panel that is the
+  recorder's own address keeps the refusal, as the recorder is then still in the path). A change of the capture switch or
+  the global proxy now rebuilds the cached per-profile chat agents, which before stayed on the recorder, and were
+  recorded, after capture was switched off; a turn already running keeps its earlier settings until it ends. IP literals
   are still fetched and recorded; nothing is recorded less and nothing bypasses the recorder; shell and browser
   traffic is unchanged. No setting turns this off. Not covered: a remote global proxy that can route back to the
   panel's host or subnets, a proxy name that later resolves to a local address, task IP allow rules at the

@@ -242,14 +242,20 @@ These are not fixed, and the destination checks above do not cover them:
   and every redirect hop, in every mode) unless the global proxy is verified to be away from
   the panel: set, usable, and its host not loopback, not unspecified and on no panel
   interface, a name resolving only to such addresses. A proxy name that does not resolve
-  keeps the refusal. IP literals are still fetched and recorded, names work with capture off,
-  and no setting turns the refusal off. Shell and browser traffic through the recorder is
+  keeps the refusal. IP literals are still fetched and recorded, and no setting turns the refusal off. Names
+  work with capture off: the switch drops the cached agents, and a chat turn or task round
+  already running keeps its earlier settings, the refusal and the recording included, until
+  it ends. A proxy in the panel's environment that is the recorder (its port on a loopback
+  or panel address, or a name that does not resolve) keeps the refusal with capture off too,
+  because the recorder is then really in the path. Shell and browser traffic through the recorder is
   not changed. The refusal does not close these:
   - a global proxy elsewhere that can route back to the panel host, its LAN or its subnets
-    (a proxy on the Docker host or beside the panel in its network counts as remote) cannot
-    be detected;
+    (a proxy beside the panel in its network counts as remote; so does one on the Docker host
+    when the panel runs in its own container network, while for a binary or host-network
+    install the host's addresses are the panel's own and keep the refusal) cannot be
+    detected;
   - the proxy's host is examined when the policy is registered (start-up and a change of the
-    capture switch or the global proxy), so a proxy name that later resolves to a local
+    capture switch or the global proxy in the settings), so a proxy name that later resolves to a local
     address, or a panel interface added later, is not seen until then;
   - a task's IP-based allow rules are not applied again at the recorder's dial;
   - a global proxy changed between a tool's check and the recorder's dial applies to that
