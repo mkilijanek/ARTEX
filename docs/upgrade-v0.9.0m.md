@@ -475,7 +475,7 @@ proxy's handling of target certificates, are unchanged.
     replacement (looked for after undoing percent, JSON, HTML and UTF-16 escaping), or when a response cannot be
     decoded (unknown or damaged coding, more than 2 content codings, more than 16 MiB decoded over all layers,
     more than 2 seconds of decoding, UTF-16/32). At most 4 exchanges are decoded and searched at once; one that
-    gets no turn within 2 seconds also keeps only metadata. **Trade-off:** this over-drops on
+    gets no turn within 2 seconds also keeps only metadata. Extension ingests share this limit. **Trade-off:** this over-drops on
     purpose. A short credential or configured header value that is also a common string (`admin`, `1`) empties every
     recorded exchange of the call that contains it; use credentials and header values of 8 characters or more where
     the recorded evidence matters. Transformations other than the ones listed (base64, hashes, ...) are not detected.
@@ -489,6 +489,34 @@ proxy's handling of target certificates, are unchanged.
   - An exchange id that repeats (a restart inside one second) no longer replaces the stored exchange, and full-text
     index rows of deleted exchanges left by earlier versions are removed at the first start (measured: about 45 ms
     per 100k rows).
+- **Browser-extension capture is scoped to a task** *(#842, GHSA-8rf2-rphq-f7j4)*. The extension recorded every
+  request of the captured tab, for any site and including the ARTEX panel's own requests with its token, and
+  `POST /api/traffic/ingest` stored them verbatim, even with traffic capture off. **Action required for extension
+  users:** reload the unpacked extension (1.1.0) and set the task ID in its popup. Extension 1.0.0 gets `400`
+  (no `task_id`). The ingest now:
+  - refuses everything with `409` while traffic capture is off (the extension then stops);
+  - keeps only exchanges whose host is in the task's scope (`task_scope`, by name or CIDR) and never ARTEX's own
+    origin; the rest is counted as `rejected`. A task without scope rows accepts nothing;
+  - replaces `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` values, the values of headers named like
+    credentials, and the caller's own ARTEX token and the task's stored credentials wherever they appear, with
+    `[REDACTED by ARTEX ingest]`;
+  - redacts URLs inside headers (`Referer`, `Location`, `Refresh`, `Link`, ...): userinfo, credential-named query
+    values, and the fragment;
+  - removes password-like fields before anything is stored or indexed (#915): URL userinfo; the value of every
+    query parameter, form field and JSON key whose name is a credential name (the list the chat bridge masking uses:
+    password, passwd, token, secret, api key, authorization, ...), in the URL and in request bodies, and in response
+    bodies that are a form or a JSON document. A **request** body that cannot be redacted with certainty (another
+    content type or none, multipart, binary, cut short by the extension, invalid or ambiguous JSON, a form with `;`
+    separators) is not stored: the exchange keeps its metadata (method, host, path, status, sizes, content type) and
+    the body reads `[body not stored by ARTEX: ...]`. Other **response** bodies (HTML, scripts, plain text) are stored
+    as captured apart from known secret values, so a page that shows another secret is still stored. Rows stored
+    before the upgrade are not rewritten (no migration).
+  - keeps **only safe metadata** of an exchange (method, host, status, sizes, content type, and the path if it holds
+    no secret) when a stored credential shorter than 8 characters occurs in its URL or a body, or when a known secret
+    is still readable after replacement (looked for after undoing percent, JSON, HTML and UTF-16 escaping). This
+    over-drops on purpose: a short credential that is also a common string empties every captured exchange that
+    contains it.
+  The extension itself captures only the tab's host at Start (with subdomains) and the hosts listed in its popup.
 
 ## Other fixes in scope
 
