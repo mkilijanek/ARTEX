@@ -840,7 +840,7 @@ export default function InterceptPage() {
               {form.action === "ask" && (
                 <p className="mt-1 text-muted-foreground text-xs">
                   An ask rule on a command is a safety net, not a security boundary: a command the decoder does not read
-                  runs without the approval prompt. Platform tools that change skills, custom tools or MCP servers always
+                  may run without the approval prompt. Platform tools that change skills, custom tools or MCP servers always
                   require human approval, regardless of these rules.
                 </p>
               )}

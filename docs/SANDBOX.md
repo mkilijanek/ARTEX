@@ -357,25 +357,31 @@ scope entries or allow rules. Porting the approval record is a follow-up.
 
 - **Intercept command rules are a guard against accidents and naive obfuscation, not a security boundary.** The
   deny and ask rules on `Bash`, `shell_*` and `Monitor` commands are matched against the command text and against
-  forms decoded from it (quoting, brace expansion, wrappers, values assigned or derivable in the command itself).
+  forms decoded from it (quoting, brace expansion, wrappers, values assigned or derivable in the command itself,
+  though not every assignment made inside a function body).
   A command whose program or script is only known at run time is refused; one with an argument only known at run
   time is refused when a deny or ask rule names its program (the default; the stricter mode refuses any such
   argument, `intercept.IncompleteArgs`, a build-time switch, not an operator setting). They cannot see what an interpreter or a script file does: `python3
   x.py`, `node -e "..."`, a script written with `Write` and then run, a config file read by the program (`curl -K
   file`) or an action spelled as an option (`find / -delete`) pass unless a rule names them. The boundary is the
   task sandbox (`ARTEX_SANDBOX=required`: the worker container), its egress proxy and the task scope. An `ask`
-  rule shares these limits: a command the decoder does not read runs without the approval prompt. The approval
-  that cannot be bypassed is the platform-tool approval (see [SECURITY.md](../SECURITY.md)).
+  rule shares these limits: a command the decoder does not read may run without the approval prompt. The mandatory
+  approvals are the ones built in code: platform-tool approval, goal approval (`server/goal_approval.go`) and global
+  asset approval (`server/trigger_asset_guard.go`); see [SECURITY.md](../SECURITY.md).
 
   *Contract of the decoder (proposed wording, awaiting the owner, #887).* A command that spells a ruled program or
   pattern literally, or through the decode classes the decoder lists (quoting and escapes, brace expansion, values
-  assigned or derivable in the command, command substitutions including those inside arithmetic and `${...}`
+  assigned or derivable in the command (not every assignment made inside a function body), command substitutions
+  including those inside arithmetic and `${...}`
   operands, here-documents and here-strings, `bash -c`/`eval`/`find -exec`/`xargs`, the wrappers and remote or
   container runners it knows, and what a `shell_send` call types into a line editor), is matched. Anything the
   decoder cannot fully resolve is refused with the rule's own action. The decode cost is strictly bounded (input
   of at most 32 KiB, 32 MiB of charged work, about 500 ms, nesting and value-length caps); a command that reaches a
   bound is refused, never truncated. Everything else is outside the contract and is covered by the sandbox, the
   egress proxy and the task scope.
+
+  *Accepted as a filter-only limitation (owner decision, #1018).* `PS4` with `set -x`: octal escapes in the value
+  are taken as clean, so the decoder does not see the command they spell. The fix is deferred.
 
   *Not covered (unresolved, awaiting the owner).* These run a command that the decoder does not read. They are
   listed so that nobody mistakes them for covered; none of them is accepted as residual risk by this change, and
@@ -385,7 +391,7 @@ scope entries or allow rules. Porting the approval record is a follow-up.
     rebase --exec`, `git bisect run`, `git filter-branch --tree-filter`, `ssh -o ProxyCommand=...`, `rsync -e`,
     `gdb -batch -ex 'shell cmd'`, `tmux new|run-shell|send-keys`, `screen -dm`, `systemd-run`, `at`, `crontab -`,
     `bwrap`, `numactl`, `cpulimit`, `valgrind`, `perf`, `faketime`, `fd -x`;
-  - text that runs later or elsewhere: `PS4`, `PS0`, `PS1`, `PROMPT_COMMAND`, `BASH_ENV`, `bind -x`;
+  - text that runs later or elsewhere: `PS0`, `PS1`, `PROMPT_COMMAND`, `BASH_ENV`, `bind -x`;
   - an alias defined on an earlier line of a command (`shopt -s expand_aliases`, newline, `alias x=rm`, newline, `x
     ...`); the one-line form is decoded;
   - a command split over several `shell_send` calls (a line typed in pieces, edited by a later call, or recalled
@@ -398,6 +404,9 @@ scope entries or allow rules. Porting the approval record is a follow-up.
     `shell_send`), kill and yank (`Ctrl-U` in one call, `Ctrl-Y` in the next: a `Ctrl-Y` that submits in the same call is
     refused), and `histchars` or `set -o histexpand` set through a path the decoder does not read (`shell_send`
     refuses the spellings it decodes: `histchars`, `set -H`, `set -o history`);
+  - a program run under another path or name: through the dynamic loader (`/lib64/ld-linux-x86-64.so.2 /bin/rm`),
+    as a copy, link or moved binary (`cp /bin/rm zz; ./zz`), or named by a glob (`/bin/r?`);
+  - a value assigned inside a function body that reaches another sink (`f(){ c=rm; }; c=ls; f; bash -c "$c x"`);
   - text a program reads at run time: interpreters, script files written and then run, config files, and commands
     that content-only rules (SQL, Redis, MongoDB, HTTP DELETE in Python) would match when the text is built at run
     time in the default incomplete-argument mode (`psql -c "$Q"`); the stricter mode refuses them.

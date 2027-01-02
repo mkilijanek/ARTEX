@@ -504,8 +504,10 @@ func (l *lexer) checkTaint(c simpleCmd) {
 				why = "a value that is not known at decode time names the program to run; write the program name literally and pass the value as a quoted argument (\"$VAR\")"
 			case mark&^markQuoted == markFile && builtin:
 				why = "a glob, ~ or $\"...\" is expanded from the file system or environment and given to " + prog + ", which may evaluate it; write the name literally, or pass the pattern to an external command"
-			case !quoted && (prog == "echo" || prog == "printf" && m.i > format ||
-				(prog == "for" || prog == "select") && m.i >= j+3 && plain(words[j+2]) == "in"):
+			case !quoted && (prog == "for" || prog == "select") && m.i >= j+3 && plain(words[j+2]) == "in":
+				// Quoting would make one item of the list, so it is not suggested.
+				why = "a value that is not known at decode time is expanded outside quotes in the list of " + prog + "; write the list literally, or read the items from a file with while read -r h; do ... \"$h\"; done < file"
+			case !quoted && (prog == "echo" || prog == "printf" && m.i > format):
 				why = whyUnquoted // quoted, the word is accepted here
 			case prog == "export":
 				why = "export takes a value that is not known at decode time only as NAME=\"$VAR\" with a name bash does not use itself; use a variable name of your own, or a literal value"
