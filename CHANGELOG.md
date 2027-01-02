@@ -12,6 +12,9 @@ All notable changes to this project are documented in this file. The format is b
 - **Quoting.** Most of the new refusals (20 of 38) are unquoted expansions, which quoting fixes: write `"$VAR"`, and
   the refusal says so. Quoting does not lift every refusal: a program that a rule restricts (such as `rm`), or a
   command behind a prefix such as `sudo`, `env` or `timeout`, is still refused while the value is not known.
+- **A matching deny wins over what could not be evaluated.** For `Bash` and custom tools alike: where an `ask` rule
+  cannot evaluate a command and a `deny` rule further down matches it, the call is now refused instead of asking.
+  This also holds past a matching `allow` or `ask` rule ranked between the two.
 - **Accepted filter-only limitations.** By owner decision, classes 6, 7, 8, 9, 10 and PS4 in #1018 are accepted as
   filter-only limitations, on the stated conditions: the documentation says what `ask` rules do not guarantee, and a
   regression test confirms that platform-tool approval is independent and mandatory. Further known forms (a program
@@ -186,8 +189,6 @@ All notable changes to this project are documented in this file. The format is b
   An agent's call of a `command` custom tool is now decoded like `Bash`, so some templates that used to run are
   refused or ask for approval.
   An approval of a call's parameters does not cover the rendered operation: an `ask` rule that matches both asks twice.
-  Where an `ask` rule cannot evaluate a command and a `deny` rule further down matches it, the call is now refused
-  instead of asking.
   Every edge of that check fails closed (no interceptor, unreadable or failing rule reload). The record under the tool's key, which an approver and an analyst read, names the matched rule, shows a stored tool proxy only as scheme, masked userinfo, host and port (or masks it whole), and holds no stored header, body, url credential, and shows a stored path segment, query value or host label only when it is a short plain word, a version or a short number (default-deny; the fragment is dropped); for a command or script it shows the parameters and says the rendered text is hidden.
 
 ### Security: task scope and task rules in every sandbox mode, for tasks and retests; remote MCP disabled for them (Refs #794, Refs #805, Refs #559)

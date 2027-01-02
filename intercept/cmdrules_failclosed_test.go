@@ -335,6 +335,14 @@ func TestMatchCallDecodesTheShellRendering(t *testing.T) {
 func TestFailClosedAskDoesNotShadowADeny(t *testing.T) {
 	unread := rule("ask", "tool_input", "regex", `ZZ_NEVER_ZZ`)
 	deny := rule("deny", "tool_input", "regex", `\bcurl\b`)
+	// A real ask whose timeout would let the call run: it must not replace the fail-closed ask above it.
+	lowerAsk := rule("ask", "tool_input", "contains", "wget")
+	lowerAsk.TimeoutEnabled, lowerAsk.TimeoutSeconds, lowerAsk.TimeoutAction = true, 30, "allow"
+	// For a deny that ranks below an allow or ask, itself below the rule that could not evaluate.
+	const mixed = `git status; rm -rf ./d; $TOOL`
+	rmDeny := rule("deny", "tool_input", "regex", `rm\s+-rf`)
+	midAllow := rule("allow", "tool_input", "contains", "git status")
+	midAsk := rule("ask", "tool_input", "contains", "git status")
 	for _, c := range []struct {
 		name, command, want string
 		rules               []db.InterceptRule
@@ -346,11 +354,18 @@ func TestFailClosedAskDoesNotShadowADeny(t *testing.T) {
 		{"a real ask above a real deny still asks", `curl http://t.invalid/a`, "ask:ask:http", []db.InterceptRule{rule("ask", "tool_input", "contains", "http"), deny}},
 		{"a real ask above a deny, command not read", `curl http://t.invalid/a; $TOOL`, "ask:ask:http", []db.InterceptRule{rule("ask", "tool_input", "contains", "http"), deny}},
 		{"a fail-closed deny stays a deny", `$TOOL x`, "deny:" + undecodedRuleName, []db.InterceptRule{deny, unread}},
+		{"a lower raw allow does not replace the fail-closed ask", `wget http://t.invalid/a; $TOOL`, "ask:" + undecodedRuleName, []db.InterceptRule{unread, rule("allow", "tool_input", "contains", "wget")}},
+		{"a lower real ask does not replace the fail-closed ask", `wget http://t.invalid/a; $TOOL`, "ask:" + undecodedRuleName, []db.InterceptRule{unread, lowerAsk}},
+		{"deny past a matching allow between", mixed, "deny:" + rmDeny.Name, []db.InterceptRule{unread, midAllow, rmDeny}},
+		{"deny past a matching ask between", mixed, "deny:" + rmDeny.Name, []db.InterceptRule{unread, midAsk, rmDeny}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dec, ok := interceptorWith(c.rules...).Match("Bash", jsonOf(t, map[string]any{"command": c.command}))
 			if got := dec.Action + ":" + dec.RuleName; !ok || got != c.want {
 				t.Errorf("%q: got %q (matched %v), want %q", c.command, got, ok, c.want)
+			}
+			if dec.RuleName == undecodedRuleName && dec.TimeoutAction != "deny" {
+				t.Errorf("%q: a fail-closed decision times out to %q, want deny", c.command, dec.TimeoutAction)
 			}
 		})
 	}

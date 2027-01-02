@@ -367,9 +367,14 @@ scope entries or allow rules. Porting the approval record is a follow-up.
   task sandbox (`ARTEX_SANDBOX=required`: the worker container), its egress proxy and the task scope. An `ask`
   rule shares these limits: a command the decoder does not read may run without the approval prompt. The mandatory
   approvals are the ones built in code: platform-tool approval, goal approval (`server/goal_approval.go`) and global
-  asset approval (`server/trigger_asset_guard.go`); see [SECURITY.md](../SECURITY.md). When a command cannot be
-  fully evaluated, a deny rule that matches it still refuses it; the approval prompt is only used when no deny rule
-  matches, unless a higher-priority ask rule really matches the command.
+  asset approval (`server/trigger_asset_guard.go`); see [SECURITY.md](../SECURITY.md). When a rule cannot evaluate a command, a deny rule further down
+  that matches it refuses the call, also past a matching allow or ask ranked between them. Only an allow or ask
+  ranked above the rule that could not evaluate the command decides instead.
+
+  **Warning for `allow` rules.** An `allow` rule matches raw text anywhere in the call. If an operator ranks an
+  `allow` above a `deny`, the model can satisfy the `allow` with a comment or a description field, for example
+  `rm -rf ./d # git status`, and so suppress the `deny` for another part of the command. Keep `allow` rules below
+  the built-in denies (new rules default to priority 0), and avoid broad `allow` patterns.
 
   *Contract of the decoder (proposed wording, awaiting the owner, #887).* A command that spells a ruled program or
   pattern literally, or through the decode classes the decoder lists (quoting and escapes, brace expansion, values
