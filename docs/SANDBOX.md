@@ -475,4 +475,5 @@ otherwise (XML, multipart, nested JSON) or that only the origin defines is not s
 DELETE rule alone where an origin honours such overrides.
 
 An agent's call of a `command` custom tool is now decoded like `Bash`, so some templates that used to run are refused
-or ask for approval.
+or ask for approval. An approval of the call's parameters does not cover the rendered operation: an `ask` rule that matches both
+asks twice.

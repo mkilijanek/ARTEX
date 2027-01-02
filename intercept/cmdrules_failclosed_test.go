@@ -355,3 +355,54 @@ func TestFailClosedAskDoesNotShadowADeny(t *testing.T) {
 		})
 	}
 }
+
+// An allow rule matches the raw text only. A deny or ask rule ranked above it that matches the
+// decoded command wins. Ranked below it, the allow rule decides, for the decoded spelling as for
+// the literal one: the operator's order.
+func TestRawAllowAndDecodedRestrictions(t *testing.T) {
+	allow := rule("allow", "tool_input", "contains", "git status")
+	deny := rule("deny", "tool_input", "regex", `rm\s+-rf`)
+	ask := rule("ask", "tool_input", "regex", `rm\s+-rf`)
+	const literal, decoded = `git status; rm -rf ./d`, `git status; r""m -r""f ./d`
+	for _, c := range []struct {
+		name, command, want string
+		rules               []db.InterceptRule
+	}{
+		{"deny above allow, decoded only", decoded, "deny", []db.InterceptRule{deny, allow}},
+		{"ask above allow, decoded only", decoded, "ask", []db.InterceptRule{ask, allow}},
+		{"allow above deny, literal", literal, "allow", []db.InterceptRule{allow, deny}},
+		{"allow above deny, decoded", decoded, "allow", []db.InterceptRule{allow, deny}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			i := interceptorWith(c.rules...)
+			in := jsonOf(t, map[string]any{"command": c.command})
+			if dec, ok := i.Match("Bash", in); !ok || dec.Action != c.want {
+				t.Errorf("Match: %+v %v, want %s", dec, ok, c.want)
+			}
+			if dec, ok, err := i.MatchCall([]string{"my_tool", "Bash"}, [][]byte{in}); err != nil || !ok || dec.Action != c.want {
+				t.Errorf("MatchCall: %+v %v %v, want %s", dec, ok, err, c.want)
+			}
+		})
+	}
+}
+
+// A fail-closed deny is never turned into an ask or an allow by what ranks below it.
+func TestFailClosedDenyStaysADeny(t *testing.T) {
+	i := interceptorWith(
+		rule("deny", "tool_input", "regex", `ZZ_NEVER_ZZ`),
+		rule("allow", "tool_input", "contains", "TOOL"),
+		rule("ask", "tool_input", "contains", "TOOL"),
+	)
+	in := jsonOf(t, map[string]any{"command": `$TOOL x`})
+	dec, ok := i.Match("Bash", in)
+	call, callOK, err := i.MatchCall([]string{"my_tool", "Bash"}, [][]byte{in})
+	// The allow and ask rules below match the raw text; the deny above them is still the decision.
+	for name, d := range map[string]Decision{"Match": dec, "MatchCall": call} {
+		if d.Action != "deny" || d.RuleName != undecodedRuleName || d.TimeoutAction != "deny" {
+			t.Errorf("%s: %+v", name, d)
+		}
+	}
+	if !ok || !callOK || err != nil {
+		t.Fatalf("matched %v %v %v", ok, callOK, err)
+	}
+}
