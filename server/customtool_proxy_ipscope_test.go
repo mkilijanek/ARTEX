@@ -143,6 +143,9 @@ func TestCustomHTTPToolProxyIsCheckedAgainstTheTaskScopeInOffMode(t *testing.T) 
 	})
 	t.Run("concurrent calls with an in-scope and an out-of-scope proxy (-race)", func(t *testing.T) {
 		withTaskScope(t, nil, []string{"127.0.0.2/32", "127.0.0.1/32"}, nil)
+		// The never-list refuses loopback first; exempt this one address (nothing listens there) so the task scope is
+		// what has to refuse it.
+		agent.AllowLocalURLForTest(t, "http://127.0.0.3:9")
 		var wg sync.WaitGroup
 		for i := range 24 {
 			wg.Add(1)
@@ -199,6 +202,7 @@ func TestCustomHTTPToolEnvProxyChild(t *testing.T) {
 	}
 	labURL := os.Getenv("CRED_LAB_URL")
 	port := labURL[strings.LastIndex(labURL, ":")+1:]
+	agent.AllowLocalURLForTest(t, labURL) // the parent's exemption does not reach this process
 	res := newCredResolver(map[string][]string{"lab.vendor.test": {"127.0.0.2"}})
 	setCredPolicy(t, credStaticRules(nil, []db.AssetInterceptRule{credRule("cidr", "127.0.0.2/32")}), "1", res)
 	spec := map[string]any{"method": "GET", "url": "http://lab.vendor.test:" + port + "/echo"}

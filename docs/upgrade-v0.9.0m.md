@@ -72,6 +72,10 @@ One check, `sandbox.Authorize`, decides who may hold execution-capable tools:
    - LAB does not relax RBAC, the network (egress, target) policy or the tool policy (capability profiles, approvals,
      interception).
    - **This is not a supported multi-user deployment.** Rootless isolation is not part of this release.
+   - **LAB does not isolate tools from the server's secrets or privileges.** Tools running in LAB can read the Compose
+     secrets that are present in the environment of PID 1 / `start.sh`, and tools running as root are not contained:
+     LAB is not a protection against tools running as root. This holds for `ARTEX_SANDBOX=off` as well. Passing the
+     secrets as files instead of environment variables is a separate issue after v0.9.0m, not part of this release.
 
 #### Server-native operations are not agent tool execution *(MERGED #674 `d53f63c4`, after #615 `49d8fd5b` and #677 `290310ac`)*
 
@@ -106,6 +110,15 @@ administrators only.
 - Every refused attempt is audited: `[authz] denied route=... user=... role=...`. A refused batch is one line naming
   the batch route, without object ids.
 - Archive contents, package paths, search strings and credentials are never logged.
+- **Crash recovery is bound to the archive (#941, #942).** After an interrupted archive or restore, start-up recovery
+  no longer trusts the journal files on disk. Traffic hosts are deleted only if both the journal and the archive
+  package's own manifest name them; the package must match its database row (managed path, SHA-256, task, format).
+  Restore recovery moves back only transcripts of the manifest's exploration, and archive-staging recovery only those
+  of the task's own exploration (from its task row). No schema change. **Fails closed:** if a committed archive's
+  package is missing, damaged or does not match the database, or a journal names anything else, nothing is deleted or
+  moved, the stage is left in place, and the server logs it (`[traffic] delete-staging journal refused ...`,
+  `[task-archive] ... left in place`). The traffic stays in the hot store until an operator restores the package from
+  backup or removes the stage by hand; the server still starts.
 - Object-level task and archive ownership is not part of this release (#678, post-0.9.0m).
 
 ### 3. `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated *(MERGED #674 `d53f63c4`; removal: #689, post-0.9.0m)*
@@ -306,6 +319,85 @@ proxy's handling of target certificates, are unchanged.
 
 ## Security changes (no action needed unless noted)
 
+- **Global proxy credentials are never shown or logged** *(#842, GHSA-vh6w-8q8w-qc48)*. `GET /api/traffic` (any
+  account) returned the saved `global_proxy` URL with its `user:password` while capture was off, `GET
+  /api/settings` returned it in clear, and proxy validation errors and a start-up log line quoted it. Now:
+  `GET /api/traffic` shows the global proxy only to administrators, as `scheme://host:port` with
+  `proxy_has_credentials`; `GET /api/settings` shows it as `scheme://__masked__@host:port`. **Behaviour change:**
+  saving the settings page with that value unchanged keeps the stored credentials; to change the proxy's address or
+  scheme, type the credentials again (a masked value on another address is refused with `400`). Validation errors
+  no longer quote the submitted URL. A stored value that cannot be read safely (no scheme, or an `@`, path or query
+  where no credentials can be told apart) is shown as `__masked__` alone: saving it back keeps it unchanged, only an
+  empty field clears it, and a new value of that shape is refused. Nothing is migrated; a rollback shows and accepts
+  the stored value as before.
+- **LLM and web-search proxy credentials** *(#842, GHSA-vh6w-8q8w-qc48)*. The same masking applies to the LLM,
+  LLM-profile and web-search proxies. The proxy's secrets are removed from LLM setup errors and the connection-test log line.
+  **Behaviour changes:** model listing with a proxy it cannot use is refused; a stored web-search proxy that cannot be read safely (including one with a
+  path or query) disables web search until it is entered again. The report export also removes the web-search and
+  global proxy secrets and proxy tokens given as a user name.
+- **An unusable LLM proxy now fails closed** *(#842)*. **Check before upgrading:** every LLM profile's proxy (and the
+  environment one) must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with at most a `/` after it.
+  Anything else (a path or query, an `@` where no credentials can be told apart, no scheme) is never dialled. The
+  profile is still selected: agents bound to it, and the engine when it is active, get an error on every request,
+  with no fall-back to another profile. The one exception is the LLM failover pool, if you enabled it (and, for a bound
+  agent, binding fall-back): it treats this error like any other failure of that member and moves on to the next
+  member, over that member's own route. Correct or clear the proxy to recover.
+  The task LLM view shows such a profile as unavailable, and a task that depends on it is not started: this includes a
+  task whose LLM chain is headed by it, which therefore does not move on to the next chain member.
+- **A failed read of the active LLM profile at start-up no longer falls back to the environment config** *(#842)*. The
+  global LLM engine stays idle, and the LLM page and `GET /api/llm` (`load_error`) say why, until a profile is saved or
+  activated or the server is restarted. An active profile that can be read but has no API key still falls back to the
+  environment config, which replaces its endpoint and proxy, as before.
+- **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
+  saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
+  Otherwise the server still starts, logs an error, and refuses every request that depends on the proxy: captured
+  traffic, WebFetch, custom tools and tool egress through the forwarder. Nothing is sent directly and the value is
+  never dialled. The settings page shows the error; enter a valid value or clear the field. Before this release such a
+  value was ignored with capture on (targets were dialled directly).
+  A bare `host:port` is refused too: `192.0.2.7:3128` must be written `http://192.0.2.7:3128` (or with `https://` or
+  `socks5://`, whichever the proxy speaks); the server does not guess the scheme. The settings API never saved a value
+  without a scheme, so one can only come from a direct database edit or a restore. With capture off, custom tools used
+  such a value with `http://` in front of it.
+  Saving an LLM profile or the LLM settings with an unusable proxy is refused, also when it is the value already
+  stored: it has to be corrected or cleared, and it is never changed silently.
+  The same refusal applies when the setting cannot be **read** at startup (a database error): it is never taken as
+  unset. The form shows `__masked__` with the same error, saving it back writes nothing, and the stored value is used
+  again after a restart that can read it, or replaced when a new value is entered.
+  The web-search proxy follows the same rule: when it cannot be read or used, the search backends that use it are
+  disabled (the DeepSeek backend uses the LLM profile's route instead), the settings page shows the error, and saving
+  the shown value back writes nothing.
+- **Session signing key bound to a database secret** *(Q-WVW6 variant E; GHSA-wvw6-2jj4-h35g, #874)*. Session tokens
+  are now signed with a key derived from `jwt.key` **and** a random 256-bit secret in the database
+  (`settings` key `auth.signing_secret_v1`, created at the first start, never logged or returned by an API). The file
+  alone, or a database dump alone, can no longer sign a token. **Action: every user must log in again once after the
+  upgrade**, because a v0.8.9m token (signed with `jwt.key` only) is refused. No migration: the secret is a row in the
+  existing `settings` table. A database restore brings back the secret of the dump, so an older restore ends the
+  sessions of the current secret; **the database dump now contains half of the signing key, so protect dumps**.
+  Rolling back to v0.8.9m ignores the secret: v0.9.0m tokens are invalid there and users log in again. To end all
+  sessions, rotate either half ([user-accounts.md](user-accounts.md), "Ending every session"). If the secret is
+  missing or unreadable at run time the server refuses to issue and verify tokens. A server-side session store
+  (variant D) is planned after this release.
+- **No goal is marked met without a person** *(#967; #966, GHSA-592j-hmmj-89jw)*. Observed tool output is not
+  trustworthy evidence on its own, so no automatic path sets a goal to `met`: every `prove_goal` call, with a fact or
+  with a finding, waits for approval on the approvals page (tool `prove_goal`; a rejection, a timeout of 30 minutes, a
+  cancellation or a failure to record leaves the goal open). **With no approver wired, goals are never auto-proven, and
+  unattended tasks wait for a person.**
+  - *Filters that refuse before anyone is asked:* `target_response` facts; facts whose evidence does not quote recorded
+    tool output of the yielding intent; quoted text that an earlier tool input already contained (decoded JSON values,
+    with quoting and string concatenation removed); results of ARTEX's own tools, subagents and local file reads. These
+    filters are heuristics, not a boundary: text assembled at run time (base64, variables, format strings) passes them,
+    and a target can plant any string. The person decides.
+  - *Provenance:* a completed goal stores in `payload.proof` who approved (channel and account reference), when, the
+    approval id, the digests of the proof and of the evidence, and a SHA-256 of each quoted tool result. Written by the
+    server only; JSON in the existing column, no schema change and no migration.
+  - *Rejections:* a person's rejection is remembered for that goal and quoted evidence (`evidence_denied`), also when
+    another fact quotes the same lines. A timeout or cancellation is not a rejection and may be asked again.
+  - *Editing a goal:* changing the text of a met goal reopens it, removes its `proves` links and keeps the old text and
+    proof in `payload.superseded_proofs`.
+  - *Existing data:* goals already met stay met, with the same behaviour (completion, triggers) as before. They carry no
+    `payload.proof` and are not migrated.
+  - *Rollback* to v0.8.9m restores the label-only check; goals reopened or approved in between keep their state.
+
 - **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header
@@ -400,8 +492,86 @@ proxy's handling of target certificates, are unchanged.
   stored values stay as they are, and a historical row stored as `unknown` with no rule and a `[model]` reason is
   read as `model`; listing, filtering and archive restore use the same expression. The classification is a label
   only and plays no part in authorization. Migration `5026` stays the last migration of this release.
+- **Recorded traffic belongs to a task** *(#842, GHSA-g4mw-cg56-22h8 / CVE-2026-162817, GHSA-j734-qc49-62qv)*. The
+  agent tools `traffic_search`, `traffic_get` and `traffic_blob` read the whole traffic store, and evidence binding
+  accepted any exchange id, so an agent of one task could read another task's exchanges, including the configured
+  headers of HTTP custom tools sent through the recording proxy. Each exchange now records the task it was captured
+  for, and an agent acting for a task reads and binds only that task's exchanges. **Action / behaviour change:**
+  - What a task's WebFetch and HTTP custom tools record is attributed to that task. Exchanges that no task can be
+    shown to own are not visible to any agent: everything recorded before the upgrade, the shared browser MCP,
+    asset enrichment probes, chat conversations, and traffic recorded after a rollback to v0.8.9m. The Traffic page
+    still shows all of them.
+  - An agent tool call that acts for no task (a chat conversation) gets an error from the traffic tools.
+  - The configured headers of an HTTP custom tool with `use_recording_proxy` (except `Accept*`, `Content-Type`,
+    `Content-Length`, `Host`, `User-Agent`) are stored as `[REDACTED by ARTEX: custom tool secret]`.
+  - **Secrets in the URL and the body of such a call are removed before they are stored or indexed.** The call is
+    marked on its recording-proxy connection (redirect hops included; the marker never reaches the target or the
+    store), and for its exchanges the recorder replaces: URL userinfo, the value of every query parameter whose name
+    is a credential name (the list the chat bridge masking uses, `chatbridge.IsSecretName`: password, passwd, token,
+    secret, api key, authorization, ...), the same in URLs inside headers (`Referer`, `Location`, ...; their fragment
+    is dropped), the value of those names in a form or JSON request body, the `Authorization` header `net/http` derives
+    from userinfo, and the registered secret values (configured header values, the userinfo password, the stored
+    credentials of every task the run acts for, retests and trigger conversations included). A compressed response
+    (`gzip`, `deflate`, `br`, `zstd`) is decoded before it is searched and, if it holds a secret, stored decoded.
+    A request body of another content type is not stored. The wire is unchanged: the target receives exactly what
+    the tool sent, and the tool gets the response unchanged. A call the recorder cannot mark is refused
+    (`RECORDER_UNAVAILABLE`), never sent unprotected.
+  - **When a secret cannot be removed safely, the exchange keeps only safe metadata**: method, host, status, sizes,
+    content type, and the path if it holds no secret; no query, no other headers, no bodies. That happens when a
+    registered secret shorter than 8 characters occurs in the URL or a body, when a secret is still readable after
+    replacement (looked for after undoing percent, JSON, HTML and UTF-16 escaping), or when a response cannot be
+    decoded (unknown or damaged coding, more than 2 content codings, more than 16 MiB decoded over all layers,
+    more than 2 seconds of decoding, UTF-16/32). At most 4 exchanges are decoded and searched at once; one that
+    gets no turn within 2 seconds also keeps only metadata. Extension ingests share this limit. **Trade-off:** this over-drops on
+    purpose. A short credential or configured header value that is also a common string (`admin`, `1`) empties every
+    recorded exchange of the call that contains it; use credentials and header values of 8 characters or more where
+    the recorded evidence matters. Transformations other than the ones listed (base64, hashes, ...) are not detected.
+  - **Not covered:** exchanges that are not a custom-tool call (the agent's own WebFetch, shell tools through the
+    proxy, browser MCP) are recorded as before, so a password an agent tries against a target stays evidence;
+    response bodies of custom-tool calls are redacted only for registered secret values; rows stored before the
+    upgrade are not rewritten (no migration); the stored credentials of a task are registered only for its custom-tool calls.
+  - Storage: `exchanges.task_id` is added to the server's own traffic index (`data/traffic/_index/index.sqlite`) at
+    start, in place; it is not a PostgreSQL migration. v0.8.9m ignores the column, so a rollback keeps working, and
+    rows it writes stay unattributed. Task archives carry the attribution; older archives restore unattributed.
+  - An exchange id that repeats (a restart inside one second) no longer replaces the stored exchange, and full-text
+    index rows of deleted exchanges left by earlier versions are removed at the first start (measured: about 45 ms
+    per 100k rows).
+- **Browser-extension capture is scoped to a task** *(#842, GHSA-8rf2-rphq-f7j4)*. The extension recorded every
+  request of the captured tab, for any site and including the ARTEX panel's own requests with its token, and
+  `POST /api/traffic/ingest` stored them verbatim, even with traffic capture off. **Action required for extension
+  users:** reload the unpacked extension (1.1.0) and set the task ID in its popup. Extension 1.0.0 gets `400`
+  (no `task_id`). The ingest now:
+  - refuses everything with `409` while traffic capture is off (the extension then stops);
+  - keeps only exchanges whose host is in the task's scope (`task_scope`, by name or CIDR) and never ARTEX's own
+    origin; the rest is counted as `rejected`. A task without scope rows accepts nothing;
+  - replaces `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` values, the values of headers named like
+    credentials, and the caller's own ARTEX token and the task's stored credentials wherever they appear, with
+    `[REDACTED by ARTEX ingest]`;
+  - redacts URLs inside headers (`Referer`, `Location`, `Refresh`, `Link`, ...): userinfo, credential-named query
+    values, and the fragment;
+  - removes password-like fields before anything is stored or indexed (#915): URL userinfo; the value of every
+    query parameter, form field and JSON key whose name is a credential name (the list the chat bridge masking uses:
+    password, passwd, token, secret, api key, authorization, ...), in the URL and in request bodies, and in response
+    bodies that are a form or a JSON document. A **request** body that cannot be redacted with certainty (another
+    content type or none, multipart, binary, cut short by the extension, invalid or ambiguous JSON, a form with `;`
+    separators) is not stored: the exchange keeps its metadata (method, host, path, status, sizes, content type) and
+    the body reads `[body not stored by ARTEX: ...]`. Other **response** bodies (HTML, scripts, plain text) are stored
+    as captured apart from known secret values, so a page that shows another secret is still stored. Rows stored
+    before the upgrade are not rewritten (no migration).
+  - keeps **only safe metadata** of an exchange (method, host, status, sizes, content type, and the path if it holds
+    no secret) when a stored credential shorter than 8 characters occurs in its URL or a body, or when a known secret
+    is still readable after replacement (looked for after undoing percent, JSON, HTML and UTF-16 escaping). This
+    over-drops on purpose: a short credential that is also a common string empties every captured exchange that
+    contains it.
+  The extension itself captures only the tab's host at Start (with subdomains) and the hosts listed in its popup.
 
 ## Other fixes in scope
+
+- **Shutdown waits for running work** *(#1023)*. On stop, the server cancels planner and worker runs, goal
+  decomposition and chat turns and waits for them before it closes the database; an interrupted intent goes back to
+  `open`. A stop can take up to about 35 s (HTTP requests 5 s, tool processes 15 s, task runs 15 s). The shipped
+  `docker-compose.yml` sets `stop_grace_period: 45s` for `artex`. If you run the container another way, give it at
+  least as long (`docker run --stop-timeout 45`, or the equivalent of your orchestrator). No migration.
 
 - **JSON View on the ASM run page shows the file** *(MERGED #781 `26f248b9`; fixes #773)*. The preview opened
   below the file table, off screen, with nothing scrolled or focused, so "View" seemed to do nothing. The preview now
@@ -636,7 +806,8 @@ The upgrade gate minimum on main is 275. The latest migration remains **5026**. 
    placed in `data/` is not used: the server renames it `jwt.key.ignored-<unix>` at start. A restart keeps the key.
    **Recreating the container generates a new key**: an image upgrade, `docker compose up -d --build`, or `down` then
    `up` all recreate it. Every session token and the administrator's device cookie are then invalid, and **every user
-   must log in again** after the upgrade. No other data depends on the key. A binary install keeps the key next to the
+   must log in again** after the upgrade. No other data depends on the key. From v0.9.0m the session key also depends on
+   a secret in the database (see "Security changes"); the database dump holds that half, `jwt.key` the other. A binary install keeps the key next to the
    `artex` binary.
 2. Before upgrading:
    1. Check the Docker daemon: every container labelled `artex.managed_by=artex-runner` must belong to this
@@ -688,7 +859,9 @@ The upgrade gate minimum on main is 275. The latest migration remains **5026**. 
   If an older dump is restored into a container that kept its `jwt.key`, the restore undoes every revocation made
   after the dump: password changes and resets, forced admin passwords, disabled and deleted accounts. The old sessions
   of those accounts become valid again. **After restoring, recreate the container** (`docker compose up -d
-  --force-recreate artex`). The new key it generates ends every session, so old tokens cannot be revived. A binary
+  --force-recreate artex`). The new key it generates ends every session, so old tokens cannot be revived. (A restore
+  also restores the database half of the session key from the dump, which alone cannot sign; the new `jwt.key` is what
+  guarantees that the older sessions stay dead.) A binary
   install: remove `jwt.key` next to the binary, then restart.
 - Migrations 5024–5026 are marked `downgrade-safe: yes`, but going back below 5026's producer switch is **not claimed
   as supported** ([schema-upgrade.md](schema-upgrade.md), "Going back below the producer switch"); its documented

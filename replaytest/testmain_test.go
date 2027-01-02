@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/db/dbtest"
 )
@@ -38,6 +39,14 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	db.SuffixTestDatabase("replay")
+	// The LLM endpoint guard fails closed without a registered policy: register the test
+	// database's real endpoints, as the server does in production.
+	if dsn, _, err := db.DSN(); err == nil {
+		eps, _ := agent.DatabaseEndpoint(dsn)
+		agent.SetLLMEgressPolicy(agent.ControlPlane{DBEndpoints: eps, DBCaptured: true}, nil)
+	} else {
+		agent.SetLLMEgressPolicy(agent.ControlPlane{DBCaptured: true}, nil)
+	}
 	if dsn, _, err := db.DSN(); err == nil {
 		d, err := db.Open(dsn)
 		if err != nil {

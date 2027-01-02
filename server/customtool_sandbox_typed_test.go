@@ -87,6 +87,7 @@ func TestSandboxHTTPToolMismatchRefusalTyped(t *testing.T) {
 	sandboxRequired(t)
 	srv, hits := canaryServer(t, "127.0.0.1", nil)
 	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	agent.AllowLocalForTest(t, netip.MustParseAddrPort("127.0.0.2:"+port)) // the address the target policy checks for the name
 	ctx := sandboxCtx([]string{domainTarget}, []string{"127.0.0.0/24"})
 
 	text, isErr := runHTTPSpecPolicy(t, ctx, nil, "1",
@@ -131,6 +132,7 @@ func TestSandboxHTTPToolRedirectNoCrossAuthorityReuse(t *testing.T) {
 		http.Redirect(w, r, "http://"+otherDomainTarget+":"+port+"/stolen", http.StatusFound)
 	})
 	_, port, _ = net.SplitHostPort(a.Listener.Addr().String())
+	agent.AllowLocalForTest(t, netip.MustParseAddrPort("127.0.0.2:"+port))
 	ctx := sandboxCtx([]string{domainTarget, otherDomainTarget}, []string{"127.0.0.0/24"})
 
 	text, isErr := runHTTPSpecPolicy(t, ctx, nil, "1",

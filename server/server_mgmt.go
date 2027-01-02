@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -932,6 +931,10 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.Env = env
+	if err := checkMCPEnvLimits(m.Env); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	// A stdio row's env keys become variables of a process: refuse the names the drop chain
 	// refuses. For http and sse the same column holds headers and is not checked.
 	if err := checkMCPEnvKeys(m.Name, m.Transport, m.Env); err != nil {
@@ -1959,6 +1962,20 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// The profile list shows the stored proxy masked (GHSA-vh6w): sending it back keeps it.
+	previousProxy := ""
+	if previous != nil {
+		previousProxy = previous.Proxy
+	}
+	proxy, err := unmaskProxy(p.Proxy, previousProxy)
+	if err == nil {
+		err = checkSavedProxy(proxy, previousProxy)
+	}
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	p.Proxy = proxy
 	if body.EndpointMode != nil {
 		p.EndpointMode = strings.TrimSpace(*body.EndpointMode)
 	} else if previous != nil {
@@ -1966,6 +1983,12 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := agent.ValidateEndpoint(p.EndpointMode, p.BaseURL); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	// A profile is never saved for a control-plane or metadata endpoint or proxy (GHSA-pm4x); the
+	// runtime dial applies the same guard.
+	if err := agent.CheckLLMEndpoint(r.Context(), p.BaseURL, p.Proxy); err != nil {
+		writeErr(w, 400, safeLLMError(err))
 		return
 	}
 	if previous != nil && previous.APIKey != "" && strings.TrimSpace(p.APIKey) == "" {
@@ -2195,6 +2218,21 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			profileUA = strings.TrimSpace(p.UserAgent)
 		}
 	}
+	// The forms show stored proxies masked (GHSA-vh6w): the profile's, else the current LLM's.
+	storedProxy := ""
+	if stored != nil {
+		storedProxy = stored.Proxy
+	} else {
+		s.cfgMu.Lock()
+		storedProxy = s.llmCfg.Proxy
+		s.cfgMu.Unlock()
+	}
+	if p, err := unmaskProxy(req.Proxy, storedProxy); err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	} else {
+		req.Proxy = p
+	}
 	if apiKey == "" && stored != nil {
 		if stored.EndpointMode != agent.EndpointFixed && sameLLMEndpoint(req.Provider, req.BaseURL, stored.Format, stored.BaseURL, req.Proxy, stored.Proxy) {
 			apiKey = stored.APIKey
@@ -2277,14 +2315,17 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
-	transport := &http.Transport{}
-	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
-		}
+	// The base URL and the proxy must not be a control-plane or metadata address; the client
+	// below dials through the same guard (GHSA-7w8h).
+	if err := agent.CheckLLMEndpoint(r.Context(), baseURL, req.Proxy); err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": safeLLMError(err)})
+		return
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: agent.RefuseProviderRedirect}
+	client, err := agent.NewLLMHTTPClient(req.Proxy, 30*time.Second)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": safeLLMError(err)})
+		return
+	}
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string
@@ -2301,13 +2342,14 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		resp, err := client.Do(httpReq)
 		if err != nil {
-			lastErr = "request failed: " + err.Error()
+			lastErr = safeLLMError(err)
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
+			// The status class only: the body of whatever answered is not reflected (GHSA-7w8h).
+			lastErr = llmStatusSummary(resp.StatusCode)
 			continue
 		}
 		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
@@ -2317,13 +2359,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			lastErr = "failed to parse response: " + err.Error()
+			lastErr = "the endpoint did not return a model list"
 			continue
 		}
 		models := make([]string, 0, len(parsed.Data))
 		for _, m := range parsed.Data {
-			if m.ID != "" {
-				models = append(models, m.ID)
+			if id := strings.TrimSpace(m.ID); id != "" && len(id) <= maxModelIDLen && len(models) < maxModelIDs {
+				models = append(models, id)
 			}
 		}
 		if len(models) > 0 {

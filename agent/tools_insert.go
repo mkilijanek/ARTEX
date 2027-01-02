@@ -447,6 +447,14 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 	)
 }
 
+// task_scope sources written by add_task_scope (see db.TaskScope): goalsWorker is the
+// ToolSet worker name of the round-0 goal decomposer (DecomposeGoalsWithProvider).
+const (
+	goalsWorker          = "goals"
+	taskScopeSourceAgent = "agent"
+	taskScopeSourceAuto  = "auto"
+)
+
 // addTaskScope lets the plan agent add test scope to THE CURRENT TASK — the coverage
 // denominator and the task's authorization edge. Worker discoveries are auto-scoped
 // (precise host) by insertAssets; this tool is for DELIBERATELY WIDENING: pull a whole
@@ -454,7 +462,7 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 func (t *ToolSet) addTaskScope() actool.CoreTool {
 	return writeTool(
 		"add_task_scope",
-		"Add test scope to [this task] — this is the task's authorization boundary, and also the denominator of asset test coverage.\n"+
+		"Add test scope to [this task] — the denominator of asset test coverage and the scope of asset reads. Scope you add here does NOT widen sandbox network egress: only the operator (Task Scope) and the targets named in the task text do.\n"+
 			"Supported kinds: company (all assets under the company) / root_domain (a whole root domain, including all subdomains) / subdomain (a single precise subdomain) / ip / cidr / icp / keyword.\n"+
 			"Note: hosts a worker touches one by one are [automatically] added to the scope by the system (precise subdomains); this tool is for [deliberate widening] — pulling in a whole root domain / whole company, or adding a specific subdomain/IP.\n"+
 			"value: for company pass the company name or id (the company must already exist); for root_domain/subdomain pass a domain; for ip/cidr pass an IP or range; for icp/keyword pass an ICP number or company keyword.\n"+
@@ -486,10 +494,18 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			if len(items) == 0 {
 				items = []scopeEntry{a.scopeEntry}
 			}
+			// Only the round-0 goal decomposer, which reads the operator's task text, writes
+			// scope that grants sandbox egress ('agent'). Scope the planner or the main agent
+			// adds later reads content the target controls, so it is recorded for coverage and
+			// scoped reads only ('auto'): an agent cannot widen its own network reach (#842).
+			source := taskScopeSourceAuto
+			if t.worker == goalsWorker {
+				source = taskScopeSourceAgent
+			}
 			var added []map[string]any
 			errs := map[string]string{}
 			for i, e := range items {
-				ts, err := t.as.AddAgentScope(t.taskID, strings.TrimSpace(e.Kind), e.Value, a.Reason, "agent")
+				ts, err := t.as.AddAgentScope(t.taskID, strings.TrimSpace(e.Kind), e.Value, a.Reason, source)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
@@ -497,6 +513,9 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 				added = append(added, map[string]any{"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "company_id": ts.CompanyID})
 			}
 			out := map[string]any{"added": added}
+			if source != taskScopeSourceAgent && len(added) > 0 {
+				out["note"] = "recorded for coverage and scoped reads; this does not widen sandbox network egress — the operator approves egress in Task Scope"
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}

@@ -136,6 +136,10 @@ func TestApprovalExcerptReportsEveryLoss(t *testing.T) {
 		{"repeated key with the Kelvin sign", "{\"k\":\"a\",\"\u212a\":\"b\"}"},
 		{"invisible character in a value", mustJSON(t, map[string]string{"command": "rm -rf /tmp/\u202ex"})},
 		{"zero-width character in a value", mustJSON(t, map[string]string{"command": "ls\u200b"})},
+		{"JSON-escaped bidi override in a value", `{"command":"\u202e"}`},
+		{"JSON-escaped zero-width space in a value", `{"command":"\u200b"}`},
+		{"JSON-escaped invisible chars around a secret", `{"command":"\u202epassword=S-ESC-SECRET\u200b"}`},
+		{"raw bidi override and zero-width space", "{\"command\":\"\u202e\u200b\"}"},
 	}
 	for _, c := range cases {
 		if _, complete := ApprovalExcerpt([]byte(c.in), nil, 200); complete {

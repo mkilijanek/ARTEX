@@ -96,6 +96,11 @@ type ControlPlane struct {
 	DBCaptured     bool
 	Resolver       func(ctx context.Context, host string) ([]netip.Addr, error)
 	InterfaceAddrs func() ([]netip.Addr, error)
+	// InterfacePrefixes returns the subnet of every address on the panel's interfaces (nil:
+	// sandbox.InterfacePrefixes). Those subnets (they hold the panel's gateways) and loopback
+	// are never dialled by a panel tool, whatever the scope (GHSA-x658-jhf8-jxvx). An error
+	// refuses every destination. Only panel tools read it, not the LLM endpoint guard.
+	InterfacePrefixes func() ([]netip.Prefix, error)
 
 	// RunnerEndpoints are the sandbox runner's API endpoints (ARTEX_RUNNER_URL), denied
 	// like the database: by name and by address on their port (GHSA-x658-jhf8-jxvx).
@@ -418,6 +423,63 @@ func buildDenylist(ctx context.Context, cp ControlPlane, ri RunInfo) (*denylist,
 	return d, nil
 }
 
+// ---------- panel never-list ----------
+
+// panelDenylist is what a panel tool (WebFetch, the custom http tool) and ControlPlaneDenied (the
+// web-search Test proxy) are checked against: the
+// control-plane denylist plus the panel's never-list, every port of loopback, the panel's own
+// interface subnets and the sandbox never-list (GHSA-x658-jhf8-jxvx). It is a type of its own
+// so that the LLM endpoint guard, which must reach a loopback or LAN model server, cannot
+// inherit the never-list through the shared control-plane list.
+type panelDenylist struct {
+	*denylist
+	// never: the panel's loopback and interface subnets (with their gateways), checked on every
+	// port and in every mode; base: the sandbox never-list (unspecified, link-local, metadata).
+	never, base []netip.Prefix
+}
+
+// buildPanelDenylist is buildDenylist plus the never-list. Unreadable interfaces are an error:
+// the caller refuses everything.
+func buildPanelDenylist(ctx context.Context, cp ControlPlane, ri RunInfo) (*panelDenylist, error) {
+	prefixes := cp.InterfacePrefixes
+	if prefixes == nil {
+		prefixes = sandbox.InterfacePrefixes
+	}
+	subnets, err := prefixes()
+	if err != nil {
+		return nil, fmt.Errorf("enumerate local subnets: %w", err)
+	}
+	d, err := buildDenylist(ctx, cp, ri)
+	if err != nil {
+		return nil, err
+	}
+	return &panelDenylist{denylist: d, never: append(sandbox.ProxyNeverPrefixes(), subnets...), base: sandbox.NeverPrefixes()}, nil
+}
+
+// neverHit reports whether addr:port is on the panel never-list. Only the loopback and
+// interface part can be exempted, and only by an exact address and port a test injected
+// (localAllowedForTest, false outside test binaries); the base list never is.
+func (d *panelDenylist) neverHit(addr netip.Addr, port uint16) bool {
+	for _, f := range db.EgressIPForms(addr) {
+		for _, p := range d.base {
+			if p.Contains(f) {
+				return true
+			}
+		}
+		for _, p := range d.never {
+			if p.Contains(f) && !(f == addr.Unmap() && localAllowedForTest(f, port)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// check reports whether ip:port is on the never-list or on the control-plane denylist.
+func (d *panelDenylist) check(ip netip.Addr, port uint16) bool {
+	return d.neverHit(ip, port) || d.denylist.check(ip, port)
+}
+
 // ---------- guard ----------
 
 type fetchStateKey struct{}
@@ -427,7 +489,7 @@ type fetchStateKey struct{}
 // dial hooks reach it; it is mutated only between requests of one fetch.
 type fetchState struct {
 	ri      RunInfo
-	deny    *denylist
+	deny    *panelDenylist
 	resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 	pol     targetPolicy
 
@@ -520,7 +582,7 @@ func (g *TargetGuard) Check(ctx context.Context, u *url.URL) (context.Context, e
 	if ri.TaskID == 0 && ri.ExplorationID > 0 {
 		return ctx, st.refuse(0, TargetUnavailable, "the run has an exploration but no task id, so its rules cannot be selected")
 	}
-	deny, err := buildDenylist(ctx, pol.cp, ri)
+	deny, err := buildPanelDenylist(ctx, pol.cp, ri)
 	if err != nil {
 		if errors.Is(err, errDBEndpointsNotCaptured) {
 			log.Printf("[webfetch-policy] refusing fetches: %v", err) // a constant text, no DSN part
@@ -848,9 +910,13 @@ func (g *TargetGuard) CheckRedirect(req *http.Request, via []*http.Request) erro
 // the name (direct dials only). An address that was not checked is refused, except the
 // configured proxy and the environment proxy of the request being served, which are
 // dialled as given. Through ANY proxy (recording, per-tool, global, environment) only
-// the proxy address is dialled: the proxy re-resolves the name, so DNS rebinding is not
-// covered on that leg (residual for the block rules, the denylist and the scope's address
-// filter). An allow rule that only an IP can satisfy was refused in checkURL before any dial.
+// the proxy address is dialled and the proxy re-resolves the name. The in-panel recording
+// proxy checks the address it dials against the control-plane denylist (not the panel
+// never-list) itself (RecorderDialDenied, traffic/upstream_guard.go, #955) when no global
+// proxy is set; the task's IP-based allow rules are not re-applied there. Through a per-tool,
+// global or environment proxy neither DNS rebinding nor IP rules are enforced on that leg
+// (residual for the block rules, the denylist and the scope's address filter). An allow rule
+// that only an IP can satisfy was refused in checkURL before any dial.
 func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (conn net.Conn, err error) {
 	// The transport dials on its own goroutine, where a panic would end the process.
 	defer func() {

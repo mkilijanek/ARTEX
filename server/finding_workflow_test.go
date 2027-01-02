@@ -275,6 +275,17 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	}
 	seedServerEvidenceFlow(t, s, "reporter-proof", []byte("local proof payload"))
 	seedServerEvidenceFlow(t, s, "reporter-baseline", []byte("local normal response"))
+	// The reporter acts for the finding's task (its trigger), and reads that task's traffic only
+	// (GHSA-g4mw-cg56-22h8): the seeded exchanges belong to it.
+	owner, _ := pg.GetFinding(f.FindingID)
+	if owner == nil || owner.TaskID == nil {
+		t.Fatal("fixture finding has no task")
+	}
+	if _, err := s.m.traffic.DB().Exec(`UPDATE exchanges SET task_id=? WHERE id IN ('reporter-proof','reporter-baseline')`, *owner.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	s.m.traffic.SetReadScope(trafficReadTask)
+	ctx = withTriggerTaskScope(ctx, []int64{*owner.TaskID})
 	tools, def, cleanup := agent.AugmentTools(ctx, "reporter", nil)
 	defer cleanup()
 	if !strings.Contains(def.FindingGuidance, "Auto-link traffic before reporting") || !strings.Contains(def.FindingGuidance, "After a successful bind, call get_finding_traffic again") {

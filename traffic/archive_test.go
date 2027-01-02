@@ -93,11 +93,11 @@ func TestRecoverArchiveHostDeleteStageRollsBackBeforePostgresCommit(t *testing.T
 		t.Fatal(err)
 	}
 	simulateTrafficStageProcessExit(t, stage)
-	if err := tr.RecoverHostDeleteStages(func(id, taskID int64) (bool, error) {
+	if err := tr.RecoverHostDeleteStages(func(id, taskID int64) (ArchiveOutcome, error) {
 		if id != 17 || taskID != 42 {
 			t.Fatalf("archive id=%d task=%d, want 17/42", id, taskID)
 		}
-		return false, nil
+		return ArchiveOutcome{}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,9 @@ func TestRecoverArchiveHostDeleteStageCompletesAfterPostgresCommit(t *testing.T)
 		t.Fatal(err)
 	}
 	simulateTrafficStageProcessExit(t, stage)
-	if err := tr.RecoverHostDeleteStages(func(id, taskID int64) (bool, error) { return id == 18 && taskID == 43, nil }); err != nil {
+	if err := tr.RecoverHostDeleteStages(func(id, taskID int64) (ArchiveOutcome, error) {
+		return ArchiveOutcome{Committed: id == 18 && taskID == 43, ExclusiveHosts: []string{host}}, nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(legacyDir); !os.IsNotExist(err) {

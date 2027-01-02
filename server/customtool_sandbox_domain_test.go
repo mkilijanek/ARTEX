@@ -91,6 +91,7 @@ func TestSandboxHTTPToolDomainSandboxAnswerNotCheckedIsRefused(t *testing.T) {
 	other.Listener = ln
 	other.Start()
 	t.Cleanup(other.Close)
+	agent.AllowLocalURLForTest(t, other.URL)
 	ctx := sandboxCtx([]string{domainTarget}, []string{"127.0.0.0/24"})
 
 	text, isErr := runHTTPSpecResolved(t, ctx,

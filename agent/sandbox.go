@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	actool "github.com/mkilijanek/Norma/tool"
@@ -72,6 +75,86 @@ type SandboxRunInfo struct {
 	// context was built (a finding retest, #774). An error refuses the call (fail
 	// closed); release is called once the runner call is over.
 	Admit func(ctx context.Context) (release func(), err error)
+	// Rescope, when set, re-reads the task's egress scope (its allow scope and every operator block
+	// rule). Every sandbox exec and every panel-side check calls it, so a rule added or removed while
+	// a planning round or a worker intent runs binds the next request, not the next intent. The
+	// lists above are only what the context was built with; once Rescope is set they are never used.
+	// An error refuses the call (fail closed): a stale snapshot is never the fallback.
+	Rescope func(ctx context.Context) (domains, cidrs []string, err error)
+	// ScopeStamp orders the scope reads of one task (set by current, sent to the runner).
+	ScopeEpoch string
+	ScopeStamp int64
+}
+
+// scopeReads serialises the scope read and the stamp of one task, so stamps follow read order. An entry
+// lives only while a read of its task is in flight (no growth with the number of tasks ever run).
+var scopeReads = struct {
+	mu sync.Mutex
+	m  map[string]*scopeReadLock
+}{m: map[string]*scopeReadLock{}}
+
+type scopeReadLock struct {
+	mu sync.Mutex
+	n  int
+}
+
+func lockScopeRead(task string) (unlock func()) {
+	scopeReads.mu.Lock()
+	l := scopeReads.m[task]
+	if l == nil {
+		l = &scopeReadLock{}
+		scopeReads.m[task] = l
+	}
+	l.n++
+	scopeReads.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		scopeReads.mu.Lock()
+		if l.n--; l.n == 0 {
+			delete(scopeReads.m, task)
+		}
+		scopeReads.mu.Unlock()
+	}
+}
+
+// scopeEpoch names this panel process; scopeCounter numbers its scope reads. No wall clock is used, so a
+// clock step cannot reorder reads.
+var (
+	scopeEpoch, scopeEpochErr = newScopeEpoch(rand.Read)
+	scopeCounter              atomic.Int64
+)
+
+// newScopeEpoch draws the epoch. It has no fallback: without one the reads cannot be ordered, and
+// current refuses every call that needs one (scopeEpochErr) instead of dropping the ordering.
+func newScopeEpoch(read func([]byte) (int, error)) (string, error) {
+	var b [12]byte
+	if _, err := read(b[:]); err != nil {
+		return "", fmt.Errorf("scope read ordering unavailable: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// current returns info with its scope read now (Rescope), or unchanged when it has no Rescope. A
+// failed read clears the lists and sets ScopeErr, which refuses the call.
+func (info SandboxRunInfo) current(ctx context.Context) SandboxRunInfo {
+	if info.Rescope == nil {
+		return info
+	}
+	defer lockScopeRead(info.TaskID)()
+	if scopeEpochErr != nil {
+		info.ScopeDomains, info.ScopeCIDRs, info.ScopeErr = nil, nil, scopeEpochErr
+		return info
+	}
+	d, c, err := info.Rescope(ctx)
+	info.ScopeEpoch, info.ScopeStamp = scopeEpoch, scopeCounter.Add(1)
+	if err != nil {
+		info.ScopeDomains, info.ScopeCIDRs = nil, nil
+		info.ScopeErr = fmt.Errorf("re-read the egress scope: %w", err)
+		return info
+	}
+	info.ScopeDomains, info.ScopeCIDRs, info.ScopeErr = d, c, nil
+	return info
 }
 
 type sandboxCtxKey struct{}
@@ -114,6 +197,7 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	if !ok || info.TaskID == "" {
 		return sandbox.ExecResponse{}, fmt.Errorf("%w: missing task sandbox context (no local fallback)", sandbox.ErrRunnerUnavailable)
 	}
+	info = info.current(ctx)
 	if info.ScopeErr != nil {
 		return sandbox.ExecResponse{}, fmt.Errorf("sandbox exec refused, egress scope unresolved: %w", info.ScopeErr)
 	}
@@ -138,6 +222,8 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		Env:          sandbox.FilterPanelEnv(env),
 		ScopeDomains: info.ScopeDomains,
 		ScopeCIDRs:   info.ScopeCIDRs,
+		ScopeEpoch:   info.ScopeEpoch,
+		ScopeStamp:   info.ScopeStamp,
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	// A dead caller context (tool timeout, cancel, pause) is a per-call failure, not
@@ -248,6 +334,7 @@ func formatSandboxExecResult(resp sandbox.ExecResponse, tc *actool.ToolContext) 
 // allows no host.
 func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 	info, _ := SandboxRunInfoFromContext(ctx)
+	info = info.current(ctx)
 	admitted := true
 	if info.Admit != nil {
 		release, err := info.Admit(ctx)

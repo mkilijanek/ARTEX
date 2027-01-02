@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strconv"
 
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/agent"
@@ -126,20 +125,32 @@ func (s *Server) agentFindingTrafficAccess(ctx context.Context, id int64, write 
 	if f == nil {
 		return fmt.Errorf("%w: finding_id=%d. Evidence tools use the standalone finding record ID; read it from the finding_id field of list_task_findings / get_task_node_detail; do not pass id / finding_node_id", db.ErrFindingNotFound, id)
 	}
-	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
-		task := s.m.ResolveTask(strconv.FormatInt(ri.TaskID, 10))
-		if task == nil {
-			return errors.New("task not found")
-		}
-		_, inherited, allowed := findingProvenanceInTask(task, f.TaskID)
-		if !allowed {
-			return errors.New("the current task cannot read this finding")
-		}
-		if write && inherited {
-			return errors.New("traffic evidence of an inherited finding is read-only; modify it in the source task")
-		}
+	readable, writable := s.callerFindingAccess(ctx, f.TaskID)
+	if !readable {
+		return errors.New("the current task cannot read this finding")
+	}
+	if write && !writable {
+		return errors.New("traffic evidence of an inherited finding is read-only; modify it in the source task")
 	}
 	return nil
+}
+
+// scopeToFindingTask narrows a scoped run to the task of finding id, so a run acting for
+// several tasks (a merged trigger) cannot copy one task's traffic into another's finding.
+// An unscoped run (operator conversation) is left as it is.
+func (s *Server) scopeToFindingTask(ctx context.Context, id int64) (context.Context, error) {
+	if _, scoped := delegateCallerTasks(ctx); !scoped {
+		return ctx, nil
+	}
+	f, err := s.m.pg.GetFinding(id)
+	if err != nil {
+		return ctx, err
+	}
+	var ids []int64
+	if f != nil && f.TaskID != nil {
+		ids = []int64{*f.TaskID}
+	}
+	return withTriggerTaskScope(ctx, ids), nil
 }
 
 func (s *Server) toolBindFindingTraffic() actool.CoreTool {
@@ -158,6 +169,10 @@ func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 			}
 			id := parseProfileID(args.FindingID)
 			if err := s.agentFindingTrafficAccess(ctx, id, true); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			ctx, err := s.scopeToFindingTask(ctx, id)
+			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if len(args.Refs) == 0 {

@@ -231,6 +231,12 @@ These are not fixed, and the destination checks above do not cover them:
   when the check runs. The proxy resolves the name again, so DNS rebinding and
   IP allow-rule pinning are not enforced on that path. Through a global or
   environment proxy, a name that does not resolve locally gets name checks only.
+- **Loopback through the recording proxy (open, pending owner decision
+  Q-RECORDER-REBIND, #559).** When traffic capture is on and no global proxy is set,
+  the recorder checks the address it dials against the control-plane list only:
+  ARTEX's own ports, the database and the metadata and link-local ranges. A
+  rebinding name can therefore still reach panel loopback services on other ports,
+  and the panel's own subnets, through WebFetch or a custom http tool.
 - **Other egress channels.** Bash and shell commands (which run with the proxy
   environment set), custom tools of kind `command` and `script`, MCP tools and
   WebSearch queries can reach any destination. Against an injected model, the
@@ -242,8 +248,15 @@ These are not fixed, and the destination checks above do not cover them:
   that an enabled task allow rule matches. Those hosts are targets, so a broad allow
   rule (a fuzzy domain or a CIDR) shares the headers with many of them. Through a
   proxy, an IP or CIDR match holds only at check time.
-- **Lab targets on loopback and private networks.** Loopback and private
-  destinations other than ARTEX's own three ports are allowed by design.
+- **Lab targets on loopback and private networks.** Private destinations other than ARTEX's
+  own ports are allowed by design. Loopback and the subnets of the panel's own interfaces
+  (which hold its gateways) are not: the destination check of WebFetch and the custom http
+  tools, and their direct dials, refuse them in every mode and under any scope or allow rule
+  (GHSA-x658-jhf8-jxvx). There is no setting that turns this off. This does not cover the
+  recording proxy's own dial (see "Loopback through the recording proxy" above). A task that must test a service beside the panel runs its commands in the
+  sandbox (`ARTEX_SANDBOX=required`), where the scope decides. The gateways of Docker networks
+  the panel is not on (for example `docker0`) and the host's LAN addresses are not on the
+  panel's list; see the follow-up notes in the changelog.
 - **Model behaviour.** The regression tests prove the structure and the policy on
   real code paths with scripted model responses. They do not prove that a model
   ignores injected instructions.

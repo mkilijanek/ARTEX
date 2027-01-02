@@ -44,6 +44,7 @@ func canaryServer(t *testing.T, ip string, h http.HandlerFunc) (*httptest.Server
 	srv.Listener = ln
 	srv.Start()
 	t.Cleanup(srv.Close)
+	agent.AllowLocalURLForTest(t, srv.URL)
 	return srv, hits
 }
 

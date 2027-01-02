@@ -86,7 +86,8 @@ func csrfCases(tok string) []csrfCase {
 			// The header token works from anywhere, with or without the cookie.
 			out = append(out, csrfCase{"bearer, " + name, m, p, withHeaders(h, "Authorization", "Bearer "+tok), 200})
 			out = append(out, csrfCase{"bearer and cookie, " + name, m, p, withHeaders(h, "Authorization", "Bearer "+tok, "Cookie", tok), 200})
-			out = append(out, csrfCase{"query token, " + name, m, p + "?token=" + tok, h, 200})
+			// A query token authenticates only the event streams (#970), not this route.
+			out = append(out, csrfCase{"query token, " + name, m, p + "?token=" + tok, h, 401})
 		}
 	}
 	return append(out,
@@ -249,18 +250,20 @@ func TestCookieCSRFThroughRealMux(t *testing.T) {
 		}
 	}
 
-	// The log history the panel reads sends the header; the event streams send ?token=.
+	// The log history the panel reads sends the header; a query token is a credential only on the event streams
+	// (#970).
 	for _, tc := range []struct {
 		target string
 		hdr    map[string]string
+		want   int
 	}{
-		{"/api/logs/history?limit=1", map[string]string{"Authorization": "Bearer " + tok}},
-		{"/api/logs/history?limit=1&token=" + tok, nil},
+		{"/api/logs/history?limit=1", map[string]string{"Authorization": "Bearer " + tok}, 200},
+		{"/api/logs/history?limit=1&token=" + tok, nil, 401},
 	} {
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, csrfRequest("GET", tc.target, "", tc.hdr))
-		if rec.Code != 200 {
-			t.Errorf("GET logs history (header=%v): status=%d", tc.hdr != nil, rec.Code)
+		if rec.Code != tc.want {
+			t.Errorf("GET logs history (header=%v): status=%d, want %d", tc.hdr != nil, rec.Code, tc.want)
 		}
 	}
 }

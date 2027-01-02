@@ -50,7 +50,9 @@ type Server struct {
 	sandboxMode   string
 
 	skillDir string // root directory for skill subdirectories
-	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key (config.BaseDir(), not dataDir)
+	jwtKey   []byte // the FILE half of the session key, from keyDir/jwt.key (config.BaseDir(), not dataDir). Never used to sign on its own: see sessionKey (Q-WVW6 variant E).
+	// secretSrc replaces the database read of the other half in tests only; New never sets it.
+	secretSrc func() ([]byte, error)
 
 	// the provider config main read from the environment once, before the secrets were removed
 	envLLM   agent.Config
@@ -88,7 +90,9 @@ type Server struct {
 	llmDirect llm.Provider // concrete global provider, before any failover pool
 	llmCfg    agent.Config // current LLM config (key not exposed)
 	llmOn     bool
-	llmProf   string // active LLM profile name (for llmrec tagging)
+	// llmLoadError says why start-up installed no provider; cleared by applyLLM. Guarded by cfgMu.
+	llmLoadError string
+	llmProf      string // active LLM profile name (for llmrec tagging)
 
 	// chatBusy guards the per-task main-agent run: the chat handler launches the
 	// agent on the server's background ctx (not the request ctx) and returns
@@ -177,6 +181,8 @@ type triggeredRun struct {
 	taskDesc  string // task description (task-level, same across one task); rendered once when merged
 	taskGoal  string // task goal (task-level, same across one task); rendered once when merged
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	// taskIDs: every task whose events this run handles (several when merged); the run may open only these (GHSA-g669).
+	taskIDs []int64
 }
 
 // reportSkillSnapshot logs a failed skill snapshot set-up and raises the status warning (S13).
@@ -309,7 +315,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		// Tool RAG observation (observe only): one row per planner round and worker run.
 		wireToolRAG(m)
-		domainReg := buildDomainReg(m.Assets())
+		// Global asset writes of a run acting for a task need an operator approval (#842).
+		domainReg := s.guardGlobalAssetWrites(buildDomainReg(m.Assets()))
 		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults
 		seedPrompts(m.pg)            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
 		warnBrokenSkills(s.skillDir) // surface skills whose frontmatter silently failed to parse
@@ -349,8 +356,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	// Stage files of the run-files ZIP that a killed process left behind (#603); before any request is served.
 	s.sweepASMZipStageAtStart()
-	// precedence: persisted DB config > env.
-	if cfg, ok := s.loadLLMConfig(); ok {
+	// precedence: persisted DB config > env. The profile is read once: a failed read is not "no
+	// profile", and must not lead to the environment config, which may drop the profile's proxy.
+	if cfg, ok, err := s.readActiveLLMConfig(); err != nil {
+		log.Printf("[engine] reading the active LLM profile failed — engine idle: %v", err)
+		s.cfgMu.Lock()
+		s.llmLoadError = llmLoadFailed
+		s.cfgMu.Unlock()
+	} else if ok {
 		if err := s.applyLLM(cfg); err != nil {
 			log.Printf("[engine] saved LLM config init failed — engine idle: %v", err)
 		} else {
@@ -442,11 +455,20 @@ func (s *Server) agentRunSeconds(key string) int {
 	return a.RunSecs
 }
 
+// llmLoadFailed is what GET /api/llm reports after a failed start-up read of the active profile.
+const llmLoadFailed = "the active LLM profile could not be read at start-up: no LLM provider is running until a profile is saved or activated, or the server is restarted"
+
 // loadLLMConfig reads the active LLM profile from PG (llm_profiles).
 func (s *Server) loadLLMConfig() (agent.Config, bool) {
+	cfg, ok, _ := s.readActiveLLMConfig()
+	return cfg, ok
+}
+
+// readActiveLLMConfig is loadLLMConfig with the read error, which is not the same as no profile.
+func (s *Server) readActiveLLMConfig() (agent.Config, bool, error) {
 	p, err := s.m.pg.ActiveProfile()
 	if err != nil || p == nil {
-		return agent.Config{}, false
+		return agent.Config{}, false, err
 	}
 	cfg := agent.ConfigFromEndpoint(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy, p.EndpointMode)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
@@ -460,12 +482,12 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	s.applyProfileRetry(&cfg, p)
 	// Ollama profiles run keyless (local server); the other formats need a key.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
-		return cfg, false
+		return cfg, false, nil
 	}
 	s.cfgMu.Lock()
 	s.llmProf = p.Name
 	s.cfgMu.Unlock()
-	return cfg, true
+	return cfg, true, nil
 }
 
 // saveLLMConfig persists the LLM config as the active "default" profile in PG.
@@ -616,6 +638,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.llmProv = prov
 	s.llmCfg = cfg
 	s.llmOn = true
+	s.llmLoadError = ""
 	s.cfgMu.Unlock()
 	s.invalidateTaskAgents()
 
@@ -1481,11 +1504,12 @@ func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 	defer s.cfgMu.Unlock()
 	writeJSON(w, 200, map[string]any{
 		"configured":       s.llmOn,
+		"load_error":       s.llmLoadError, // why no provider is running after start-up, or ""
 		"provider":         s.llmCfg.Provider(),
 		"model":            s.llmCfg.Model,
 		"base_url":         s.llmCfg.BaseURL,
 		"endpoint_mode":    s.llmCfg.EndpointMode,
-		"proxy":            s.llmCfg.Proxy,
+		"proxy":            traffic.MaskProxyUserinfo(s.llmCfg.Proxy),
 		"key_set":          s.llmCfg.APIKey != "",
 		"rate_per_second":  s.llmCfg.RatePerSecond,
 		"rate_per_minute":  s.llmCfg.RatePerMinute,
@@ -1514,7 +1538,18 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	cfg := agent.ConfigFromEndpoint(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy, req.EndpointMode)
+	s.cfgMu.Lock()
+	storedProxy := s.llmCfg.Proxy
+	s.cfgMu.Unlock()
+	proxy, err := unmaskProxy(req.Proxy, storedProxy) // GET /api/llm shows it masked (GHSA-vh6w)
+	if err == nil {
+		err = checkSavedProxy(proxy, storedProxy)
+	}
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	cfg := agent.ConfigFromEndpoint(req.Provider, req.Model, req.BaseURL, req.APIKey, proxy, req.EndpointMode)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
@@ -1536,9 +1571,13 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "api_key required")
 		return
 	}
+	if err := agent.CheckLLMEndpoint(r.Context(), cfg.BaseURL, cfg.Proxy); err != nil { // GHSA-pm4x
+		writeErr(w, 400, safeLLMError(err))
+		return
+	}
 	// Validate provider construction before persisting it as the active profile.
 	if _, err := cfg.NewProvider(); err != nil {
-		writeErr(w, 400, "provider init failed: "+err.Error())
+		writeErr(w, 400, "provider init failed: "+s.scrubProxyError(err.Error(), proxy))
 		return
 	}
 	if err := s.saveLLMConfig(cfg); err != nil {
@@ -1551,7 +1590,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.applyLLM(cfg); err != nil {
-		writeErr(w, 400, "provider init failed: "+err.Error())
+		writeErr(w, 400, "provider init failed: "+s.scrubProxyError(err.Error(), proxy))
 		return
 	}
 	log.Printf("[engine] LLM configured via UI: %s / %s", cfg.Provider(), cfg.Model)
@@ -1602,6 +1641,13 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.Proxy) == "" {
 			req.Proxy = stored.Proxy
 		}
+		// The form shows the stored proxy masked (GHSA-vh6w).
+		p, err := unmaskProxy(req.Proxy, stored.Proxy)
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		req.Proxy = p
 		if req.Streaming == nil {
 			st := stored.Streaming
 			req.Streaming = &st
@@ -1613,6 +1659,18 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			req.ReasoningEffort = stored.ReasoningEffort
 		}
 	}
+	if stored == nil {
+		// The LLM page shows the current proxy masked (GHSA-vh6w).
+		s.cfgMu.Lock()
+		current := s.llmCfg.Proxy
+		s.cfgMu.Unlock()
+		p, err := unmaskProxy(req.Proxy, current)
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		req.Proxy = p
+	}
 	mode := ""
 	if req.EndpointMode != nil {
 		mode = *req.EndpointMode
@@ -1622,6 +1680,11 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	cfg := agent.ConfigFromEndpoint(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy, mode)
 	if err := agent.ValidateEndpoint(cfg.EndpointMode, cfg.BaseURL); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	// No control-plane or metadata destination (GHSA-39w9); the provider dials through the same guard.
+	if err := agent.CheckLLMEndpoint(r.Context(), cfg.BaseURL, cfg.Proxy); err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": safeLLMError(err)})
 		return
 	}
 	// mirror production: send the SAME thinking params so a provider that rejects the
@@ -1700,7 +1763,10 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// is a runtime concern.
 	lat, reply, err := agent.TestConnection(r.Context(), cfg)
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		// A fixed summary only: the body of whatever answered is not reflected (GHSA-39w9). The logged detail
+		// goes through a proxy, so the proxy's secrets are removed from it (GHSA-vh6w).
+		log.Printf("[llm-test] failed: %s", s.scrubProxyError(err.Error(), cfg.Proxy))
+		writeJSON(w, 200, map[string]any{"ok": false, "error": safeLLMError(err)})
 		return
 	}
 	// Return the model's actual reply so a "passed" test has evidence: you can see it really spoke, not just an HTTP 200.
@@ -3428,7 +3494,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store") // an event stream is never stored; a query token may name it (#970)
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
@@ -3503,7 +3569,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store") // an event stream is never stored; a query token may name it (#970)
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // disable proxy buffering
 
@@ -3621,14 +3687,17 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Order:   q.Get("order"),
 	}, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	proxyView, proxyCreds := s.trafficProxyView(r)
 	writeJSON(w, 200, map[string]any{
 		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
+		"proxy":     proxyView,
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
 		"page":      page,
 		"size":      size,
 		"exchanges": trafficDTOs(ex),
+		// Whether the shown global proxy has credentials (never the credentials, GHSA-vh6w).
+		"proxy_has_credentials": proxyCreds,
 		// #656 cleanup states and recording status (traffic/maintenance.go).
 		"maintenance": tr.Maintenance(),
 	})
@@ -3873,12 +3942,13 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settingsPayload() map[string]any {
-	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
+	on, backend, braveKey, tavilyKey, _ := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // when off, still echo a sane default to the UI
 	}
+	shownProxy := traffic.MaskProxyUserinfo(s.m.GlobalProxy())
 	payload := map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3887,8 +3957,10 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":       backend,
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         proxy,                       // dedicated egress proxy (http/https/socks5), empty = direct
-		"global_proxy":             s.m.GlobalProxy(),           // global egress proxy (http/https/socks5) for server-side target traffic, not sandboxed task commands; empty = direct
+		"web_search_proxy":         s.shownWebSearchProxy(),     // dedicated egress proxy (http/https/socks5), empty = direct; credentials masked
+		"web_search_proxy_error":   s.m.WebSearchProxyError(),   // why searches through it are disabled, or ""
+		"global_proxy":             shownProxy,                  // global egress proxy (http/https/socks5) for server-side target traffic, not sandboxed task commands; empty = direct; credentials masked (GHSA-vh6w)
+		"global_proxy_error":       s.m.GlobalProxyError(),      // why requests through the global proxy are refused, or ""
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
 		"workers":                  s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
 		"task_concurrency_enabled": concOn,                      // task concurrency cap switch (default off)
@@ -3919,6 +3991,12 @@ func (s *Server) settingsPayload() map[string]any {
 		payload[k] = v
 	}
 	return payload
+}
+
+// shownWebSearchProxy is the web_search_proxy value GET /api/settings returns.
+func (s *Server) shownWebSearchProxy() string {
+	_, _, _, _, proxy := s.m.WebSearch()
+	return traffic.MaskProxyUserinfo(proxy) // credentials masked (GHSA-vh6w)
 }
 
 // notifyPublicBaseURL reads the external address used in push backlinks.
@@ -4172,7 +4250,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.GlobalProxy != nil {
 		// Validation failure (bad scheme/host) is a client error, not a 500.
-		err := s.m.SetGlobalProxy(*req.GlobalProxy)
+		raw, err := s.globalProxyToStore(*req.GlobalProxy) // the masked form sent back keeps the credentials (GHSA-vh6w)
+		// An unusable stored value sent back as its placeholder stays as it is: nothing to validate or apply.
+		kept := raw == s.m.GlobalProxy() && s.m.GlobalProxyError() != ""
+		if err == nil && !kept {
+			err = s.m.SetGlobalProxy(raw)
+		}
 		s.registerTargetPolicy() // the direct retry follows the proxy even if a later step failed
 		if err != nil {
 			writeErr(w, 400, err.Error())
@@ -4182,7 +4265,19 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
 		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
-		on, backend, _, _, _ := s.m.WebSearch()
+		on, backend, _, _, storedSearchProxy := s.m.WebSearch()
+		if req.WebSearchProxy != nil { // GET /api/settings shows it masked (GHSA-vh6w)
+			p, err := unmaskProxy(*req.WebSearchProxy, storedSearchProxy)
+			if err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			req.WebSearchProxy = &p
+			// An unusable stored value sent back as shown stays as it is (web search stays disabled).
+			if p != "" && p == strings.TrimSpace(storedSearchProxy) && s.m.WebSearchProxyError() != "" {
+				req.WebSearchProxy = nil
+			}
+		}
 		if req.WebSearchEnabled != nil {
 			on = *req.WebSearchEnabled
 		}
@@ -4235,7 +4330,15 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly what's shown — including an
 	// intentional "clear proxy to test direct" before saving. Which secrets may travel on that route, and how an
 	// unsaved proxy is checked, is decided in runWebSearchTest (GHSA-rp7j).
-	writeJSON(w, 200, s.runWebSearchTest(r.Context(), req.Backend, req.Proxy, req.BraveKey, req.TavilyKey))
+	_, _, _, _, storedSearchProxy := s.m.WebSearch()
+	proxy, err := unmaskProxy(req.Proxy, storedSearchProxy) // shown masked (GHSA-vh6w)
+	if err != nil {
+		failure := wsFailure(wsCodeInvalidProxy, req.Backend)
+		failure["error"] = err.Error() // fixed text, never the submitted value
+		writeJSON(w, 200, failure)
+		return
+	}
+	writeJSON(w, 200, s.runWebSearchTest(r.Context(), req.Backend, proxy, req.BraveKey, req.TavilyKey))
 }
 
 // mainSessions lists the task's main-agent conversation segments (newest-first) and
@@ -4395,7 +4498,14 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 		// a page reload / proxy timeout cancelled it mid-run ("context canceled"). The
 		// steps + final answer stream back live via SSE (worker="mainagent"), so the
 		// handler returns immediately and the browser never needs to hold the request.
+		// Manager.Close cancels the turn and waits for it: it writes under the data directory.
+		ctx, done, ok := s.engine.enter(ctx)
+		if !ok {
+			s.finishTaskChat(t.ID, cancel)
+			return "", "", errShuttingDown
+		}
 		go func() {
+			defer done() // runs after the turn's last write, turn.Done included
 			var answer string
 			var turnErr error
 			defer func() {
@@ -4418,7 +4528,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, turn.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			out, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume,
+			out, err := ma.Chat(taskSessionCtx(ctx, t, "mainagent", emit), maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume,
 				func(texts []string) { t.NotifyGoalFrom(db.OriginMainAgent, texts) },
 				func(texts []string) { t.NotifyHintFrom(db.OriginMainAgent, texts) })
 			s.engine.EndLLMCall(t.ID)

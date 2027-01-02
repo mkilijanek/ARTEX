@@ -517,9 +517,17 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		delete(s.chatCancel, busyKey)
 		s.chatMu.Unlock()
 	}()
+	// The turn writes under the data directory: Manager.Close cancels it and waits for it. A turn that has not started
+	// by then does not run.
+	ctx, done, ok := s.engine.enter(ctx)
+	if !ok {
+		return
+	}
+	defer done()
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
 	finishStatus, finishReason := "failed", "retest failed to start"
+	var retestTaskID int64 // the task of the retested finding, set for a retest turn (#794)
 	if c.AgentKey == db.FindingRetestAgentKey {
 		// Read without the run cancellation so an immediate stop still seals pending.
 		r, err := s.m.pg.FindingRetestForConversation(context.Background(), c.ID)
@@ -547,6 +555,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			return
 		}
 		ctx = agent.WithRulesTaskID(ctx, rulesTask)
+		retestTaskID = rulesTask
 		if r != nil && r.Status == "pending" {
 			defer func() {
 				if ctx.Err() != nil {
@@ -604,6 +613,8 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	if ctx.Err() != nil {
 		return
 	}
+	// A trigger-created conversation acts only for the tasks that fired it, on every turn (GHSA-g669).
+	ctx = s.withConversationTaskScope(ctx, c)
 	// precedence: the conversation agent's own binding → this conversation's pin → global.
 	ca := s.resolveChatAgent(c)
 	if ca == nil {
@@ -622,6 +633,9 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		if _, err := pg.AppendConvActivity(c.ID, rec); err != nil {
 			log.Printf("[conv %d] append activity failed: %v", c.ID, err)
 		}
+	}
+	if retestTaskID > 0 {
+		ctx = s.retestSessionCtx(ctx, retestTaskID, c.AgentKey, emit)
 	}
 	// On a manual stop ctx is cancelled; Chat already emits a clean "stopped by the user"
 	// step, so skip the raw-error entry — only surface genuine failures.
@@ -679,7 +693,11 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
 	s.queueMu.Lock()
 	s.triggerCfg[agentKey] = cfg
-	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
+	var taskIDs []int64
+	if taskID > 0 {
+		taskIDs = []int64{taskID}
+	}
+	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskIDs: taskIDs, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
 	s.pumpLocked(agentKey)
 	s.queueMu.Unlock()
 }
@@ -810,6 +828,7 @@ func mergeTriggeredRuns(items []triggeredRun) triggeredRun {
 		title:     fmt.Sprintf("Merged triggers · task#%d · %d items", first.taskID, len(items)),
 		message:   b.String(),
 		taskID:    first.taskID,
+		taskIDs:   unionTaskIDs(items),
 		mergeable: true,
 		// taskDesc/taskGoal left empty: header already embedded above.
 	}
@@ -852,6 +871,7 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 		title:     fmt.Sprintf("Merged triggers · all · %d items", len(items)),
 		message:   b.String(),
 		taskID:    first.taskID,
+		taskIDs:   unionTaskIDs(items),
 		mergeable: true,
 		// taskDesc/taskGoal left empty: per-task headers already embedded above.
 	}
@@ -870,6 +890,12 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	c, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
 	if err != nil {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
+		return
+	}
+	// Record the tasks this run acts for before the conversation holds anything: every turn of it
+	// loads them, so a failed write runs nothing (GHSA-g669).
+	if err := s.bindTriggeredConversation(c.ID, item.taskIDs); err != nil {
+		log.Printf("[trigger] bind conversation %d of %s to its tasks failed: %v; run skipped", c.ID, item.agentKey, err)
 		return
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires

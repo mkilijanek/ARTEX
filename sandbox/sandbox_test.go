@@ -471,6 +471,8 @@ func TestDockerBackendRecreatesDeadWorker(t *testing.T) {
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
+		case r.Method == http.MethodGet && p == "/networks":
+			_, _ = w.Write([]byte("[]"))
 		case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/artex-task-"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Internal": true,
@@ -520,7 +522,7 @@ func TestDockerBackendRecreatesDeadWorker(t *testing.T) {
 		scopeHash: scopeFingerprint(nil, nil),
 	}
 
-	tc, err := b.ensureTask(context.Background(), b.tasks["tdead"], 0, nil, nil)
+	tc, err := b.ensureTask(context.Background(), b.tasks["tdead"], 0, nil, nil, "", 0)
 	if err != nil {
 		t.Fatalf("ensureTask failed: %v", err)
 	}
