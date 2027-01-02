@@ -31,6 +31,7 @@ web/next-env.d.ts
 !/docs/token-audit.md
 !/docs/upstream-port-matrix.md
 !/docs/token-benchmark.md
+!/docs/security/
 
 # os
 .DS_Store

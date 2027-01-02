@@ -73,7 +73,7 @@ Sync asset data directly from [ScopeSentry](https://github.com/Autumn-27/ScopeSe
 
 ## Installation
 
-> Requires a **PostgreSQL** database; exploration requires an **LLM** (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, which can also be configured in the UI).
+> Requires a **PostgreSQL** database; exploration requires an **LLM** (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, which can also be configured in the UI). See [docs/security/llm-provider-deployment.md](docs/security/llm-provider-deployment.md) for guidance on using OpenAI-compatible gateways such as LiteLLM or vLLM.
 
 ### One installation per Docker daemon
 
