@@ -353,6 +353,12 @@ line), and that record is not ported, so live company assets must not let the
 planner widen egress by itself. A task that needs a company's hosts needs explicit
 scope entries or allow rules. Porting the approval record is a follow-up.
 
+**The panel's database host is never reachable from a task**, on any port, even when a scope CIDR, domain or allow
+rule admits it (#1017 C1): the DSN's hosts, and every address their names have resolved to since the server started,
+are block entries of every task scope. A database also reachable under an address or name the DSN does not give (a
+second interface, a load balancer, another DNS view inside the proxy) is not covered, so keep password or certificate
+authentication on an external database.
+
 ## Known limits
 
 - **One installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner adopts every

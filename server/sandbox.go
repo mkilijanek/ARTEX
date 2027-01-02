@@ -198,5 +198,13 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 		return fail("asset_intercept_rules rows", err)
 	}
 	_ = rows.Close()
+	// The panel's own database, whatever the scope admits (#1017 C1).
+	never, err := dbEgressNeverEntries(pg)
+	if err != nil {
+		return fail("database never-list", err)
+	}
+	for _, e := range never {
+		addCIDR(e)
+	}
 	return info
 }

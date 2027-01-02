@@ -57,9 +57,15 @@ func WithControlPlane(listenAddr, recordingProxyAddr string) Option {
 
 // WithDatabaseEndpoints hands the server the database endpoints main parsed from the DSN it read
 // once. The WebFetch policy denies them. An empty list is a valid capture (a socket-only DSN);
-// without this option the endpoints are not captured and WebFetch refuses every fetch.
+// without this option the endpoints are not captured and WebFetch refuses every fetch. Their hosts are also
+// blocked in every task's egress scope (db_egress_never.go, #1017 C1).
 func WithDatabaseEndpoints(eps []agent.DBEndpoint) Option {
-	return func(s *Server) { s.dbEndpoints, s.dbCaptured = eps, true }
+	return func(s *Server) {
+		s.dbEndpoints, s.dbCaptured = eps, true
+		if s.m != nil {
+			installDBEgressNever(s.m.pg, eps)
+		}
+	}
 }
 
 // WithEnvLLM hands the server the provider config main read from the environment once, before the
