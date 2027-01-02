@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: command deny rules match the decoded shell command and refuse what they cannot check (Refs #842 #887)
+
+- **More refusals.** On the 258-command public corpus, built-in rules, default mode, false refusals rose from 36
+  (14.0%) to 74 (28.7%) with variant (i) A+B, and 33 of 48 typical task commands are refused.
+- **Quoting.** Most of the new refusals (20 of 38) are unquoted expansions, which quoting fixes: write `"$VAR"`, and
+  the refusal says so. Quoting does not lift every refusal: a program that a rule restricts (such as `rm`), or a
+  command behind a prefix such as `sudo`, `env` or `timeout`, is still refused while the value is not known.
+- **Documented limitations, tracked in #1018.** The known filter-only limitations are classes 6, 7, 8, 9, 10 and PS4.
+  Command rules are an additional layer: the sandbox, authorisation, task scope and egress controls remain the
+  boundaries.
+
 ### Security: panel tools refuse loopback and their own subnets at their destination check (the recorder's dial is not covered); the proxy never reaches the Docker host's gateways; scope changes bind the next request (follow-ups to GHSA-x658, GHSA-2356; Refs #842 #559 #900 #901 #937)
 
 - **Panel loopback.** The destination check of WebFetch and the custom http tools, and their direct dials, refuse

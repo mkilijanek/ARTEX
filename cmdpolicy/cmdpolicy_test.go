@@ -384,6 +384,12 @@ func TestTaintRefusalSaysHowToFix(t *testing.T) {
 	for _, c := range []struct{ refused, hint, fixed string }{
 		{`nmap -sV $TARGET`, `quote it as "$VAR"`, `nmap -sV "$TARGET"`},
 		{`ls $(pwd)`, `quote it as "$VAR"`, `ls "$(pwd)"`},
+		{`rm -- $f`, `quote it as "$VAR"`, `rm -- "$f"`},
+		{`rm -- ${f}`, `quote it as "$VAR"`, `rm -- "${f}"`},
+		{`echo $TARGET`, `quote it as "$VAR"`, `echo "$TARGET"`},
+		{`printf '%s\n' $TARGET`, `quote it as "$VAR"`, `printf '%s\n' "$TARGET"`},
+		{`for h in $HOSTS; do ping "$h"; done`, `quote it as "$VAR"`, `for h in "$HOSTS"; do ping "$h"; done`},
+		{`read -r a <<< $TARGET`, `quote it as <<< "$VAR"`, `read -r a <<< "$TARGET"`},
 		{`cd "$WORKDIR"`, `quoted argument ("$VAR") of an external command`, `ls "$WORKDIR"`},
 		{`"$HOME/bin/tool" -h`, `write the program name literally`, `tool -h "$HOME"`},
 		{`PATH="$PATH:/opt" tool`, `use a variable name of your own`, `DIRS="$PATH:/opt" tool`},
@@ -397,6 +403,19 @@ func TestTaintRefusalSaysHowToFix(t *testing.T) {
 		}
 		if d := Decode(c.fixed); d.Err != nil {
 			t.Errorf("Decode(%q), the suggested rewrite: %v", c.fixed, d.Err)
+		}
+	}
+}
+
+// An expansion of a value the decoder knows is accepted with or without quotes.
+func TestTaintKnownValueAccepted(t *testing.T) {
+	for _, cmd := range []string{
+		`f=./out.txt; rm -- $f`,
+		`f=./out.txt; rm -- "$f"`,
+		`f=./out.txt; rm -- "${f}"`,
+	} {
+		if d := Decode(cmd); d.Err != nil {
+			t.Errorf("Decode(%q): %v", cmd, d.Err)
 		}
 	}
 }

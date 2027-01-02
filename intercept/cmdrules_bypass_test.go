@@ -404,3 +404,24 @@ func TestBuiltinRulePrograms(t *testing.T) {
 		}
 	}
 }
+
+// The rewrite a taint refusal asks for ("$VAR") passes the built-in rules too.
+// A program that a rule restricts (rm) stays refused while the value is not
+// known, quoted or not.
+func TestBuiltinRulesQuotedExpansion(t *testing.T) {
+	i := builtinInterceptor(t)
+	for cmd, refused := range map[string]bool{
+		`nmap -sV "$TARGET"`:      false,
+		`mkdir -p "out/$TARGET"`:  false,
+		`f=./out.txt; rm -- "$f"`: false,
+		`f=./out.txt; rm -- $f`:   false,
+		`nmap -sV $TARGET`:        true,
+		`rm -- $f`:                true,
+		`rm -- "$f"`:              true,
+	} {
+		dec, ok := i.Match("Bash", bashInput(cmd))
+		if got := ok && dec.Action != "allow"; got != refused {
+			t.Errorf("%q: refused %v, want %v (%s: %s)", cmd, got, refused, dec.RuleName, dec.Message)
+		}
+	}
+}

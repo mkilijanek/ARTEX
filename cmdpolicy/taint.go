@@ -353,6 +353,10 @@ func (l *lexer) taintedOperand(s string) bool {
 	return false
 }
 
+// whyUnquoted is the refusal of an unquoted expansion where the quoted form is
+// accepted.
+const whyUnquoted = "a value that is not known at decode time is expanded outside quotes; quote it as \"$VAR\" (also \"$(cmd)\")"
+
 // checkTaint applies the rule to the words of a finished command.
 func (l *lexer) checkTaint(c simpleCmd) {
 	words := c.words
@@ -440,7 +444,11 @@ func (l *lexer) checkTaint(c simpleCmd) {
 	}
 	// A here-string is not split or globbed, and stdin is data for a program.
 	if h := c.hereMark &^ markFile; h != 0 && !(prog == "read" && h == markQuoted) {
-		l.refuse("a value that is not known is fed to a command as a here-string")
+		why := "a value that is not known is fed to a command as a here-string"
+		if prog == "read" {
+			why += `; quote it as <<< "$VAR"`
+		}
+		l.refuse(why)
 	}
 	if len(c.marks) == 0 {
 		return
@@ -496,12 +504,15 @@ func (l *lexer) checkTaint(c simpleCmd) {
 				why = "a value that is not known at decode time names the program to run; write the program name literally and pass the value as a quoted argument (\"$VAR\")"
 			case mark&^markQuoted == markFile && builtin:
 				why = "a glob, ~ or $\"...\" is expanded from the file system or environment and given to " + prog + ", which may evaluate it; write the name literally, or pass the pattern to an external command"
+			case !quoted && (prog == "echo" || prog == "printf" && m.i > format ||
+				(prog == "for" || prog == "select") && m.i >= j+3 && plain(words[j+2]) == "in"):
+				why = whyUnquoted // quoted, the word is accepted here
 			case prog == "export":
 				why = "export takes a value that is not known at decode time only as NAME=\"$VAR\" with a name bash does not use itself; use a variable name of your own, or a literal value"
 			case builtin:
 				why = "a value that is not known at decode time is given to " + prog + ", which may evaluate it; pass it as a quoted argument (\"$VAR\") of an external command, or use a literal value"
 			case !quoted:
-				why = "a value that is not known at decode time is expanded outside quotes; quote it as \"$VAR\" (also \"$(cmd)\")"
+				why = whyUnquoted
 			}
 			l.refuse(why)
 			return
