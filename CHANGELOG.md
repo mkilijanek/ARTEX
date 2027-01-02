@@ -30,8 +30,9 @@ All notable changes to this project are documented in this file. The format is b
   panel-side egress check, not once per round or intent. A rule added while an intent runs binds its next request: the
   runner recreates the egress proxy with it. If the scope cannot be read the call is refused; the snapshot the context was
   built with is never used. Scope reads are stamped, and the runner never replaces a proxy with an older read. A proxy
-  that cannot be removed fails the exec. A command that is already running keeps the proxy it started under until it
-  ends.
+  that cannot be removed fails the exec. A command that is already running is not stopped. When the next exec
+  replaces the proxy, the connections it has open through the old one are cut, and its new connections reach the
+  replacement under the same name, which applies the new rules.
 
 ### Fixed: shutdown waits for the task routines (#1015 test-gate failure)
 
