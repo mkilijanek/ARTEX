@@ -43,10 +43,26 @@ func ingestServer(t *testing.T) (*Server, func(method, path, body string) *httpt
 	}
 }
 
+// withIngestScope makes task 7's scope example.com and switches capture on,
+// the preconditions of any stored ingest (GHSA-8rf2-rphq-f7j4).
+func withIngestScope(t *testing.T, s *Server) {
+	t.Helper()
+	prev := ingestTaskScope
+	ingestTaskScope = func(_ *Server, taskID int64) ([]string, []string, error) {
+		if taskID == 7 {
+			return []string{"example.com"}, []string{"192.0.2.0/24"}, nil
+		}
+		return nil, nil, nil
+	}
+	t.Cleanup(func() { ingestTaskScope = prev })
+	s.m.trafficOn = true
+}
+
 func TestTrafficIngestFlow(t *testing.T) {
 	s, request := ingestServer(t)
+	withIngestScope(t, s)
 
-	body := fmt.Sprintf(`{"exchanges":[
+	body := fmt.Sprintf(`{"task_id":7,"exchanges":[
 		{"method":"POST","url":"https://api.example.com/v1/login","status":200,
 		 "requestHeaders":{"content-type":"application/json"},"requestBody":"{\"u\":\"u1\"}",
 		 "responseHeaders":{"content-type":"application/json"},"responseBody":"{\"token\":\"t\"}"},
@@ -69,7 +85,7 @@ func TestTrafficIngestFlow(t *testing.T) {
 	}
 
 	// One bad URL among good ones: the batch reports per-entry failure.
-	mixed := `{"exchanges":[
+	mixed := `{"task_id":7,"exchanges":[
 		{"method":"GET","url":"https://good.example.com/ok","status":200,"responseBody":"ok"},
 		{"method":"GET","url":"::::","status":200,"responseBody":"bad"}
 	]}`
@@ -79,14 +95,14 @@ func TestTrafficIngestFlow(t *testing.T) {
 	}
 
 	// Guards: empty batch, oversized batch, oversized body truncation.
-	if w = request("POST", "/api/traffic/ingest", `{"exchanges":[]}`); w.Code != 400 {
+	if w = request("POST", "/api/traffic/ingest", `{"task_id":7,"exchanges":[]}`); w.Code != 400 {
 		t.Fatalf("empty batch status = %d", w.Code)
 	}
-	big := `{"exchanges":[` + strings.Repeat(`{"method":"GET","url":"https://x.example.com/"},`, maxIngestBatch) + `{}]}`
+	big := `{"task_id":7,"exchanges":[` + strings.Repeat(`{"method":"GET","url":"https://x.example.com/"},`, maxIngestBatch) + `{}]}`
 	if w = request("POST", "/api/traffic/ingest", big); w.Code != 400 {
 		t.Fatalf("oversized batch status = %d", w.Code)
 	}
-	trunc := `{"exchanges":[{"method":"GET","url":"https://big.example.com/","status":200,"responseBody":"` + strings.Repeat("x", maxIngestBodySize+1024) + `"}]}`
+	trunc := `{"task_id":7,"exchanges":[{"method":"GET","url":"https://big.example.com/","status":200,"responseBody":"` + strings.Repeat("x", maxIngestBodySize+1024) + `"}]}`
 	w = request("POST", "/api/traffic/ingest", trunc)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"ingested":1`) {
 		t.Fatalf("truncating batch: %d %s", w.Code, w.Body)

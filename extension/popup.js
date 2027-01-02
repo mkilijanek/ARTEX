@@ -4,7 +4,7 @@ async function refreshState() {
   const st = await chrome.runtime.sendMessage({ type: "getState" });
   const lines = [];
   lines.push(st.capturing
-    ? `● Recording tab ${st.tabId}`
+    ? `● Recording tab ${st.tabId} for task ${st.taskId}: ${(st.hosts || []).join(", ")}`
     : "○ Not recording");
   lines.push(`ingested: ${st.ingested} · queued: ${st.queued} · failed: ${st.failed}`);
   if (st.lastError) lines.push(st.lastError);
@@ -16,6 +16,8 @@ $("save").addEventListener("click", async () => {
   await chrome.storage.local.set({
     serverUrl: $("serverUrl").value.trim(),
     token: $("token").value.trim(),
+    taskId: $("taskId").value.trim(),
+    extraHosts: $("extraHosts").value.trim(),
   });
   $("save").textContent = "Saved ✓";
   setTimeout(() => ($("save").textContent = "Save settings"), 1200);
@@ -38,9 +40,12 @@ $("flush").addEventListener("click", async () => {
 });
 
 (async () => {
-  const { serverUrl = "", token = "" } = await chrome.storage.local.get(["serverUrl", "token"]);
+  const { serverUrl = "", token = "", taskId = "", extraHosts = "" } =
+    await chrome.storage.local.get(["serverUrl", "token", "taskId", "extraHosts"]);
   $("serverUrl").value = serverUrl;
   $("token").value = token;
+  $("taskId").value = taskId;
+  $("extraHosts").value = extraHosts;
   refreshState();
   setInterval(refreshState, 1500);
 })();
